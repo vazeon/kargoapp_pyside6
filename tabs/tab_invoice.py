@@ -1119,6 +1119,10 @@ class TabInvoice(QWidget):
         self._workbook_sheet_meta = {}
         self._workbook_sheet_payment = {}
         self._pending_workbook_capture = False
+        self._pending_workbook_rename = False
+        self._workbook_rename_generation = 0
+        self._workbook_edit_revision = 0
+        self._pending_workbook_save_revision = 0
         self.total_invoice_aktif = 0
         self.status_invoice_aktif = "DRAFT"
 
@@ -1773,10 +1777,12 @@ class TabInvoice(QWidget):
     def _mark_dirty(self):
         if self._loading_invoice or self._invoice_lunas_locked:
             return
+        self._workbook_edit_revision += 1
         self._dirty = True
         if self._workbook_mode_active:
             self._workbook_dirty = True
-        self.btn_simpan_db.setEnabled(True)
+        if not self._sedang_menyimpan_invoice and not self._pending_workbook_rename:
+            self.btn_simpan_db.setEnabled(True)
         self._update_print_menu_state()
         if self._workbook_mode_active:
             self._simpan_meta_sheet_aktif_ke_univer()
@@ -2103,11 +2109,21 @@ class TabInvoice(QWidget):
                 )
                 return False
 
+            # Kolom "no" diisi otomatis oleh model/Univer sebagai nomor urut
+            # (mis. baris kosong pertama berisi angka 1). Nilai ini bukan data
+            # transaksi dan tidak boleh membuat draft kosong dianggap terisi.
+            kolom_data_transaksi = [
+                index
+                for index, column in enumerate(self.active_columns)
+                if str(column.get("key") or "").strip().lower() != "no"
+            ]
             has_visible_data = any(
-                (self.tabel_item_invoice.item(row, column) is not None
-                 and bool(self.tabel_item_invoice.item(row, column).text().strip()))
+                (
+                    (item := self.tabel_item_invoice.item(row, column)) is not None
+                    and bool(item.text().strip())
+                )
                 for row in range(self.tabel_item_invoice.rowCount())
-                for column in range(self.tabel_item_invoice.columnCount())
+                for column in kolom_data_transaksi
             )
             needs_new_sheet = bool(
                 self.no_invoice_aktif or has_visible_data or self._invoice_lunas_locked
@@ -2120,7 +2136,10 @@ class TabInvoice(QWidget):
                         nama_client_bersih, data_resi, jenis_pajak_sumber
                     )
 
-                if not self.tambah_invoice_sheet(on_added=_populate_new_sheet):
+                if not self.tambah_invoice_sheet(
+                    on_added=_populate_new_sheet,
+                    nama_client=nama_client_bersih,
+                ):
                     return False
                 return True
             return self._isi_sheet_aktif_dari_resi(
@@ -2426,6 +2445,7 @@ class TabInvoice(QWidget):
             self.txt_client.setFocus()
             return
         if self.tabel_item_invoice.using_univer and callable(getattr(self.tabel_item_invoice, "capture_workbook", None)):
+            self._pending_workbook_save_revision = self._workbook_edit_revision
             self._sedang_menyimpan_invoice = True
             self._pending_workbook_capture = True
             self.btn_simpan_db.setEnabled(False)
@@ -2442,9 +2462,14 @@ class TabInvoice(QWidget):
                     QMessageBox.critical(self, "Workbook Tidak Tersimpan", f"Gagal memproses workbook invoice:\n{exc}")
                 finally:
                     self._pending_workbook_capture = False
-                    self._sedang_menyimpan_invoice = False
+                    if not self._pending_workbook_rename:
+                        self._sedang_menyimpan_invoice = False
                     self.btn_simpan_db.setEnabled(
-                        (not self._invoice_lunas_locked) and (self._dirty or self._workbook_dirty)
+                        (not self._pending_workbook_rename)
+                        and (
+                            (self._workbook_mode_active and self._workbook_dirty)
+                            or ((not self._invoice_lunas_locked) and self._dirty)
+                        )
                     )
 
             if not self.tabel_item_invoice.capture_workbook(_captured):
@@ -2536,9 +2561,11 @@ class TabInvoice(QWidget):
             if callable(setter):
                 setter(old_id, old_meta)
 
+        cached_meta = dict(self._workbook_sheet_meta.get(sheet_id) or {})
         meta = dict(sheet_meta or {})
         if not meta:
-            meta = dict(self._workbook_sheet_meta.get(sheet_id) or {})
+            meta = dict(cached_meta)
+        was_new_sheet = bool(cached_meta.get("is_new_sheet"))
         meta.setdefault("sheet_name", str(sheet_name or "Sheet"))
         meta.setdefault("status", "DRAFT")
         meta.setdefault("template_name", self.cmb_tipe_invoice.currentText() or "Standar")
@@ -2554,6 +2581,12 @@ class TabInvoice(QWidget):
             meta.setdefault("payment_info", str(self._payment_info_snapshot or "").strip().upper())
             meta.setdefault("notes", self.txt_catatan.text().strip().upper())
             self._workbook_dirty = True
+            if not was_new_sheet:
+                self._workbook_edit_revision += 1
+        if self._sedang_menyimpan_invoice and old_id and old_id != sheet_id:
+            # Preserve an active-sheet change that occurs while an async save
+            # or post-commit rename acknowledgement is pending.
+            self._workbook_edit_revision += 1
         meta["sheet_name"] = str(sheet_name or meta.get("sheet_name") or "Sheet")
         template_name = str(meta.get("template_name") or "Standar")
         template_config = meta.get("template_config")
@@ -2608,7 +2641,11 @@ class TabInvoice(QWidget):
         )
         self.btn_catat_pembayaran.setEnabled(bool(self.no_invoice_aktif) and self.status_invoice_aktif not in {"LUNAS", "BATAL"})
         self.btn_riwayat_pembayaran.setEnabled(bool(self.no_invoice_aktif))
-        self.btn_simpan_db.setEnabled(bool(self._workbook_dirty or self._dirty))
+        self.btn_simpan_db.setEnabled(
+            not self._sedang_menyimpan_invoice
+            and not self._pending_workbook_rename
+            and bool(self._workbook_dirty or self._dirty)
+        )
         self._update_print_menu_state()
         QTimer.singleShot(0, self.hitung_ulang_total_tagihan)
 
@@ -2665,7 +2702,10 @@ class TabInvoice(QWidget):
                     value = cell.get("value", "")
                     value = "" if value is None else str(value).strip()
                     data_row[key] = value
-                    if value:
+                    # Kolom NO adalah nomor urut visual yang diisi otomatis
+                    # oleh model. Nilainya sendiri tidak membuat baris menjadi
+                    # rincian invoice; setidaknya satu kolom transaksi harus ada.
+                    if value and key.strip().lower() != "no":
                         row_has_data = True
                     if key == amount_key:
                         amount_value = value
@@ -2699,13 +2739,17 @@ class TabInvoice(QWidget):
                 if items and tax_name == "PPN 1,1%" else 0
             )
             total = subtotal + tax_value
+            is_empty_draft = not items and not str(meta.get("no_invoice") or "").strip()
             status = str(meta.get("status") or "DRAFT").strip().upper()
-            if not items and not str(meta.get("no_invoice") or "").strip():
+            if is_empty_draft:
+                # Keep a saved but still-empty native sheet as DRAFT. It has no
+                # invoice number and must not be shown as an unpaid invoice.
                 status = "DRAFT"
-            if status in {"DRAFT", "BELUM DITAGIH", ""}:
-                status = "BELUM LUNAS"
-            if status not in {"BELUM LUNAS", "CICILAN", "LUNAS", "BATAL", "MACET"}:
-                status = "BELUM LUNAS"
+            else:
+                if status in {"DRAFT", "BELUM DITAGIH", ""}:
+                    status = "BELUM LUNAS"
+                if status not in {"BELUM LUNAS", "CICILAN", "LUNAS", "BATAL", "MACET"}:
+                    status = "BELUM LUNAS"
             client = str(meta.get("client") or workbook_client).strip().upper()
             if not client:
                 raise ValueError(f"Customer pada {sheet_name} belum diisi.")
@@ -2789,47 +2833,197 @@ class TabInvoice(QWidget):
 
         self.workbook_id_aktif = hasil.get("workbook_id")
         self.no_workbook_aktif = hasil.get("no_workbook")
+
+        # Database returns the authoritative name for every sheet. A newly
+        # persisted sheet is renamed only after its invoice number has been
+        # allocated and the database transaction has committed.
+        submitted_names = {
+            str(entry.get("sheet_id") or ""): str(entry.get("sheet_name") or "")
+            for entry in sheet_entries
+        }
+        rename_jobs = []
         for result_sheet in hasil.get("sheets", []):
             sheet_id = str(result_sheet.get("sheet_id") or "")
-            meta = self._workbook_sheet_meta.get(sheet_id, {})
-            meta["no_invoice"] = result_sheet.get("no_invoice") or meta.get("no_invoice") or ""
-            meta["status"] = result_sheet.get("status") or meta.get("status") or "BELUM LUNAS"
+            meta = dict(self._workbook_sheet_meta.get(sheet_id) or {})
+            meta["no_invoice"] = str(
+                result_sheet.get("no_invoice") or meta.get("no_invoice") or ""
+            ).strip().upper()
+            meta["status"] = str(
+                result_sheet.get("status") or meta.get("status") or "BELUM LUNAS"
+            ).strip().upper()
+            authoritative_name = str(
+                result_sheet.get("sheet_name") or meta.get("sheet_name") or "Sheet"
+            )
+            meta["sheet_name"] = authoritative_name
+            meta.pop("is_new_sheet", None)
             self._workbook_sheet_meta[sheet_id] = meta
-            setter = getattr(self.tabel_item_invoice, "set_invoice_sheet_meta", None)
-            if callable(setter):
-                setter(sheet_id, meta)
+
+            submitted_name = submitted_names.get(sheet_id, "")
+            if (
+                meta["no_invoice"]
+                and authoritative_name
+                and authoritative_name != submitted_name
+            ):
+                rename_jobs.append({
+                    "sheetId": sheet_id,
+                    "sheetName": authoritative_name,
+                    "metadata": {
+                        "no_invoice": meta["no_invoice"],
+                        "status": meta["status"],
+                        "total_akhir": int(result_sheet.get("total_akhir") or meta.get("total_akhir") or 0),
+                        "is_new_sheet": False,
+                    },
+                })
+            else:
+                setter = getattr(self.tabel_item_invoice, "set_invoice_sheet_meta", None)
+                if callable(setter):
+                    setter(sheet_id, meta)
+
             if sheet_id == active_sheet_id:
-                self.no_invoice_aktif = str(meta.get("no_invoice") or "").strip().upper() or None
-                self.status_invoice_aktif = str(meta.get("status") or "BELUM LUNAS").upper()
-        self._workbook_mode_active = True
-        self._workbook_dirty = False
-        self._dirty = False
-        self._set_invoice_lunas_locked(
-            self.status_invoice_aktif in {"LUNAS", "BATAL"},
-            dibatalkan=self.status_invoice_aktif == "BATAL",
-        )
-        self.txt_no_invoice.setText(self.no_invoice_aktif or "")
-        self.lbl_title_editor.setText(
-            f"{self.status_invoice_aktif} INVOICE: {self.no_invoice_aktif or self.no_workbook_aktif or 'WORKBOOK'}"
-        )
-        self.btn_simpan_db.setEnabled(False)
-        self.btn_catat_pembayaran.setEnabled(bool(self.no_invoice_aktif) and self.status_invoice_aktif not in {"LUNAS", "BATAL"})
-        self.btn_riwayat_pembayaran.setEnabled(bool(self.no_invoice_aktif))
-        self.load_histori_invoice()
-        QMessageBox.information(
-            self, "Workbook Invoice Tersimpan",
-            f"Workbook {self.no_workbook_aktif} berhasil disimpan.\n"
-            f"Jumlah sheet: {len(sheet_entries)} (termasuk sheet DRAFT).",
-        )
+                self.no_invoice_aktif = meta["no_invoice"] or None
+                self.status_invoice_aktif = meta["status"] or "BELUM LUNAS"
+
+        save_revision = int(self._pending_workbook_save_revision or 0)
+
+        def _finalize_saved_workbook(rename_failures=None):
+            rename_failures = list(rename_failures or [])
+            changes_after_snapshot = self._workbook_edit_revision > save_revision
+            pending_changes = bool(rename_failures) or changes_after_snapshot
+            self._pending_workbook_rename = False
+            self._sedang_menyimpan_invoice = False
+            self._workbook_mode_active = True
+            self._workbook_dirty = pending_changes
+            self._dirty = pending_changes
+            self._set_invoice_lunas_locked(
+                self.status_invoice_aktif in {"LUNAS", "BATAL"},
+                dibatalkan=self.status_invoice_aktif == "BATAL",
+            )
+            self.txt_no_invoice.setText(self.no_invoice_aktif or "")
+            self.lbl_title_editor.setText(
+                f"{self.status_invoice_aktif} INVOICE: "
+                f"{self.no_invoice_aktif or self.no_workbook_aktif or 'WORKBOOK'}"
+                + (" *" if pending_changes else "")
+            )
+            self.btn_simpan_db.setEnabled(pending_changes)
+            self.btn_catat_pembayaran.setEnabled(
+                bool(self.no_invoice_aktif)
+                and self.status_invoice_aktif not in {"LUNAS", "BATAL"}
+                and not pending_changes
+            )
+            self.btn_riwayat_pembayaran.setEnabled(bool(self.no_invoice_aktif))
+            self.load_histori_invoice()
+            if rename_failures:
+                detail = "\n".join(
+                    f"• {sheet_id}: {sheet_name}"
+                    for sheet_id, sheet_name in rename_failures
+                )
+                QMessageBox.warning(
+                    self,
+                    "Invoice Tersimpan, Rename Belum Selesai",
+                    "Data invoice sudah berhasil disimpan ke database, tetapi Univer "
+                    "belum mengonfirmasi perubahan nama sheet berikut. Simpan ulang "
+                    "untuk mencoba sinkronisasi nama, atau buka kembali Workbook.\n\n"
+                    + detail,
+                )
+            elif pending_changes:
+                QMessageBox.information(
+                    self,
+                    "Workbook Tersimpan, Ada Perubahan Baru",
+                    f"Snapshot Workbook {self.no_workbook_aktif} sudah tersimpan.\n"
+                    "Ada perubahan setelah proses Simpan dimulai; tekan Simpan kembali "
+                    "agar perubahan terbaru ikut tersimpan.",
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "Workbook Invoice Tersimpan",
+                    f"Workbook {self.no_workbook_aktif} berhasil disimpan.\n"
+                    f"Jumlah sheet: {len(sheet_entries)} (termasuk sheet DRAFT).",
+                )
+
+        if rename_jobs:
+            rename_batch = getattr(self.tabel_item_invoice, "rename_invoice_sheets", None)
+            if not callable(rename_batch):
+                _finalize_saved_workbook([
+                    (item["sheetId"], item["sheetName"]) for item in rename_jobs
+                ])
+                return True
+
+            self._workbook_rename_generation += 1
+            rename_generation = self._workbook_rename_generation
+            self._pending_workbook_rename = True
+
+            def _on_rename_complete(raw_results, timed_out=False):
+                if (
+                    rename_generation != self._workbook_rename_generation
+                    or not self._pending_workbook_rename
+                ):
+                    return
+                if isinstance(raw_results, str):
+                    try:
+                        results = json.loads(raw_results)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        results = []
+                else:
+                    results = raw_results if isinstance(raw_results, list) else []
+                result_by_id = {
+                    str(item.get("sheetId") or ""): item
+                    for item in results if isinstance(item, dict)
+                }
+                failures = []
+                for job in rename_jobs:
+                    result = result_by_id.get(job["sheetId"])
+                    if timed_out or not result or result.get("renamed") is not True:
+                        failures.append((job["sheetId"], job["sheetName"]))
+                _finalize_saved_workbook(failures)
+
+            try:
+                dispatched = rename_batch(rename_jobs, _on_rename_complete)
+            except Exception as exc:
+                print(f"[INVOICE-WORKBOOK] Rename dispatch failed: {exc}")
+                dispatched = False
+            if not dispatched:
+                _on_rename_complete(None)
+            else:
+                # Do not leave the Save action permanently locked if the
+                # WebEngine callback is lost during shutdown/navigation.
+                QTimer.singleShot(
+                    8000,
+                    lambda: _on_rename_complete(None, timed_out=True)
+                    if self._pending_workbook_rename
+                    and rename_generation == self._workbook_rename_generation
+                    else None,
+                )
+            return True
+
+        _finalize_saved_workbook()
         return True
 
-    def tambah_invoice_sheet(self, on_added=None):
+    def tambah_invoice_sheet(self, on_added=None, nama_client=None):
         if not callable(on_added):
             on_added = None
         if not self.tabel_item_invoice.using_univer:
             QMessageBox.warning(self, "Univer Tidak Siap", "Tambah sheet memerlukan editor Univer aktif.")
             return False
-        if not self.txt_client.text().strip():
+
+        # Saat sheet baru dibuat dari Billing Queue, Bill To berasal dari dialog
+        # "Invoice akan ditagihkan kepada". Sinkronkan sebelum capture metadata;
+        # sebelumnya validasi hanya membaca txt_client yang masih kosong.
+        client_dipilih = str(nama_client or "").strip().upper()
+        client_form = str(self.txt_client.text() or "").strip().upper()
+        if client_dipilih:
+            if client_form and client_form != client_dipilih:
+                QMessageBox.warning(
+                    self,
+                    "Customer Berbeda",
+                    "Workbook ini sudah dimiliki customer "
+                    f"{client_form}. Sheet baru tidak dapat memakai customer "
+                    f"{client_dipilih}.",
+                )
+                return False
+            if not client_form:
+                self.txt_client.setText(client_dipilih)
+        elif not client_form:
             QMessageBox.warning(self, "Customer Belum Diisi", "Isi nama customer sebelum menambah invoice sheet.")
             self.txt_client.setFocus()
             return False
@@ -2854,7 +3048,18 @@ class TabInvoice(QWidget):
                 self.tabel_item_invoice.set_invoice_sheet_meta(active_id, active_meta)
                 new_name = f"Invoice {len(data.get('sheets') or []) + 1}"
                 new_meta = deepcopy(active_meta)
-                new_meta.update({"no_invoice": "", "status": "DRAFT", "paid_total": 0, "total_akhir": 0, "subtotal": 0, "source_resi": [], "is_new_sheet": True})
+                new_meta.update({
+                    "no_invoice": "",
+                    "status": "DRAFT",
+                    "paid_total": 0,
+                    "total_akhir": 0,
+                    "subtotal": 0,
+                    "source_resi": [],
+                    "created_by_user_id": None,
+                    "created_by_username": "",
+                    "created_by_name": "",
+                    "is_new_sheet": True,
+                })
                 new_columns = deepcopy(active_sheet.get("columns") or self.active_columns)
                 def _sheet_inserted(new_sheet_id=None):
                     if not new_sheet_id:
@@ -3366,6 +3571,8 @@ class TabInvoice(QWidget):
                 self._workbook_mode_active = True
                 self._workbook_dirty = False
                 self._dirty = False
+                self._workbook_edit_revision = 0
+                self._pending_workbook_save_revision = 0
 
                 def _attach_legacy_sheet(_payload=None):
                     def _captured(raw_payload):
@@ -3406,6 +3613,8 @@ class TabInvoice(QWidget):
             self._workbook_dirty = False
             self._dirty = False
             self._active_workbook_sheet_id = active_id
+            self._workbook_edit_revision = 0
+            self._pending_workbook_save_revision = 0
             self._workbook_sheet_meta = sheet_meta_map
             self._workbook_sheet_payment = {
                 str(sheet.get("no_invoice") or ""): list(sheet.get("payments") or [])
@@ -3567,7 +3776,11 @@ class TabInvoice(QWidget):
 
         self.tabel_item_invoice.set_mutation_locked(locked)
         if bool(getattr(self, "_workbook_mode_active", False)):
-            self.btn_simpan_db.setEnabled(bool(self._dirty or self._workbook_dirty))
+            self.btn_simpan_db.setEnabled(
+                not self._sedang_menyimpan_invoice
+                and not self._pending_workbook_rename
+                and bool(self._dirty or self._workbook_dirty)
+            )
         else:
             self.btn_simpan_db.setEnabled((not locked) and self._dirty)
         self._update_print_menu_state()
@@ -3618,6 +3831,8 @@ class TabInvoice(QWidget):
             self._active_workbook_sheet_id = ""
             self._workbook_sheet_meta = {}
             self._workbook_sheet_payment = {}
+            self._workbook_edit_revision = 0
+            self._pending_workbook_save_revision = 0
             header, details = db_service.ambil_invoice_by_no(no_invoice)
             if not header:
                 QMessageBox.warning(
@@ -3651,6 +3866,8 @@ class TabInvoice(QWidget):
             self._active_workbook_sheet_id = ""
             self._workbook_sheet_meta = {}
             self._workbook_sheet_payment = {}
+            self._workbook_edit_revision = 0
+            self._pending_workbook_save_revision = 0
             self.no_invoice_aktif = None
             self._created_by_name = str(
                 CURRENT_SESSION.get("nama_lengkap")

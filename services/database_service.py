@@ -4138,10 +4138,54 @@ def _upsert_invoice_workbook_cursor(cursor, workbook_data, now):
     return workbook_id
 
 
+def _label_sheet_invoice(no_invoice, fallback_order=0):
+    """Buat label sheet Univer dari bagian nomor urut invoice.
+
+    Nomor invoice resmi tetap disimpan lengkap (mis. 0004/INV/MKT-SUB/26).
+    Nama sheet hanya label pendek yang mewakili bagian nomor urutnya (0004).
+    """
+    nomor = str(no_invoice or "").strip().upper()
+    if not nomor:
+        return ""
+
+    # Format aktif numbering_service: SEQUENCE/INV/MKT-SUB/YY.
+    # Ambil bagian pertama agar suffix tahun (mis. 26) tidak terbaca sebagai
+    # nomor sheet.
+    bagian = re.split(r"[/\\]", nomor, maxsplit=1)[0].strip()
+    if bagian.isdigit() and len(bagian) >= 4:
+        return bagian.zfill(4)
+
+    # Kompatibilitas format lama: INV/YY/SEQUENCE atau INV-YY-SEQUENCE.
+    angka = re.findall(r"\d+", nomor)
+    urutan = ""
+    if angka:
+        if len(angka) >= 2 and len(angka[-1]) <= 2:
+            # Bila format lama mengakhiri nomor dengan tahun dua digit,
+            # gunakan komponen numeric tepat sebelumnya.
+            urutan = angka[-2]
+        else:
+            urutan = angka[-1]
+
+    if urutan:
+        return urutan.zfill(4)
+
+    # Nomor invoice yang tidak mengikuti pola numerik hanya mungkin berasal
+    # dari data legacy/manual. Gunakan urutan sheet sebagai fallback aman,
+    # bukan nama invoice lengkap yang mungkin mengandung karakter '/'.
+    try:
+        fallback = max(1, int(fallback_order) + 1)
+    except (TypeError, ValueError):
+        fallback = 1
+    return str(fallback).zfill(4)
+
+
 def _simpan_header_invoice(cursor, header, no_invoice, now, is_update):
     workbook_id = str(header.get("workbook_id") or "").strip()
     sheet_id = str(header.get("sheet_id") or "").strip()
-    sheet_name = str(header.get("sheet_name") or "Sheet 1").strip() or "Sheet 1"
+    sheet_name = _label_sheet_invoice(
+        no_invoice, header.get("sheet_order", 0)
+    ) if no_invoice else (str(header.get("sheet_name") or "Sheet 1").strip() or "Sheet 1")
+    header["sheet_name"] = sheet_name
     try:
         sheet_order = max(0, int(header.get("sheet_order", 0) or 0))
     except (TypeError, ValueError):
@@ -4306,23 +4350,44 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
         order = []
         hasil_sheet = []
 
-        # Sheet yang telah memiliki nomor tetapi tidak ikut payload dilarang
-        # hilang diam-diam. Native delete di UI akan dikunci untuk sheet tersimpan.
-        nomor_existing = {
-            str(row[0] or "").strip().upper()
+        # Identitas sheet adalah pasangan tetap untuk setiap invoice yang sudah
+        # tersimpan. Validasi berdasarkan sheet_id, bukan hanya kumpulan nomor,
+        # agar nomor invoice tidak dapat tertukar antar-sheet dalam workbook.
+        existing_sheet_records = {
+            str(row[0] or "").strip(): {
+                "no_invoice": str(row[1] or "").strip().upper(),
+                "sheet_name": str(row[2] or "").strip(),
+            }
             for row in cursor.execute(
-                "SELECT no_invoice FROM invoice_header WHERE workbook_id = ?",
+                "SELECT sheet_id, no_invoice, sheet_name FROM invoice_header WHERE workbook_id = ?",
                 (workbook_id,),
             ).fetchall()
+            if str(row[0] or "").strip()
         }
-        nomor_dikirim = {
-            str((sheet.get("header") or {}).get("no_invoice") or "").strip().upper()
-            for sheet in sheets
+        existing_by_sheet = {
+            sheet_id: record["no_invoice"]
+            for sheet_id, record in existing_sheet_records.items()
         }
-        nomor_dikirim.discard("")
-        if not nomor_existing.issubset(nomor_dikirim):
-            conn.rollback()
-            return False, "Ada invoice tersimpan yang tidak ditemukan di workbook. Tidak ada data yang diubah."
+        submitted_by_sheet = {
+            str(item.get("sheet_id") or "").strip(): str(
+                (item.get("header") or {}).get("no_invoice") or ""
+            ).strip().upper()
+            for item in sheets
+        }
+        for existing_sheet_id, existing_no in existing_by_sheet.items():
+            if existing_sheet_id not in submitted_by_sheet:
+                conn.rollback()
+                return False, (
+                    f"Invoice {existing_no} tidak ditemukan pada sheet asalnya. "
+                    "Tidak ada data yang diubah."
+                )
+            submitted_no = submitted_by_sheet[existing_sheet_id]
+            if submitted_no and submitted_no != existing_no:
+                conn.rollback()
+                return False, (
+                    f"Nomor invoice {existing_no} tidak boleh dipindahkan ke sheet lain. "
+                    "Pulihkan metadata sheet lalu coba simpan kembali."
+                )
 
         for order_index, sheet in enumerate(sheets):
             header = deepcopy(sheet.get("header") or {})
@@ -4336,34 +4401,56 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
             header["sheet_name"] = str(sheet.get("sheet_name") or f"Sheet {order_index + 1}").strip()
             header["sheet_order"] = order_index
             header["client"] = str(header.get("client") or workbook.get("client") or "").strip().upper()
+            is_empty_draft = (
+                not str(header.get("no_invoice") or "").strip()
+                and not items
+            )
             header["status"] = str(header.get("status") or "BELUM LUNAS").strip().upper()
-            if header["status"] in {"DRAFT", "BELUM DITAGIH", ""}:
-                header["status"] = "BELUM LUNAS"
-            if header["status"] not in {"BELUM LUNAS", "CICILAN", "LUNAS", "BATAL", "MACET"}:
-                header["status"] = "BELUM LUNAS"
+            if is_empty_draft:
+                header["status"] = "DRAFT"
+            else:
+                if header["status"] in {"DRAFT", "BELUM DITAGIH", ""}:
+                    header["status"] = "BELUM LUNAS"
+                if header["status"] not in {"BELUM LUNAS", "CICILAN", "LUNAS", "BATAL", "MACET"}:
+                    header["status"] = "BELUM LUNAS"
             if not header["client"]:
                 conn.rollback()
                 return False, f"Customer pada sheet {header['sheet_name']} kosong."
 
+            sheet_id = header["sheet_id"]
             no_invoice = str(header.get("no_invoice") or "").strip().upper()
-            existing_by_sheet = cursor.execute(
-                "SELECT no_invoice FROM invoice_header WHERE workbook_id = ? AND sheet_id = ? LIMIT 1",
-                (workbook_id, header["sheet_id"]),
-            ).fetchone()
-            if existing_by_sheet and not no_invoice:
-                no_invoice = str(existing_by_sheet[0] or "").strip().upper()
-            is_update = bool(no_invoice)
-            if is_update:
+            nomor_tersimpan_sheet_ini = existing_by_sheet.get(sheet_id, "")
+            is_new_invoice = False
+
+            if nomor_tersimpan_sheet_ini:
+                if no_invoice and no_invoice != nomor_tersimpan_sheet_ini:
+                    conn.rollback()
+                    return False, (
+                        f"Sheet {header['sheet_name']} sudah terikat dengan invoice "
+                        f"{nomor_tersimpan_sheet_ini}; nomor invoice tidak boleh diganti."
+                    )
+                no_invoice = nomor_tersimpan_sheet_ini
+                header["no_invoice"] = no_invoice
+                # Nama sheet adalah label numeric singkat yang mewakili
+                # nomor urut Invoice, bukan nomor invoice lengkap.
+                header["sheet_name"] = _label_sheet_invoice(no_invoice, order_index)
+            elif no_invoice:
                 owner = cursor.execute(
-                    "SELECT workbook_id FROM invoice_header WHERE no_invoice = ? LIMIT 1",
+                    "SELECT workbook_id, sheet_id FROM invoice_header WHERE no_invoice = ? LIMIT 1",
                     (no_invoice,),
                 ).fetchone()
-                if not owner or str(owner[0] or "") != workbook_id:
+                if (
+                    not owner
+                    or str(owner[0] or "") != workbook_id
+                    or str(owner[1] or "") != sheet_id
+                ):
                     conn.rollback()
-                    return False, f"Invoice {no_invoice} tidak terdaftar pada Workbook ini."
+                    return False, (
+                        f"Invoice {no_invoice} tidak terdaftar pada sheet ini di Workbook tersebut."
+                    )
             elif not items:
                 # Sheet baru boleh disimpan sebagai draft kosong di snapshot workbook.
-                # Draft belum memperoleh nomor invoice dan belum dapat menerima pembayaran.
+                # Kolom NO otomatis tidak dihitung sebagai rincian transaksi.
                 order.append(header["sheet_id"])
                 hasil_sheet.append({
                     "sheet_id": header["sheet_id"],
@@ -4371,6 +4458,7 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                     "no_invoice": "",
                     "status": "DRAFT",
                     "total_akhir": 0,
+                    "created": False,
                 })
                 continue
             else:
@@ -4378,7 +4466,38 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                 if not no_invoice:
                     conn.rollback()
                     return False, f"Nomor invoice untuk sheet {header['sheet_name']} gagal dibuat."
+                is_new_invoice = True
                 header["no_invoice"] = no_invoice
+                header["sheet_name"] = _label_sheet_invoice(no_invoice, order_index)
+
+            # Nama sheet setiap Invoice adalah label urutan numeric yang
+            # diturunkan dari no_invoice. Pastikan label tidak bertabrakan
+            # dengan Invoice lain maupun draft yang pernah diganti nama manual.
+            label_sheet = _label_sheet_invoice(no_invoice, order_index)
+            konflik_nama = ""
+            for other_index, other_sheet in enumerate(sheets):
+                other_id = str(other_sheet.get("sheet_id") or "").strip()
+                if other_id == sheet_id:
+                    continue
+                other_no = submitted_by_sheet.get(other_id) or existing_by_sheet.get(other_id) or ""
+                if other_no:
+                    other_name = _label_sheet_invoice(other_no, other_index)
+                else:
+                    other_name = str(other_sheet.get("sheet_name") or "").strip()
+                if other_name.casefold() == label_sheet.casefold():
+                    konflik_nama = other_name
+                    break
+            if konflik_nama:
+                conn.rollback()
+                return False, (
+                    f"Nama sheet {label_sheet} sudah digunakan oleh sheet lain. "
+                    "Ubah nama draft yang bentrok, lalu simpan kembali."
+                )
+            header["sheet_name"] = label_sheet
+
+            # Nomor hasil alokasi baru belum memiliki baris invoice_header;
+            # hanya nomor yang sudah terdaftar yang boleh masuk jalur UPDATE.
+            is_update = bool(no_invoice) and not is_new_invoice
 
             if is_update and not items:
                 conn.rollback()
@@ -4390,9 +4509,18 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
             ).fetchone() if is_update else None
             terminal_status = str(terminal_row[0] or "").strip().upper() if terminal_row else ""
             if is_update and terminal_status in {"LUNAS", "BATAL"}:
-                # LUNAS/BATAL sheet adalah arsip immutable. Workbook lain tetap
-                # boleh disimpan tanpa menulis ulang detail atau status sheet ini.
+                # Isi/status invoice terminal tetap immutable. Nama sheet dan
+                # urutan workbook adalah metadata tampilan, sehingga aman ikut
+                # disinkronkan tanpa menulis ulang detail atau pembayaran.
                 header["status"] = terminal_status
+                cursor.execute(
+                    "UPDATE invoice_header SET sheet_name = ?, sheet_order = ? "
+                    "WHERE no_invoice = ? AND workbook_id = ? AND sheet_id = ?",
+                    (
+                        header["sheet_name"], order_index, no_invoice,
+                        workbook_id, sheet_id,
+                    ),
+                )
             else:
                 source_resi = header.get("source_resi") or _sumber_resi_dari_header_items(items)
                 pesan = _validasi_source_resi_invoice_cursor(cursor, source_resi, no_invoice)
@@ -4430,11 +4558,54 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                 "no_invoice": no_invoice,
                 "status": header["status"],
                 "total_akhir": int(header.get("total_akhir") or 0),
+                "created": is_new_invoice,
             })
 
         workbook["client"] = next(iter(clients))
         workbook["sheet_order_json"] = json.dumps(order, ensure_ascii=False)
-        workbook["snapshot_json"] = str(workbook.get("snapshot_json") or "")
+
+        # Simpan nama final dan nomor hasil alokasi ke metadata custom serta
+        # snapshot native Univer. Dengan demikian nama sheet tetap benar saat
+        # Workbook ditutup lalu dibuka kembali, bukan hanya pada sesi aktif.
+        snapshot_text = str(workbook.get("snapshot_json") or "")
+        try:
+            snapshot = json.loads(snapshot_text) if snapshot_text else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            snapshot = {}
+        if isinstance(snapshot, dict) and snapshot:
+            snapshot_custom = snapshot.get("custom")
+            if not isinstance(snapshot_custom, dict):
+                snapshot_custom = {}
+                snapshot["custom"] = snapshot_custom
+            snapshot_meta = snapshot_custom.get("kargoInvoiceSheets")
+            if not isinstance(snapshot_meta, dict):
+                snapshot_meta = {}
+            snapshot_sheets = snapshot.get("sheets")
+            if not isinstance(snapshot_sheets, dict):
+                snapshot_sheets = {}
+            for result_sheet in hasil_sheet:
+                result_id = str(result_sheet.get("sheet_id") or "")
+                if not result_id:
+                    continue
+                sheet_meta = snapshot_meta.get(result_id)
+                if not isinstance(sheet_meta, dict):
+                    sheet_meta = {}
+                sheet_meta.update({
+                    "no_invoice": str(result_sheet.get("no_invoice") or ""),
+                    "status": str(result_sheet.get("status") or "DRAFT"),
+                    "sheet_name": str(result_sheet.get("sheet_name") or "Sheet"),
+                    "total_akhir": int(result_sheet.get("total_akhir") or 0),
+                })
+                sheet_meta.pop("is_new_sheet", None)
+                snapshot_meta[result_id] = sheet_meta
+                sheet_snapshot = snapshot_sheets.get(result_id)
+                if isinstance(sheet_snapshot, dict):
+                    sheet_snapshot["name"] = str(result_sheet.get("sheet_name") or "Sheet")
+            snapshot_custom["kargoInvoiceSheets"] = snapshot_meta
+            workbook["snapshot_json"] = json.dumps(snapshot, ensure_ascii=False)
+        else:
+            workbook["snapshot_json"] = snapshot_text
+
         _upsert_invoice_workbook_cursor(cursor, workbook, now)
         conn.commit()
         return True, {
@@ -4496,6 +4667,10 @@ def ambil_workbook_invoice(workbook_id):
                       "sheet_id", "sheet_name", "sheet_order", "created_by_user_id",
                       "created_by_username", "created_by_name")
             sheet = dict(zip(fields, row))
+            if str(sheet.get("no_invoice") or "").strip():
+                sheet["sheet_name"] = _label_sheet_invoice(
+                    sheet.get("no_invoice"), sheet.get("sheet_order", 0)
+                )
             sheet["details"] = conn.execute(
                 "SELECT data_kolom, nomor_urut, nominal_subtotal FROM invoice_detail "
                 "WHERE no_invoice = ? ORDER BY nomor_urut ASC",

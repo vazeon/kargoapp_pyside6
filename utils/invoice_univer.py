@@ -414,6 +414,48 @@ class InvoiceSheetContainer(QWidget):
         )
         return True
 
+    def rename_invoice_sheet(self, sheet_id, sheet_name, metadata=None):
+        """Rename a newly persisted invoice sheet to its allocated invoice number."""
+        if not self._web_ready or not self._grid_ready:
+            return False
+        sheet_id = str(sheet_id or "").strip()
+        sheet_name = str(sheet_name or "").strip()
+        if not sheet_id or not sheet_name:
+            return False
+        self._run_js(
+            "window.kargoRenameInvoiceSheet(%s,%s,%s);" % (
+                _json_dumps(sheet_id), _json_dumps(sheet_name),
+                _json_dumps(metadata or {}),
+            )
+        )
+        return True
+
+    def rename_invoice_sheets(self, entries, callback=None):
+        """Rename multiple persisted draft sheets and return JS confirmations."""
+        if not self._web_ready or not self._grid_ready:
+            return False
+        normalized = []
+        for entry in entries or []:
+            if not isinstance(entry, dict):
+                continue
+            sheet_id = str(entry.get("sheetId") or "").strip()
+            sheet_name = str(entry.get("sheetName") or "").strip()
+            if not sheet_id or not sheet_name:
+                continue
+            metadata = entry.get("metadata")
+            normalized.append({
+                "sheetId": sheet_id,
+                "sheetName": sheet_name,
+                "metadata": metadata if isinstance(metadata, dict) else {},
+            })
+        if not normalized:
+            if callable(callback):
+                callback([])
+            return True
+        source = "window.kargoRenameInvoiceSheets(%s);" % _json_dumps(normalized)
+        self._run_js(source, callback if callable(callback) else None)
+        return True
+
     def activate_invoice_sheet(self, sheet_id):
         if not self._web_ready or not self._grid_ready:
             return False
@@ -496,9 +538,61 @@ class InvoiceSheetContainer(QWidget):
                 pass
         self.set_page_setup(self._pending_page_setup, invoice_data)
 
+    @staticmethod
+    def _is_transient_blank_sheet_payload(data):
+        """Kenali snapshot sementara saat ActiveSheetChanged mendahului SheetCreated.
+
+        Pada sebagian urutan event Univer, sheet baru sempat dikirim sebagai satu
+        kolom placeholder ``custom_* / KOLOM 1`` sebelum handler SheetCreated
+        menyalin struktur Invoice dari sheet sumber. Snapshot sementara ini tidak
+        boleh mengganti state model atau dianggap sebagai penghapusan kolom amount.
+        """
+        if not isinstance(data, dict) or not bool(data.get("activeSheetChanged")):
+            return False
+
+        meta = data.get("sheetMeta")
+        meta = meta if isinstance(meta, dict) else {}
+        # Sheet yang sudah dikenali Kargo (termasuk draft yang selesai dibuat)
+        # harus selalu melewati validasi struktur normal.
+        if meta.get("is_new_sheet") or meta.get("template_config") or meta.get("no_invoice"):
+            return False
+
+        columns = data.get("columns")
+        if not isinstance(columns, list) or len(columns) != 1:
+            return False
+        column = columns[0]
+        if not isinstance(column, dict):
+            return False
+        key = str(column.get("key") or "")
+        title = str(column.get("title") or "").strip().upper()
+        if not key.startswith("custom_") or title != "KOLOM 1":
+            return False
+
+        rows = data.get("rows")
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            cells = row.get("cells")
+            if not isinstance(cells, dict):
+                continue
+            for cell in cells.values():
+                if isinstance(cell, dict):
+                    value = cell.get("value")
+                    formula = str(cell.get("formula") or "").strip()
+                else:
+                    value = cell
+                    formula = ""
+                if formula or (value is not None and str(value).strip()):
+                    return False
+        return True
+
     def _on_snapshot_available(self, payload):
         try:
             data = json.loads(payload or "{}")
+            if self._is_transient_blank_sheet_payload(data):
+                return
             snapshot = data.get("workbook") if isinstance(data, dict) else None
             if isinstance(snapshot, dict):
                 self._last_snapshot = snapshot
@@ -693,6 +787,14 @@ class InvoiceSheetContainer(QWidget):
         except (TypeError, ValueError, json.JSONDecodeError):
             return
         if not isinstance(data, dict):
+            return
+
+        # Ignore the transient blank snapshot that can arrive when Univer emits
+        # ActiveSheetChanged before SheetCreated. The SheetCreated handler will
+        # immediately send a fully initialized draft with its template metadata.
+        # This guard must run before the activation callback so the temporary
+        # placeholder column cannot overwrite active_template/active_columns.
+        if self._is_transient_blank_sheet_payload(data):
             return
 
         active_sheet_changed = bool(data.get("activeSheetChanged"))

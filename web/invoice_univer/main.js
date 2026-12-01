@@ -52,6 +52,9 @@ let univer = null
 let univerAPI = null
 let workbook = null
 let worksheet = null
+// Previous active sheet ID helps native SheetCreated handling regardless of
+// whether Univer emits ActiveSheetChanged before or after SheetCreated.
+let previousActiveSheetId = ''
 let bridge = null
 let locked = false
 let programmaticChange = false
@@ -63,6 +66,8 @@ let lastBridgeRows = []
 let sheetMetaById = {}
 let lastModelPayload = null
 let suppressSheetCreatedEvent = false
+// Prevent a system-assigned invoice name from being treated as a user edit.
+let pendingSystemSheetRenames = new Map()
 
 // Kargo Page Break Preview. The same pagination calculator is shared with
 // pdfmake so editor guides and the generated PDF use one layout definition.
@@ -458,7 +463,11 @@ function registerEvents() {
   if (events.ActiveSheetChanged) {
     eventDisposables.push(univerAPI.addEvent(events.ActiveSheetChanged, (params) => {
       if (!params?.activeSheet) return
-      worksheet = params.activeSheet
+      const nextSheet = params.activeSheet
+      const nextId = String(nextSheet.getSheetId?.() || '')
+      const currentId = String(worksheet?.getSheetId?.() || '')
+      if (currentId && currentId !== nextId) previousActiveSheetId = currentId
+      worksheet = nextSheet
       lastBridgeRows = []
       const meta = sheetMetaFor(worksheet)
       locked = ['LUNAS', 'BATAL'].includes(String(meta.status || '').toUpperCase())
@@ -473,23 +482,73 @@ function registerEvents() {
       if (!created || suppressSheetCreatedEvent) return
       const sheetId = String(created.getSheetId?.() || '')
       if (!sheetId || sheetMetaById[sheetId]) return
-      const baseMeta = sheetMetaFor(worksheet)
-      const newMeta = {
-        ...baseMeta,
-        no_invoice: '',
-        status: 'DRAFT',
-        template_name: baseMeta.template_name || 'Standar',
-        sheet_name: String(created.getSheetName?.() || 'Sheet'),
-        is_new_sheet: true,
+
+      // Univer versions/event paths may emit ActiveSheetChanged either before
+      // or after SheetCreated. Resolve the source sheet by identity rather than
+      // assuming the global worksheet still points to the previous sheet.
+      const currentSheet = worksheet
+      const currentId = String(currentSheet?.getSheetId?.() || '')
+      const previousSheet = previousActiveSheetId
+        ? workbook?.getSheetBySheetId?.(previousActiveSheetId)
+        : null
+      let sourceSheet = currentId && currentId !== sheetId
+        ? currentSheet
+        : (previousSheet && String(previousSheet.getSheetId?.() || '') !== sheetId
+          ? previousSheet : null)
+      if (!sourceSheet) {
+        const candidates = (workbook?.getSheets?.() || []).filter((item) =>
+          String(item.getSheetId?.() || '') !== sheetId
+        )
+        sourceSheet = candidates.reverse().find((item) => {
+          const meta = sheetMetaFor(item)
+          return Boolean(meta && Object.keys(meta).length)
+        }) || candidates[candidates.length - 1] || null
       }
+      const sourceId = String(sourceSheet?.getSheetId?.() || '')
+      const sourcePayload = sourceSheet ? buildBridgePayloadForSheet(sourceSheet) : null
+      const baseMeta = sourcePayload?.sheetMeta || sheetMetaFor(sourceSheet) || {}
+      const newName = String(created.getSheetName?.() || 'Sheet')
+      const newMeta = createDraftInvoiceSheetMeta(baseMeta, newName)
       setSheetMetaFor(created, newMeta)
-      if (lastModelPayload) {
-        const blankPayload = { ...cloneJson(lastModelPayload), rows: [], locked: false }
-        populateWorksheetFromModel(created, blankPayload)
+
+      // Univer's command guard still reflects the previous active sheet here.
+      // Unlock synchronously before initializing a new draft from a LUNAS/BATAL
+      // sheet; the previous invoice data itself remains unchanged.
+      locked = false
+      document.body.classList.remove('kargo-locked')
+
+      const columns = Array.isArray(sourcePayload?.columns) && sourcePayload.columns.length
+        ? sourcePayload.columns
+        : (Array.isArray(lastModelPayload?.columns) ? lastModelPayload.columns : [])
+      const blankPayload = { columns: cloneJson(columns), rows: [], locked: false }
+      const previousProgrammaticState = programmaticChange
+      let populated = false
+      try {
+        // Creating the new sheet is a system operation, not a user edit. Avoid
+        // intermediate snapshots while its header/column metadata is initialized.
+        programmaticChange = true
+        populated = !columns.length || populateWorksheetFromModel(created, blankPayload)
+      } finally {
+        programmaticChange = previousProgrammaticState
       }
+      if (columns.length && !populated) {
+        console.warn('[Kargo] Native sheet created, but its invoice template could not be copied.')
+      }
+
+      // The current active invoice may be LUNAS/BATAL. The new sheet is a
+      // separate draft, so unlock only the new active sheet, not the saved one.
+      previousActiveSheetId = sourceId
+      lastBridgeRows = []
       workbook?.setActiveSheet?.(created)
-      // Mark the workbook dirty when the user uses Univer's native + button.
-      scheduleSnapshot()
+      worksheet = created
+      lastBridgeRows = []
+      lastColumnKeys = columns.map((column) => String(column.key || ''))
+      lastModelPayload = cloneJson(blankPayload)
+      lastModelPayload.locked = false
+      // Notify Python again with the fully initialized draft metadata. This
+      // second activation snapshot is important when ActiveSheetChanged fired
+      // before SheetCreated and initially exposed Univer's blank default meta.
+      emitSnapshot({ activeSheetChanged: true })
     }))
   }
   if (events.BeforeSheetDelete) {
@@ -513,9 +572,16 @@ function registerEvents() {
     eventDisposables.push(univerAPI.addEvent(events.SheetNameChanged, (params) => {
       const target = params?.worksheet
       if (!target) return
+      const sheetId = String(target.getSheetId?.() || '')
+      const newName = String(params?.newName || target.getSheetName?.() || '')
+      const expectedSystemName = pendingSystemSheetRenames.get(sheetId)
+      if (expectedSystemName) pendingSystemSheetRenames.delete(sheetId)
       const meta = sheetMetaFor(target)
-      meta.sheet_name = String(params?.newName || target.getSheetName?.() || '')
+      meta.sheet_name = newName
       setSheetMetaFor(target, meta)
+      // The system rename has already been persisted in the same DB transaction.
+      // Do not trigger a second dirty/save cycle for this bookkeeping change.
+      if (expectedSystemName && expectedSystemName === newName) return
       scheduleSnapshot()
     }))
   }
@@ -535,9 +601,11 @@ function registerEvents() {
       const id = String(event?.id || '').toLowerCase()
       const isSheetCommand = id.includes('sheet.command') || id.includes('sheet.command.')
       // A paid/cancelled invoice sheet is immutable, but users must still be
-      // able to navigate to another sheet in the same workbook.
+      // able to navigate or create a separate draft sheet in the same workbook.
+      // Keep all other sheet mutations blocked while a terminal invoice is active.
       const isSheetActivation = /active|activate|switch/.test(id)
-      if (isSheetCommand && !isSheetActivation) event.cancel = true
+      const isInsertSheet = id === 'sheet.command.insert-sheet'
+      if (isSheetCommand && !isSheetActivation && !isInsertSheet) event.cancel = true
     }))
   }
 }
@@ -756,6 +824,26 @@ function buildBridgePayload() {
   }
 }
 
+function buildBridgePayloadForSheet(targetSheet) {
+  if (!targetSheet) return null
+  const originalSheet = worksheet
+  const originalBridgeRows = lastBridgeRows
+  const originalColumnKeys = lastColumnKeys
+  try {
+    worksheet = targetSheet
+    // Do not let row-token reconciliation borrow signatures from another sheet.
+    lastBridgeRows = []
+    return buildBridgePayload()
+  } catch (error) {
+    console.warn('[Kargo] Unable to capture source sheet for a new invoice draft', error)
+    return null
+  } finally {
+    worksheet = originalSheet
+    lastBridgeRows = originalBridgeRows
+    lastColumnKeys = originalColumnKeys
+  }
+}
+
 async function emitSnapshot(options = {}) {
   if (!worksheet || programmaticChange) return
   try {
@@ -866,6 +954,7 @@ function createWorkbookFromModel(payload) {
     const id = `kargo_invoice_${newId()}`
     workbook = univerAPI.createWorkbook({ id, name: 'Invoice Kargo' })
     worksheet = workbook.getActiveSheet()
+    previousActiveSheetId = String(worksheet?.getSheetId?.() || '')
     const columns = Array.isArray(payload.columns) ? payload.columns : []
     const rows = Array.isArray(payload.rows) ? payload.rows : []
     if (!populateWorksheetFromModel(worksheet, payload)) throw new Error('Gagal membuat sheet invoice.')
@@ -1031,6 +1120,10 @@ function restoreWorkbook(snapshot, sheetsMetadata = []) {
       try { univerAPI.disposeUnit(workbook.getId()) } catch (_) { /* Ignore old workbook. */ }
     }
     workbook = univerAPI.createWorkbook(snapshot)
+    // The previous workbook may have left the UI in a terminal lock state.
+    // Restore sheet names before applying the new workbook's active-sheet lock.
+    locked = false
+    document.body.classList.remove('kargo-locked')
     const snapshotCustom = snapshot.custom && typeof snapshot.custom === 'object' ? snapshot.custom : {}
     sheetMetaById = cloneJson(snapshotCustom.kargoInvoiceSheets || {})
     const restoredSheets = workbook.getSheets?.() || []
@@ -1046,7 +1139,18 @@ function restoreWorkbook(snapshot, sheetsMetadata = []) {
         sheetMetaById[actualSheetId] = cloneJson(sheetData.sheetMeta || {})
       }
       if (sheetData.sheetMeta && typeof sheetData.sheetMeta === 'object') {
-        setSheetMetaFor(targetSheet, sheetData.sheetMeta)
+        const restoredMeta = cloneJson(sheetData.sheetMeta)
+        const canonicalName = String(restoredMeta.sheet_name || '').trim()
+        if (canonicalName && String(targetSheet.getSheetName?.() || '') !== canonicalName) {
+          try {
+            // sheet_id is stable across save/reload; metadata from invoice_header
+            // is authoritative when an invoice number was allocated on save.
+            targetSheet.setName(canonicalName)
+          } catch (error) {
+            console.warn('[Kargo] Unable to restore canonical invoice sheet name', canonicalName, error)
+          }
+        }
+        setSheetMetaFor(targetSheet, restoredMeta)
       }
       const rowMetadata = Array.isArray(sheetData.rows) ? sheetData.rows : []
       rowMetadata.forEach((rowData, index) => {
@@ -1063,6 +1167,7 @@ function restoreWorkbook(snapshot, sheetsMetadata = []) {
     const requestedActiveId = String(snapshotCustom.kargoActiveSheetId || '')
     const requestedActive = requestedActiveId ? workbook.getSheetBySheetId(requestedActiveId) : null
     worksheet = requestedActive || restoredSheets[0] || workbook.getActiveSheet()
+    previousActiveSheetId = String(worksheet?.getSheetId?.() || '')
     if (requestedActive) workbook.setActiveSheet(requestedActive)
     const activeMeta = sheetMetaFor(worksheet)
     locked = ['LUNAS', 'BATAL'].includes(String(activeMeta.status || '').toUpperCase())
@@ -1138,10 +1243,29 @@ function captureWorkbookPayload() {
   }
 }
 
+function createDraftInvoiceSheetMeta(baseMeta = {}, sheetName = 'Sheet') {
+  const source = baseMeta && typeof baseMeta === 'object' ? cloneJson(baseMeta) : {}
+  return {
+    ...source,
+    no_invoice: '',
+    status: 'DRAFT',
+    paid_total: 0,
+    subtotal: 0,
+    total_akhir: 0,
+    source_resi: [],
+    created_by_user_id: null,
+    created_by_username: '',
+    created_by_name: '',
+    sheet_name: String(sheetName || 'Sheet'),
+    is_new_sheet: true,
+  }
+}
+
 function addInvoiceSheet(payload) {
   if (!workbook || !payload) return null
   const name = String(payload.sheetName || `Invoice ${workbook.getSheets().length + 1}`)
   const previousLock = locked
+  const previousSheetId = String(worksheet?.getSheetId?.() || '')
   try {
     // Kargo can add a new invoice sheet even while the active invoice is locked.
     // The new sheet is a separate draft; the paid sheet remains immutable.
@@ -1160,21 +1284,26 @@ function addInvoiceSheet(payload) {
       rows: [],
       locked: false,
     }
-    if (!populateWorksheetFromModel(sheet, model)) {
+    const previousProgrammaticState = programmaticChange
+    let populated = false
+    try {
+      programmaticChange = true
+      populated = populateWorksheetFromModel(sheet, model)
+    } finally {
+      programmaticChange = previousProgrammaticState
+    }
+    if (!populated) {
       locked = previousLock
       document.body.classList.toggle('kargo-locked', locked)
       return null
     }
-    const meta = {
-      ...(payload.sheetMeta && typeof payload.sheetMeta === 'object' ? payload.sheetMeta : {}),
-      no_invoice: '',
-      status: 'DRAFT',
-      sheet_name: name,
-      is_new_sheet: true,
-    }
+    const meta = createDraftInvoiceSheetMeta(payload.sheetMeta || {}, name)
     setSheetMetaFor(sheet, meta)
     workbook.setActiveSheet(sheet)
+    previousActiveSheetId = previousSheetId
+    worksheet = sheet
     lastBridgeRows = []
+    lastColumnKeys = model.columns.map((column) => String(column.key || ''))
     locked = false
     lastModelPayload = cloneJson(model)
     document.body.classList.remove('kargo-locked')
@@ -1203,6 +1332,81 @@ function setInvoiceSheetMeta(sheetId, meta) {
   if (!sheet) return false
   setSheetMetaFor(sheet, meta)
   return true
+}
+
+function renameInvoiceSheet(sheetId, sheetName, metadata = {}) {
+  if (!workbook) return false
+  const id = String(sheetId || '').trim()
+  const name = String(sheetName || '').trim()
+  if (!id || !name) return false
+  const target = workbook.getSheetBySheetId(id)
+  if (!target || typeof target.setName !== 'function') return false
+
+  // Avoid an ambiguous Univer rename when a user-created sheet already uses
+  // the exact invoice number. The invoice remains saved; caller can report this.
+  const conflict = (workbook.getSheets?.() || []).some((item) =>
+    String(item.getSheetId?.() || '') !== id
+      && String(item.getSheetName?.() || '').trim().toUpperCase() === name.toUpperCase()
+  )
+  if (conflict) {
+    console.warn('[Kargo] Invoice sheet name is already used by another sheet:', name)
+    return false
+  }
+
+  const previousProgrammaticChange = programmaticChange
+  const previousLocked = locked
+  programmaticChange = true
+  // The target is a newly persisted DRAFT sheet. Temporarily bypass a lock
+  // inherited from another active LUNAS/BATAL sheet for this one system rename.
+  locked = false
+  document.body.classList.remove('kargo-locked')
+  pendingSystemSheetRenames.set(id, name)
+  try {
+    const currentName = String(target.getSheetName?.() || '')
+    if (currentName === name) pendingSystemSheetRenames.delete(id)
+    else target.setName(name)
+    const actualName = String(target.getSheetName?.() || '')
+    if (actualName !== name) {
+      pendingSystemSheetRenames.delete(id)
+      console.warn('[Kargo] Univer rejected the invoice sheet name:', name, actualName)
+      return false
+    }
+    const currentMeta = sheetMetaFor(target)
+    const savedMeta = {
+      ...currentMeta,
+      ...(metadata && typeof metadata === 'object' ? cloneJson(metadata) : {}),
+      sheet_name: name,
+    }
+    // A successful database rename marks this sheet as persisted, not a draft.
+    delete savedMeta.is_new_sheet
+    setSheetMetaFor(target, savedMeta)
+    return true
+  } catch (error) {
+    pendingSystemSheetRenames.delete(id)
+    console.warn('[Kargo] Invoice sheet rename failed:', name, error)
+    return false
+  } finally {
+    programmaticChange = previousProgrammaticChange
+    locked = previousLocked
+    document.body.classList.toggle('kargo-locked', locked)
+  }
+}
+
+function renameInvoiceSheets(entries) {
+  if (!Array.isArray(entries)) return JSON.stringify([])
+  const results = entries.map((entry) => {
+    const sheetId = String(entry?.sheetId || '').trim()
+    const sheetName = String(entry?.sheetName || '').trim()
+    const metadata = entry?.metadata && typeof entry.metadata === 'object' ? entry.metadata : {}
+    let renamed = false
+    try {
+      renamed = renameInvoiceSheet(sheetId, sheetName, metadata)
+    } catch (error) {
+      console.warn('[Kargo] Batch invoice sheet rename failed:', sheetId, error)
+    }
+    return { sheetId, sheetName, renamed }
+  })
+  return JSON.stringify(results)
 }
 
 function activateInvoiceSheet(sheetId) {
@@ -1539,6 +1743,8 @@ window.kargoGeneratePdf = async (pageSetup = {}, invoiceData = null, requestId =
 window.kargoCaptureWorkbook = () => captureWorkbookPayload()
 window.kargoAddInvoiceSheet = (payload) => addInvoiceSheet(payload)
 window.kargoSetInvoiceSheetMeta = (sheetId, meta) => setInvoiceSheetMeta(sheetId, meta)
+window.kargoRenameInvoiceSheet = (sheetId, sheetName, meta) => renameInvoiceSheet(sheetId, sheetName, meta)
+window.kargoRenameInvoiceSheets = (entries) => renameInvoiceSheets(entries)
 window.kargoActivateInvoiceSheet = (sheetId) => activateInvoiceSheet(sheetId)
 window.kargoSyncActiveSheetModel = (payload) => syncWorkbookFromModel(payload)
 window.kargoSetModelCell = (row, key, value, formula = '') => setModelCell(row, key, value, formula)

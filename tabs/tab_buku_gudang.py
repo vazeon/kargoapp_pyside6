@@ -40,7 +40,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QRadioButton,
     QStyledItemDelegate,
     QStyle,
     QTableWidget,
@@ -85,18 +84,14 @@ from utils.table_helper import (
 )
 from utils.validators import UppercaseValidator, get_decimal_validator, get_integer_validator
 from themes.modules.buku_gudang import (
-    get_buku_gudang_action_styles,
     get_buku_gudang_tabbar_styles,
     get_buku_gudang_menu_style,
     get_buku_gudang_styles,
     get_buku_gudang_tooltip_style,
     get_buku_gudang_status_colors,
-    get_dialog_pilih_penagih_styles,
 )
 from utils.input_style_helper import atur_tinggi_input, paksa_kapital_lineedit, terapkan_style_input_global
 
-BUKU_GUDANG_DIALOG_PENAGIH_MIN_WIDTH = 350
-BUKU_GUDANG_DIALOG_ACTION_GAP = 10
 BUKU_GUDANG_HEADER_MARGINS = (8, 0, 8, 0)
 BUKU_GUDANG_HEADER_SPACING = 6
 BUKU_GUDANG_PRIMARY_ROW_SPACING = 8
@@ -1014,67 +1009,6 @@ class DatabaseWorkerBukuGudang(QThread):
             self.error_occurred.emit(str(e))
 
 
-class DialogPilihPenagih(QDialog):
-    def __init__(self, nama_pengirim, nama_penerima, parent=None):
-        super().__init__(parent)
-        terapkan_style_input_global(self)
-        self.setWindowTitle("Pilih Pihak Tertagih")
-        self.setMinimumWidth(BUKU_GUDANG_DIALOG_PENAGIH_MIN_WIDTH)
-        self.nama_pengirim = str(nama_pengirim or "").strip()
-        self.nama_penerima = str(nama_penerima or "").strip()
-        dialog_styles = konversi_style_font_ke_point(get_dialog_pilih_penagih_styles())
-        self.setStyleSheet(dialog_styles["dialog"])
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("<b>Invoice ini akan ditagihkan kepada:</b>"))
-        self.rb_pengirim = QRadioButton(f"Pengirim ({self.nama_pengirim})")
-        self.rb_penerima = QRadioButton(f"Penerima ({self.nama_penerima})")
-        self.rb_ketiga = QRadioButton("Pihak Ketiga:")
-        self.rb_pengirim.setChecked(True)
-        self.txt_ketiga = QLineEdit()
-        self.txt_ketiga.setPlaceholderText("Ketik nama pihak ketiga...")
-        self.txt_ketiga.setEnabled(False)
-        self.txt_ketiga.setValidator(UppercaseValidator(self.txt_ketiga))
-        self.rb_ketiga.toggled.connect(
-            lambda: self.txt_ketiga.setEnabled(self.rb_ketiga.isChecked())
-        )
-        for widget in (
-            self.rb_pengirim,
-            self.rb_penerima,
-            self.rb_ketiga,
-            self.txt_ketiga,
-        ):
-            layout.addWidget(widget)
-        layout.addSpacing(BUKU_GUDANG_DIALOG_ACTION_GAP)
-        hbox_btn = QHBoxLayout()
-        self.btn_lanjut = QPushButton("Lanjutkan ke Invoice")
-        self.btn_lanjut.setStyleSheet(dialog_styles["btn_lanjut"])
-        self.btn_batal = QPushButton("Batal")
-        self.btn_batal.setStyleSheet(dialog_styles["btn_batal"])
-        hbox_btn.addWidget(self.btn_lanjut)
-        hbox_btn.addWidget(self.btn_batal)
-        layout.addLayout(hbox_btn)
-        self.btn_lanjut.clicked.connect(self.validasi_dan_lanjut)
-        self.btn_batal.clicked.connect(self.reject)
-
-    def validasi_dan_lanjut(self):
-        if self.rb_ketiga.isChecked() and not self.txt_ketiga.text().strip():
-            QMessageBox.warning(
-                self,
-                "Peringatan",
-                "Nama Pihak Ketiga tidak boleh kosong!",
-            )
-            self.txt_ketiga.setFocus()
-            return
-        self.accept()
-
-    def get_nama_client(self):
-        if self.rb_pengirim.isChecked():
-            return self.nama_pengirim
-        if self.rb_penerima.isChecked():
-            return self.nama_penerima
-        return self.txt_ketiga.text().strip().upper()
-
-
 class BukuGudangApprovalDialog(QDialog):
     def __init__(self, action, detail, parent=None):
         super().__init__(parent)
@@ -1302,22 +1236,6 @@ class TabBukuGudang(QWidget):
         )
         baris_utama.addWidget(self.txt_cari)
 
-        action_styles = konversi_style_font_ke_point(get_buku_gudang_action_styles())
-        self.btn_buat_invoice = QPushButton("Buat Invoice")
-        self.btn_buat_invoice.setStyleSheet(action_styles["btn_buat_invoice"])
-        self.btn_simpan_inv = QPushButton("Simpan")
-        self.btn_simpan_inv.setStyleSheet(action_styles["btn_simpan_inv"])
-        self.btn_simpan_inv.setVisible(False)
-        self.btn_batal_inv = QPushButton("Batal")
-        self.btn_batal_inv.setStyleSheet(action_styles["btn_batal_inv"])
-        self.btn_batal_inv.setVisible(False)
-        for tombol in (self.btn_buat_invoice, self.btn_simpan_inv, self.btn_batal_inv):
-            tombol.setFixedHeight(BUKU_GUDANG_HEADER_CONTROL_HEIGHT)
-            baris_utama.addWidget(tombol)
-        self.btn_buat_invoice.clicked.connect(self.aktifkan_mode_invoice)
-        self.btn_batal_inv.clicked.connect(self.batalkan_mode_invoice)
-        self.btn_simpan_inv.clicked.connect(self.proses_simpan_ke_invoice)
-
         self._perbarui_label_bulan()
         layout_header.addLayout(baris_utama)
         return layout_header
@@ -1349,26 +1267,8 @@ class TabBukuGudang(QWidget):
         dialog = BukuGudangApprovalDialog(aksi, detail, self)
         return dialog.exec() == QDialog.DialogCode.Accepted
 
-    def aktifkan_mode_invoice(self):
-        self.btn_buat_invoice.setVisible(False)
-        self.btn_simpan_inv.setVisible(True)
-        self.btn_batal_inv.setVisible(True)
-        QMessageBox.information(
-            self,
-            "Mode Invoice",
-            "Silakan blok/pilih baris resi yang ingin dijadikan Invoice, lalu klik 'Simpan'.",
-        )
-
-    def batalkan_mode_invoice(self):
-        self.btn_buat_invoice.setVisible(True)
-        self.btn_simpan_inv.setVisible(False)
-        self.btn_batal_inv.setVisible(False)
-        if self.tabs_wilayah.currentWidget() and hasattr(
-            self.tabs_wilayah.currentWidget(), 'tabel'
-        ):
-            self.tabs_wilayah.currentWidget().tabel.clearSelection()
-
-    def _ambil_baris_terseleksi_invoice(self, tabel):
+    def _ambil_baris_terseleksi(self, tabel):
+        """Ambil nomor baris yang dipilih tanpa bergantung pada mode fitur tertentu."""
         rows = []
         selection_model = tabel.selectionModel()
         if selection_model:
@@ -1376,10 +1276,6 @@ class TabBukuGudang(QWidget):
         if not rows:
             rows = [item.row() for item in tabel.selectedItems()]
         return sorted(set(rows))
-
-    def _ambil_text_item(self, tabel, row, col):
-        item = tabel.item(row, col)
-        return item.text().strip() if item else ""
 
     def _ambil_tab_widget_dari_tabel(self, tabel):
         widget = tabel.parentWidget()
@@ -1465,17 +1361,27 @@ class TabBukuGudang(QWidget):
         return hasil
 
     def _cari_tab_invoice(self):
+        """Cari Tab Invoice yang mendukung pembukaan invoice tersimpan."""
         win = self.window()
         if not win:
             return None
+
         tab_invoice = getattr(win, "tab_invoice", None)
-        if tab_invoice and hasattr(tab_invoice, "terima_data_baru"):
+        if callable(getattr(tab_invoice, "load_invoice_by_no", None)):
             return tab_invoice
+
         for widget in win.findChildren(QWidget):
-            if widget.__class__.__name__ == "TabInvoice" and hasattr(widget, "terima_data_baru"):
+            if (
+                widget.__class__.__name__ == "TabInvoice"
+                and callable(getattr(widget, "load_invoice_by_no", None))
+            ):
                 return widget
+
         for widget in win.findChildren(QWidget):
-            if hasattr(widget, "terima_data_baru") and hasattr(widget, "tabel_item_invoice"):
+            if (
+                callable(getattr(widget, "load_invoice_by_no", None))
+                and hasattr(widget, "tabel_item_invoice")
+            ):
                 return widget
         return None
 
@@ -1520,155 +1426,6 @@ class TabBukuGudang(QWidget):
             return int(revision)
         except (TypeError, ValueError):
             return None
-
-    def _baris_induk_resi(self, tabel, row):
-        return row
-
-    def _data_invoice_dari_baris(self, tabel, row):
-        no_resi = self._no_resi_dari_baris(tabel, row)
-        if not no_resi:
-            return None
-
-        parent_row = self._baris_induk_resi(tabel, row)
-        detail = db_service.ambil_detail_resi(no_resi)
-        if not detail:
-            return None
-
-        revision_ui = self._revision_dari_baris(tabel, parent_row)
-        try:
-            revision_db = int(detail[20] or 0)
-        except (TypeError, ValueError):
-            revision_db = None
-        if revision_ui is not None and revision_db is not None and revision_ui != revision_db:
-            QMessageBox.warning(
-                self,
-                "Data Resi Sudah Berubah",
-                f"Resi {no_resi} telah berubah setelah Buku Gudang dimuat.\n\n"
-                "Invoice tidak dapat diproses dari data lama. Silakan refresh Buku Gudang "
-                "lalu pilih Resi kembali.",
-            )
-            return None
-
-        return {
-            "no_resi": no_resi,
-            "pengirim": self._ambil_text_item(tabel, parent_row, self.KOL_PENGIRIM),
-            "penerima": self._ambil_text_item(tabel, parent_row, self.KOL_PENERIMA),
-            "tujuan": self._ambil_text_item(tabel, parent_row, self.KOL_KOTA_TUJUAN),
-            "nama_barang": str(detail[8] or ""),
-            "koli": str(detail[10] or "0"),
-            "berat": str(detail[9] or "0"),
-            "kubik": str(detail[11] or "0"),
-            "ongkir": str(detail[19] if detail[19] is not None else detail[12] or "0"),
-            "subtotal_ongkir": str(detail[19] if detail[19] is not None else detail[12] or "0"),
-            "jenis_pajak": str(detail[18] or "NONPAJAK").strip().upper(),
-            "revision": revision_db,
-            "kode_cabang": str(CURRENT_SESSION.get("kode_cabang", "PUSAT") or "PUSAT").strip().upper(),
-        }
-
-    def _kumpulkan_data_invoice(self, tabel, baris_terseleksi):
-        hasil = []
-        pengirim_pertama = penerima_pertama = None
-        beda_pengirim_dikonfirmasi = False
-        resi_sudah_diproses = set()
-        for row in baris_terseleksi:
-            if tabel.isRowHidden(row):
-                continue
-            no_resi = self._no_resi_dari_baris(tabel, row)
-            if not no_resi or no_resi in resi_sudah_diproses:
-                continue
-            resi_sudah_diproses.add(no_resi)
-            data = self._data_invoice_dari_baris(tabel, row)
-            if data is None:
-                continue
-            # Satu Invoice dari Resi tidak boleh mencampur PAJAK dan NONPAJAK.
-            jenis_pajak_data = str(data.get("jenis_pajak") or "NONPAJAK").strip().upper()
-            jenis_pajak_pertama = None
-            if hasil:
-                jenis_pajak_pertama = str(
-                    hasil[0].get("jenis_pajak") or "NONPAJAK"
-                ).strip().upper()
-            if jenis_pajak_pertama and jenis_pajak_data != jenis_pajak_pertama:
-                QMessageBox.warning(
-                    self,
-                    "Invoice Tidak Dapat Diproses",
-                    "Resi yang dipilih mengandung campuran PAJAK dan NONPAJAK.\n\n"
-                    "Satu Invoice hanya boleh berisi satu jenis pajak.\n"
-                    "Silakan pilih Resi dengan jenis pajak yang sama.",
-                )
-                return None
-            if not pengirim_pertama:
-                pengirim_pertama = data["pengirim"]
-                penerima_pertama = data["penerima"]
-            elif data["pengirim"] != pengirim_pertama and not beda_pengirim_dikonfirmasi:
-                jawaban = QMessageBox.question(
-                    self,
-                    "Konfirmasi",
-                    "Resi yang dipilih memiliki nama PENGIRIM yang berbeda-beda.\n"
-                    "Yakin ingin menggabungkannya ke dalam 1 Invoice?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                )
-                if jawaban == QMessageBox.StandardButton.No:
-                    return None
-                beda_pengirim_dikonfirmasi = True
-            hasil.append(data)
-        return hasil, pengirim_pertama, penerima_pertama
-
-    def _context_invoice_terpilih(self):
-        current_tab = self.tabs_wilayah.currentWidget()
-        if not current_tab or not hasattr(current_tab, "tabel"):
-            QMessageBox.warning(self, "Peringatan", "Tabel Buku Gudang tidak ditemukan.")
-            return None
-
-        tabel = current_tab.tabel
-        if getattr(current_tab, "_loading", False):
-            QMessageBox.information(self, "Memuat Data", "Tunggu sampai data selesai dimuat.")
-            return None
-        baris = self._ambil_baris_terseleksi_invoice(tabel)
-        if not baris:
-            QMessageBox.warning(self, "Peringatan", "Anda belum memilih resi satupun!")
-            return None
-
-        kumpulan = self._kumpulkan_data_invoice(tabel, baris)
-        if kumpulan is None:
-            return None
-
-        list_resi_data, pengirim, penerima = kumpulan
-        if not list_resi_data:
-            QMessageBox.warning(
-                self, "Peringatan", "Data resi yang dipilih tidak valid atau kosong."
-            )
-            return None
-        return list_resi_data, pengirim, penerima
-
-    def proses_simpan_ke_invoice(self):
-        context = self._context_invoice_terpilih()
-        if context is None:
-            return
-
-        list_resi_data, pengirim, penerima = context
-        dialog = DialogPilihPenagih(pengirim, penerima, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        tab_invoice = self._cari_tab_invoice()
-        if not tab_invoice:
-            QMessageBox.critical(
-                self,
-                "Tab Invoice Tidak Ditemukan",
-                "Data berhasil dibaca dari Buku Gudang, tetapi widget TabInvoice tidak ditemukan.\n"
-                "Pastikan tab invoice sudah dibuat di MainWindow dan instance-nya tidak dibuat ulang.",
-            )
-            return
-
-        tab_invoice.terima_data_baru(dialog.get_nama_client(), list_resi_data)
-        if not self._pindah_ke_tab_invoice(tab_invoice):
-            QMessageBox.information(
-                self,
-                "Data Invoice Siap",
-                "Data sudah dikirim ke draft invoice, tetapi aplikasi tidak menemukan "
-                "QTabWidget utama untuk berpindah otomatis.",
-            )
-        self.batalkan_mode_invoice()
 
     def _konfigurasi_tabel_gudang(self, tabel):
         tabel.setColumnCount(len(self.HEADERS))
@@ -2468,35 +2225,31 @@ class TabBukuGudang(QWidget):
 
     def _buat_action_context(self, menu, item, item_resi, row, jumlah_resi):
         mode_normal = self.row_sedang_diedit == -1
-        no_invoice = (
-            str(item_resi.data(self.ROLE_INVOICE_NO) or "").strip().upper()
-            if item_resi else ""
-        )
 
         if jumlah_resi > 1:
             return (
-                menu.addAction(f"🧾 Buat Invoice Gabungan ({jumlah_resi} Resi)")
-                if mode_normal else None,
                 None,
                 None,
                 None,
                 menu.addAction("✅ Tandai 'SELESAI' Massal") if mode_normal else None,
-                None,  # Aksi lihat invoice untuk multi-row
+                None,
             )
 
-        # Aksi Lihat Invoice (Secara Umum per Baris)
+        no_invoice = (
+            str(item_resi.data(self.ROLE_INVOICE_NO) or "").strip().upper()
+            if item_resi else ""
+        )
         action_lihat = menu.addAction("📄 Lihat Invoice") if mode_normal else None
         if action_lihat:
             action_lihat.setEnabled(bool(no_invoice))
 
         return (
-            menu.addAction("🧾 Buat Invoice dari Resi Ini") if mode_normal else None,
             menu.addAction("✏️ Edit Baris Ini") if mode_normal else None,
             menu.addAction("💾 Simpan Perubahan") if self.row_sedang_diedit == row else None,
             menu.addAction("❌ Batalkan Edit") if self.row_sedang_diedit == row else None,
             menu.addAction("✅ Tandai 'SELESAI'")
             if item.column() == self.KOL_STATUS and mode_normal else None,
-            action_lihat,  # Tambahkan ke tuple return
+            action_lihat,
         )
 
     def _actions_status_penagihan(self, menu, item, item_resi):
@@ -2666,8 +2419,7 @@ class TabBukuGudang(QWidget):
             self.ubah_status_penagihan_invoice(no_invoice, status_baru)
             return
 
-        # Unpack 6 tuple aksi
-        buat_invoice, edit, simpan, batal, selesai, lihat_invoice = actions
+        edit, simpan, batal, selesai, lihat_invoice = actions
 
         if action == lihat_invoice:
             no_invoice = (
@@ -2684,8 +2436,6 @@ class TabBukuGudang(QWidget):
             self.refresh_session_ui()
         elif action == selesai:
             self.tandai_selesai_massal(tabel)
-        elif action == buat_invoice:
-            self.proses_simpan_ke_invoice()
 
     def _pasang_validator_editor_inline(self, editor, col):
         if col == self.KOL_KOLI:
@@ -2996,7 +2746,7 @@ class TabBukuGudang(QWidget):
     def _simpan_state_tabel(self, tabel):
         if tabel is None:
             return
-        rows = self._ambil_baris_terseleksi_invoice(tabel)
+        rows = self._ambil_baris_terseleksi(tabel)
         self._table_state[id(tabel)] = {
             "vertical": tabel.verticalScrollBar().value(),
             "horizontal": tabel.horizontalScrollBar().value(),
@@ -3644,7 +3394,7 @@ class TabBukuGudang(QWidget):
     def _resi_terpilih_terlihat(self, tabel):
         return sorted({
             no_resi
-            for row in self._ambil_baris_terseleksi_invoice(tabel)
+            for row in self._ambil_baris_terseleksi(tabel)
             if not tabel.isRowHidden(row)
             for no_resi in [self._no_resi_dari_baris(tabel, row)]
             if no_resi
