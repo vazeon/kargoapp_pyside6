@@ -42,7 +42,7 @@ from delegates.status_delegate import (
 )
 
 import services.database_service as db_service
-import services.numbering_service as numbering_service
+from utils.number_preview_worker import NumberPreviewWorker
 from utils.input_style_helper import (
     atur_tinggi_input,
     paksa_kapital_lineedit,
@@ -613,6 +613,13 @@ class TabManifest(QWidget):
         self._zoom_tabel_manifest_sudah_diterapkan = False
         self._sedang_memuat_tabel = False
         self._sedang_memproses_manifest = False
+        self._preview_no_manifest_generation = 0
+        self._timer_preview_no_manifest = QTimer(self)
+        self._timer_preview_no_manifest.setSingleShot(True)
+        self._timer_preview_no_manifest.setInterval(140)
+        self._timer_preview_no_manifest.timeout.connect(
+            self._request_preview_no_manifest
+        )
 
         self._tinggi_input_manifest_sudah_diterapkan = False
 
@@ -1411,22 +1418,55 @@ class TabManifest(QWidget):
             )
 
     def generate_no_manifest(self):
+        """Jadwalkan preview nomor Manifest tanpa mencadangkan nomor resmi."""
+        self._preview_no_manifest_generation += 1
+        if self._timer_preview_no_manifest.isActive():
+            self._timer_preview_no_manifest.stop()
+
         if self.is_edit_mode:
             self.txt_no_manifest.setText(self.edit_manifest_id)
+            self.txt_no_manifest.setToolTip("Nomor Manifest yang sedang diedit.")
             return
 
-        wilayah = self.cb_filter_wilayah.currentText().strip().upper()
-        try:
-            result = numbering_service.peek_next_number(
-                "MANIFEST",
-                self._kode_cabang_aktif(),
-                wilayah=wilayah,
-                tanggal=QDate.currentDate().toString("yyyy-MM-dd"),
-            )
-            self.txt_no_manifest.setText(result.nomor)
-        except Exception as exc:
-            print(f"[Manifest] Gagal menghasilkan nomor manifest fixed: {exc}")
-            self.txt_no_manifest.clear()
+        # Preview adalah pembacaan read-only. Nomor final tetap dialokasikan
+        # satu per satu oleh Supabase di dalam transaksi Simpan Manifest.
+        self._timer_preview_no_manifest.start()
+
+    def _request_preview_no_manifest(self):
+        if self.is_edit_mode or self._sedang_memproses_manifest:
+            return
+        generation = self._preview_no_manifest_generation
+        worker = NumberPreviewWorker(
+            generation,
+            "MANIFEST",
+            self._kode_cabang_aktif(),
+            wilayah=self.cb_filter_wilayah.currentText().strip().upper(),
+            tanggal=QDate.currentDate().toString("yyyy-MM-dd"),
+        )
+        worker.result_ready.connect(self._terima_preview_no_manifest)
+        worker.error_occurred.connect(self._gagal_preview_no_manifest)
+        worker.start()
+
+    def _terima_preview_no_manifest(self, generation, nomor):
+        if generation != self._preview_no_manifest_generation or self.is_edit_mode:
+            return
+        nomor = str(nomor or "").strip().upper()
+        if not nomor:
+            return
+        self.txt_no_manifest.setText(nomor)
+        self.txt_no_manifest.setToolTip(
+            "Nomor perkiraan dari counter penomoran. "
+            "Nomor final dikonfirmasi server saat Simpan."
+        )
+
+    def _gagal_preview_no_manifest(self, generation, pesan):
+        if generation != self._preview_no_manifest_generation or self.is_edit_mode:
+            return
+        self.txt_no_manifest.setText("—")
+        self.txt_no_manifest.setToolTip(
+            "Preview nomor Manifest belum tersedia. "
+            f"Nomor final tetap diminta saat Simpan. Detail: {pesan}"
+        )
 
     def refresh_tahun_filter(self):
         pilihan_sebelumnya = self.cb_tahun_filter.currentText().strip()
@@ -1820,13 +1860,11 @@ class TabManifest(QWidget):
         return QDate.currentDate().toString("yyyy-MM-dd")
 
     def _siapkan_proses_manifest(self):
-        manifest_id = (
-            self.edit_manifest_id
-            if self.is_edit_mode
-            else self.txt_no_manifest.text().strip()
-        )
-        if not manifest_id:
-            QMessageBox.warning(self, "Peringatan", "Nomor manifest belum tersedia.")
+        # ID lama wajib ada saat edit. Untuk Manifest baru, nomor final belum
+        # dialokasikan dan akan dibuat atomik di database saat proses Simpan.
+        manifest_id = self.edit_manifest_id if self.is_edit_mode else ""
+        if self.is_edit_mode and not manifest_id:
+            QMessageBox.warning(self, "Peringatan", "Nomor manifest untuk edit tidak tersedia.")
             return None
 
         resi = self._ambil_resi_terpilih_manifest()
@@ -1866,7 +1904,11 @@ class TabManifest(QWidget):
             )
             return False
         if not self.is_edit_mode and hasil:
+            self._preview_no_manifest_generation += 1
+            if self._timer_preview_no_manifest.isActive():
+                self._timer_preview_no_manifest.stop()
             self.txt_no_manifest.setText(str(hasil).strip().upper())
+            self.txt_no_manifest.setToolTip("Nomor Manifest resmi yang berhasil disimpan.")
         return True
 
     def _selesaikan_proses_manifest(self):

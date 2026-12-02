@@ -14,12 +14,11 @@ from typing import Any, Dict, Optional
 from config import CURRENT_SESSION
 from audit_context import install_sqlite_audit_functions, set_sqlite_audit_sync
 from supabase_client import supabase
-import services.numbering_service as numbering_service
 
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 50
-TABLES = {"data_resi", "data_resi_detail", "cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "buku_gudang", "manifest"}
+TABLES = {"data_resi", "data_resi_detail", "cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "buku_gudang", "manifest", "invoice_workbook", "invoice_header", "invoice_detail", "invoice_payment", "invoice_resi"}
 MASTER_TABLES = {"cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "buku_gudang", "manifest"}
 
 
@@ -120,7 +119,56 @@ SYNC_COLUMNS = {
         "created_by_user_id", "created_by_username", "created_by_name",
         "updated_by_user_id", "updated_by_username", "updated_by_name",
     },
+    "invoice_workbook": {
+        "workbook_id", "no_workbook", "client", "tanggal", "snapshot_json",
+        "sheet_order_json", "metadata_json", "created_at", "updated_at",
+        "created_by_user_id", "created_by_username", "created_by_name",
+        "updated_by_user_id", "updated_by_username", "updated_by_name",
+    },
+    "invoice_header": {
+        "no_invoice", "tanggal", "client", "tipe_invoice", "jenis_pajak",
+        "subtotal", "total_akhir", "status", "created_at", "metadata_json",
+        "template_version", "updated_at", "workbook_id", "sheet_id",
+        "sheet_name", "sheet_order", "created_by_user_id",
+        "created_by_username", "created_by_name", "updated_by_user_id",
+        "updated_by_username", "updated_by_name",
+    },
+    "invoice_detail": {
+        "no_invoice", "nomor_urut", "data_kolom", "nominal_subtotal",
+        "created_by_user_id", "created_by_username", "created_by_name",
+        "updated_by_user_id", "updated_by_username", "updated_by_name",
+    },
+    "invoice_payment": {
+        "payment_id", "no_invoice", "tanggal", "nominal", "metode",
+        "referensi", "catatan", "created_at", "created_by_user_id",
+        "created_by_username", "created_by_name",
+    },
+    "invoice_resi": {
+        "no_invoice", "no_resi", "kode_cabang", "created_at",
+        "created_by_user_id", "created_by_username", "created_by_name",
+        "updated_by_user_id", "updated_by_username", "updated_by_name",
+    },
 }
+
+SYNC_REQUIRED = {
+    "data_resi": {"no_resi", "kode_cabang", "sync_id"},
+    "data_resi_detail": {"no_resi", "sync_id"},
+    "cabang_wilayah": {"kode_cabang", "kode_wilayah", "sync_id"},
+    "numbering_settings": {"kode_cabang", "document_type", "sync_id"},
+    "numbering_counters": {"kode_cabang", "document_type", "series_code", "sync_id"},
+    "master_penerima": {"id_penerima", "kode_cabang", "sync_id"},
+    "master_pengirim": {"id_pengirim", "kode_cabang", "sync_id"},
+    "truk": {"kode_cabang", "no_polisi", "sync_id"},
+    "kapal": {"nama_kapal", "sync_id"},
+    "buku_gudang": {"id_gudang", "kode_cabang", "sync_id"},
+    "manifest": {"id_manifest", "kode_cabang", "sync_id"},
+    "invoice_workbook": {"workbook_id", "no_workbook"},
+    "invoice_header": {"no_invoice"},
+    "invoice_detail": {"no_invoice", "nomor_urut"},
+    "invoice_payment": {"payment_id", "no_invoice"},
+    "invoice_resi": {"no_invoice", "no_resi"},
+}
+
 
 MAHKOTA_FIXED_CABANG_WILAYAH = {
     ("SBY", "KALTIM"): "KT",
@@ -144,19 +192,6 @@ MAHKOTA_FIXED_BRANCH_RULES = {
     },
 }
 
-SYNC_REQUIRED = {
-    "data_resi": {"no_resi", "kode_cabang", "sync_id"},
-    "data_resi_detail": {"no_resi", "sync_id"},
-    "cabang_wilayah": {"kode_cabang", "kode_wilayah", "sync_id"},
-    "numbering_settings": {"kode_cabang", "document_type", "sync_id"},
-    "numbering_counters": {"kode_cabang", "document_type", "series_code", "sync_id"},
-    "master_penerima": {"id_penerima", "kode_cabang", "sync_id"},
-    "master_pengirim": {"id_pengirim", "kode_cabang", "sync_id"},
-    "truk": {"kode_cabang", "no_polisi", "sync_id"},
-    "kapal": {"nama_kapal", "sync_id"},
-    "buku_gudang": {"id_gudang", "kode_cabang", "sync_id"},
-    "manifest": {"id_manifest", "kode_cabang", "sync_id"},
-}
 
 
 
@@ -428,6 +463,18 @@ def _json_payload(table_name: str, value: Any) -> Dict[str, Any]:
             if key in payload:
                 payload[key] = _to_int(payload.get(key), 0)
         payload["aktif"] = 1 if payload.get("aktif", True) else 0
+
+    elif table == "invoice_header":
+        for key in ("subtotal", "total_akhir", "template_version", "sheet_order"):
+            if key in payload:
+                payload[key] = _to_int(payload.get(key), 0)
+
+    elif table == "invoice_detail":
+        payload["nomor_urut"] = _to_int(payload.get("nomor_urut"), 1)
+        payload["nominal_subtotal"] = _to_int(payload.get("nominal_subtotal"), 0)
+
+    elif table == "invoice_payment":
+        payload["nominal"] = _to_int(payload.get("nominal"), 0)
 
     if isinstance(payload.get("rincian_json"), str):
         raw = payload.get("rincian_json") or "[]"
@@ -917,8 +964,14 @@ def _same_manifest_business_state(local: Dict[str, Any], remote: Dict[str, Any])
 def _server_upsert(table_name: str, operation: str, payload: Dict[str, Any]) -> None:
     clean = _json_payload(table_name, payload)
 
-    # Server memakai soft-delete: row tetap ada, tetapi deleted_at diisi.
-    if operation == "DELETE":
+    # Modul operasional lama memakai soft-delete. Tabel Invoice memakai
+    # DELETE fisik yang direkam oleh sync_changes, karena skema lokalnya tidak
+    # mempunyai deleted_at dan child dapat diganti ulang dalam transaksi.
+    if operation == "DELETE" and table_name in {
+        "data_resi", "data_resi_detail", "cabang_wilayah", "numbering_settings",
+        "numbering_counters", "master_penerima", "master_pengirim", "truk",
+        "kapal", "buku_gudang", "manifest",
+    }:
         clean["deleted_at"] = _utc_now()
 
     # Supabase menjaga kolom identitas internal. Untuk detail barang, `sync_id`
@@ -1262,8 +1315,108 @@ def _server_upsert(table_name: str, operation: str, payload: Dict[str, Any]) -> 
             raise RuntimeError(
                 f"Push Manifest {manifest_id} tidak dikonfirmasi oleh server; periksa RLS dan row target."
             )
+    elif table_name == "invoice_workbook":
+        if operation == "DELETE":
+            response = supabase.table("invoice_workbook").delete().eq(
+                "workbook_id", clean["workbook_id"]
+            ).execute()
+        else:
+            remote_rows = (supabase.table("invoice_workbook").select(
+                "created_by_user_id,created_by_username,created_by_name"
+            ).eq("workbook_id", clean["workbook_id"]).limit(1).execute()).data or []
+            if remote_rows:
+                for field in ("created_by_user_id", "created_by_username", "created_by_name"):
+                    if remote_rows[0].get(field) not in (None, ""):
+                        clean[field] = remote_rows[0][field]
+            response = supabase.table("invoice_workbook").upsert(
+                clean, on_conflict="workbook_id"
+            ).execute()
+    elif table_name == "invoice_header":
+        if operation == "DELETE":
+            response = supabase.table("invoice_header").delete().eq(
+                "no_invoice", clean["no_invoice"]
+            ).execute()
+        else:
+            remote_rows = (supabase.table("invoice_header").select(
+                "created_by_user_id,created_by_username,created_by_name"
+            ).eq("no_invoice", clean["no_invoice"]).limit(1).execute()).data or []
+            if remote_rows:
+                for field in ("created_by_user_id", "created_by_username", "created_by_name"):
+                    if remote_rows[0].get(field) not in (None, ""):
+                        clean[field] = remote_rows[0][field]
+            clean.pop("id", None)
+            response = supabase.table("invoice_header").upsert(
+                clean, on_conflict="no_invoice"
+            ).execute()
+    elif table_name == "invoice_detail":
+        if operation == "DELETE":
+            response = (supabase.table("invoice_detail").delete()
+                        .eq("no_invoice", clean["no_invoice"])
+                        .eq("nomor_urut", clean["nomor_urut"]).execute())
+        else:
+            remote_rows = (supabase.table("invoice_detail").select(
+                "created_by_user_id,created_by_username,created_by_name"
+            ).eq("no_invoice", clean["no_invoice"])
+             .eq("nomor_urut", clean["nomor_urut"]).limit(1).execute()).data or []
+            if remote_rows:
+                for field in ("created_by_user_id", "created_by_username", "created_by_name"):
+                    if remote_rows[0].get(field) not in (None, ""):
+                        clean[field] = remote_rows[0][field]
+            clean.pop("id", None)
+            response = supabase.table("invoice_detail").upsert(
+                clean, on_conflict="no_invoice,nomor_urut"
+            ).execute()
+    elif table_name == "invoice_payment":
+        if operation == "DELETE":
+            response = supabase.table("invoice_payment").delete().eq(
+                "payment_id", clean["payment_id"]
+            ).execute()
+        else:
+            remote_rows = (supabase.table("invoice_payment").select(
+                "created_by_user_id,created_by_username,created_by_name"
+            ).eq("payment_id", clean["payment_id"]).limit(1).execute()).data or []
+            if remote_rows:
+                for field in ("created_by_user_id", "created_by_username", "created_by_name"):
+                    if remote_rows[0].get(field) not in (None, ""):
+                        clean[field] = remote_rows[0][field]
+            response = supabase.table("invoice_payment").upsert(
+                clean, on_conflict="payment_id"
+            ).execute()
+    elif table_name == "invoice_resi":
+        if operation == "DELETE":
+            response = (supabase.table("invoice_resi").delete()
+                        .eq("no_invoice", clean["no_invoice"])
+                        .eq("no_resi", clean["no_resi"]).execute())
+        else:
+            remote_rows = (supabase.table("invoice_resi").select(
+                "created_by_user_id,created_by_username,created_by_name"
+            ).eq("no_invoice", clean["no_invoice"])
+             .eq("no_resi", clean["no_resi"]).limit(1).execute()).data or []
+            if remote_rows:
+                for field in ("created_by_user_id", "created_by_username", "created_by_name"):
+                    if remote_rows[0].get(field) not in (None, ""):
+                        clean[field] = remote_rows[0][field]
+            clean.pop("id", None)
+            response = supabase.table("invoice_resi").upsert(
+                clean, on_conflict="no_invoice,no_resi"
+            ).execute()
     else:
         raise ValueError(f"Tabel sync belum didukung: {table_name}")
+
+    if table_name.startswith("invoice_"):
+        verified = _server_invoice_row(table_name, clean)
+        if operation == "DELETE":
+            if verified is not None:
+                raise RuntimeError(
+                    f"Penghapusan {table_name} belum terkonfirmasi di Supabase; "
+                    "periksa RLS dan hak DELETE."
+                )
+        elif verified is None or not _same_invoice_business_state(table_name, clean, verified):
+            raise RuntimeError(
+                f"Penyimpanan {table_name} belum terkonfirmasi di Supabase; "
+                "periksa RLS, skema kolom, dan unique index."
+            )
+        return
 
     if getattr(response, "data", None) is None:
         # Client biasanya melempar exception bila HTTP/API gagal.
@@ -1271,6 +1424,435 @@ def _server_upsert(table_name: str, operation: str, payload: Dict[str, Any]) -> 
         # konfigurasi return representation dapat kosong.
         return
 
+
+
+def _invoice_text(value: Any, default: str = "") -> str:
+    """Represent JSON-capable remote values as the TEXT format used by SQLite."""
+    if value is None:
+        return default
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return str(value)
+
+
+def _server_invoice_row(table_name: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Read the current server row using stable Invoice business identity."""
+    query = supabase.table(table_name).select("*")
+    if table_name == "invoice_workbook":
+        query = query.eq("workbook_id", str(payload.get("workbook_id") or "").strip())
+    elif table_name == "invoice_header":
+        query = query.eq("no_invoice", str(payload.get("no_invoice") or "").strip())
+    elif table_name == "invoice_detail":
+        query = query.eq("no_invoice", str(payload.get("no_invoice") or "").strip()).eq(
+            "nomor_urut", _to_int(payload.get("nomor_urut"), 0)
+        )
+    elif table_name == "invoice_payment":
+        query = query.eq("payment_id", str(payload.get("payment_id") or "").strip())
+    elif table_name == "invoice_resi":
+        query = query.eq("no_invoice", str(payload.get("no_invoice") or "").strip()).eq(
+            "no_resi", str(payload.get("no_resi") or "").strip()
+        )
+    else:
+        return None
+    rows = query.limit(1).execute().data or []
+    return rows[0] if rows and isinstance(rows[0], dict) else None
+
+
+def _invoice_value_equal(left: Any, right: Any, field: str) -> bool:
+    if field in {"created_at", "updated_at"}:
+        left_dt, right_dt = _parse_dt(left), _parse_dt(right)
+        if left_dt is not None and right_dt is not None:
+            return left_dt == right_dt
+    if field in {"metadata_json", "snapshot_json", "sheet_order_json", "data_kolom"}:
+        def canonical(value):
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    return value.strip()
+            if isinstance(value, (dict, list)):
+                return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            return value
+        return canonical(left) == canonical(right)
+    if left in (None, "") and right in (None, ""):
+        return True
+    if isinstance(left, (int, float)) or isinstance(right, (int, float)):
+        try:
+            return _to_float(left) == _to_float(right)
+        except (TypeError, ValueError):
+            pass
+    return str(left).strip() == str(right).strip()
+
+
+def _same_invoice_business_state(table_name: str, local: Dict[str, Any], remote: Dict[str, Any]) -> bool:
+    ignored = {
+        "created_at", "updated_at", "created_by_user_id", "created_by_username",
+        "created_by_name", "updated_by_user_id", "updated_by_username", "updated_by_name",
+    }
+    fields = set(SYNC_COLUMNS[table_name]) - ignored
+    return all(_invoice_value_equal(local.get(field), remote.get(field), field) for field in fields)
+
+
+def _invoice_push_conflict(
+    conn, table_name: str, operation: str, payload: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Protect concurrent edits; identical retries remain idempotent."""
+    remote = _server_invoice_row(table_name, payload)
+    if remote is None:
+        return None
+
+    # An identical DELETE means the row still exists unchanged on the server;
+    # it is safe to replay the delete. This is important for detail rows that
+    # are replaced atomically by simpan_workbook_invoice().
+    if _same_invoice_business_state(table_name, payload, remote):
+        return None
+
+    # For detail/payment/Invoice-Resi, the parent header is the version fence.
+    # Read its business fields as well as timestamp: a parent upsert originating
+    # from this same local save must not make every child look remotely newer.
+    if table_name in {"invoice_detail", "invoice_payment", "invoice_resi"}:
+        no_invoice = str(payload.get("no_invoice") or "").strip().upper()
+        parent_fields = tuple(sorted(SYNC_COLUMNS["invoice_header"]))
+        parent_select = ",".join(parent_fields)
+        local_row = conn.execute(
+            f"SELECT {parent_select} FROM invoice_header WHERE UPPER(no_invoice)=? LIMIT 1",
+            (no_invoice,),
+        ).fetchone() if no_invoice else None
+        remote_parent_rows = (supabase.table("invoice_header").select(
+            parent_select
+        ).eq("no_invoice", no_invoice).limit(1).execute()).data or [] if no_invoice else []
+        if local_row and remote_parent_rows:
+            local_parent = dict(zip(parent_fields, local_row))
+            remote_parent = remote_parent_rows[0]
+            local_dt = _parse_dt(local_parent.get("updated_at"))
+            remote_dt = _parse_dt(remote_parent.get("updated_at"))
+            if remote_dt is not None and local_dt is not None:
+                if remote_dt > local_dt:
+                    # A newer parent timestamp is a reliable version fence;
+                    # retain both snapshots even if the header fields happen
+                    # to be unchanged (another PC may have edited only details).
+                    return remote_parent
+                if local_dt > remote_dt:
+                    return None
+            if _same_invoice_business_state(
+                "invoice_header", local_parent, remote_parent
+            ):
+                return None
+            return remote_parent
+        # Missing parent on either side is unusual; fail closed as a conflict.
+        return remote
+
+    local_dt = _parse_dt(payload.get("updated_at"))
+    remote_dt = _parse_dt(remote.get("updated_at"))
+    if remote_dt is not None and local_dt is not None:
+        if remote_dt > local_dt:
+            return remote
+        if local_dt > remote_dt:
+            return None
+    # Equal/missing timestamps plus different contents is ambiguous. Preserve
+    # both snapshots as a conflict instead of silently choosing either side.
+    return remote
+
+
+def _apply_remote_invoice_row(
+    conn, table_name: str, payload: Dict[str, Any], operation: str = "UPSERT"
+) -> bool:
+    """Apply one remote Invoice row without copying SQLite-local integer IDs."""
+    if table_name not in {
+        "invoice_workbook", "invoice_header", "invoice_detail",
+        "invoice_payment", "invoice_resi",
+    }:
+        return False
+
+    if table_name == "invoice_workbook":
+        key = str(payload.get("workbook_id") or "").strip()
+        if not key:
+            return False
+        if operation == "DELETE":
+            conn.execute("DELETE FROM invoice_workbook WHERE workbook_id=?", (key,))
+            return True
+        fields = (
+            "no_workbook", "client", "tanggal", "snapshot_json", "sheet_order_json",
+            "metadata_json", "created_at", "updated_at", "created_by_user_id",
+            "created_by_username", "created_by_name", "updated_by_user_id",
+            "updated_by_username", "updated_by_name",
+        )
+        values = {
+            "workbook_id": key,
+            **{field: _invoice_text(payload.get(field)) if field in {
+                "snapshot_json", "sheet_order_json", "metadata_json"
+            } else payload.get(field) for field in fields},
+        }
+        existing = conn.execute(
+            "SELECT 1 FROM invoice_workbook WHERE workbook_id=? LIMIT 1", (key,)
+        ).fetchone()
+        if existing:
+            assignments = ", ".join(f'"{field}"=?' for field in fields)
+            conn.execute(
+                f"UPDATE invoice_workbook SET {assignments} WHERE workbook_id=?",
+                tuple(values[field] for field in fields) + (key,),
+            )
+        else:
+            columns = ("workbook_id",) + fields
+            conn.execute(
+                f"INSERT INTO invoice_workbook ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                tuple(values[field] for field in columns),
+            )
+        return True
+
+    if table_name == "invoice_header":
+        key = str(payload.get("no_invoice") or "").strip().upper()
+        if not key:
+            return False
+        if operation == "DELETE":
+            conn.execute("DELETE FROM invoice_header WHERE no_invoice=?", (key,))
+            return True
+        fields = (
+            "tanggal", "client", "tipe_invoice", "jenis_pajak", "subtotal",
+            "total_akhir", "status", "created_at", "metadata_json", "template_version",
+            "updated_at", "workbook_id", "sheet_id", "sheet_name", "sheet_order",
+            "created_by_user_id", "created_by_username", "created_by_name",
+            "updated_by_user_id", "updated_by_username", "updated_by_name",
+        )
+        values = {
+            field: _invoice_text(payload.get(field)) if field == "metadata_json" else payload.get(field)
+            for field in fields
+        }
+        existing = conn.execute(
+            "SELECT 1 FROM invoice_header WHERE no_invoice=? LIMIT 1", (key,)
+        ).fetchone()
+        if existing:
+            assignments = ", ".join(f'"{field}"=?' for field in fields)
+            conn.execute(
+                f"UPDATE invoice_header SET {assignments} WHERE no_invoice=?",
+                tuple(values[field] for field in fields) + (key,),
+            )
+        else:
+            columns = ("no_invoice",) + fields
+            conn.execute(
+                f"INSERT INTO invoice_header ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                (key,) + tuple(values[field] for field in fields),
+            )
+        return True
+
+    no_invoice = str(payload.get("no_invoice") or "").strip().upper()
+    if not no_invoice:
+        return False
+    parent = conn.execute(
+        "SELECT 1 FROM invoice_header WHERE no_invoice=? LIMIT 1", (no_invoice,)
+    ).fetchone()
+    if not parent and operation != "DELETE":
+        # The event stream is ordered, but recover safely if an older/missing
+        # parent event was not present in this device's cursor window.
+        parent_rows = (supabase.table("invoice_header").select(
+            ",".join(sorted(SYNC_COLUMNS["invoice_header"]))
+        ).eq("no_invoice", no_invoice).limit(1).execute()).data or []
+        if not parent_rows:
+            return False
+        if not _apply_remote_invoice_row(conn, "invoice_header", parent_rows[0], "UPSERT"):
+            return False
+
+    if table_name == "invoice_detail":
+        try:
+            order = _to_int(payload.get("nomor_urut"), 0)
+        except (TypeError, ValueError):
+            return False
+        if operation == "DELETE":
+            conn.execute(
+                "DELETE FROM invoice_detail WHERE no_invoice=? AND nomor_urut=?",
+                (no_invoice, order),
+            )
+            return True
+        fields = (
+            "created_by_user_id", "created_by_username", "created_by_name",
+            "updated_by_user_id", "updated_by_username", "updated_by_name",
+        )
+        values = (
+            _invoice_text(payload.get("data_kolom"), "{}"),
+            _to_int(payload.get("nominal_subtotal"), 0),
+            *(payload.get(field) for field in fields),
+        )
+        existing = conn.execute(
+            "SELECT id FROM invoice_detail WHERE no_invoice=? AND nomor_urut=? ORDER BY id LIMIT 1",
+            (no_invoice, order),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE invoice_detail SET data_kolom=?, nominal_subtotal=?, "
+                "created_by_user_id=?, created_by_username=?, created_by_name=?, "
+                "updated_by_user_id=?, updated_by_username=?, updated_by_name=? WHERE id=?",
+                values + (existing[0],),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO invoice_detail("
+                "no_invoice,nomor_urut,data_kolom,nominal_subtotal,"
+                "created_by_user_id,created_by_username,created_by_name,"
+                "updated_by_user_id,updated_by_username,updated_by_name"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (no_invoice, order) + values,
+            )
+        return True
+
+    if table_name == "invoice_payment":
+        payment_id = str(payload.get("payment_id") or "").strip()
+        if not payment_id:
+            return False
+        if operation == "DELETE":
+            conn.execute("DELETE FROM invoice_payment WHERE payment_id=?", (payment_id,))
+            return True
+        fields = (
+            "no_invoice", "tanggal", "nominal", "metode", "referensi", "catatan",
+            "created_at", "created_by_user_id", "created_by_username", "created_by_name",
+        )
+        values = {field: payload.get(field) for field in fields}
+        existing = conn.execute(
+            "SELECT 1 FROM invoice_payment WHERE payment_id=? LIMIT 1", (payment_id,)
+        ).fetchone()
+        if existing:
+            assignments = ", ".join(f'"{field}"=?' for field in fields)
+            conn.execute(
+                f"UPDATE invoice_payment SET {assignments} WHERE payment_id=?",
+                tuple(values[field] for field in fields) + (payment_id,),
+            )
+        else:
+            columns = ("payment_id",) + fields
+            conn.execute(
+                f"INSERT INTO invoice_payment ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                (payment_id,) + tuple(values[field] for field in fields),
+            )
+        return True
+
+    if table_name == "invoice_resi":
+        no_resi = str(payload.get("no_resi") or "").strip().upper()
+        if not no_resi:
+            return False
+        if operation == "DELETE":
+            conn.execute(
+                "DELETE FROM invoice_resi WHERE no_invoice=? AND no_resi=?",
+                (no_invoice, no_resi),
+            )
+            return True
+        kode_cabang = str(payload.get("kode_cabang") or "").strip().upper() or None
+        created_at = payload.get("created_at")
+        existing = conn.execute(
+            "SELECT id FROM invoice_resi WHERE no_invoice=? AND no_resi=? ORDER BY id LIMIT 1",
+            (no_invoice, no_resi),
+        ).fetchone()
+        actor_fields = (
+            "created_by_user_id", "created_by_username", "created_by_name",
+            "updated_by_user_id", "updated_by_username", "updated_by_name",
+        )
+        actor_values = tuple(payload.get(field) for field in actor_fields)
+        if existing:
+            conn.execute(
+                "UPDATE invoice_resi SET kode_cabang=?, created_at=?, "
+                "created_by_user_id=?, created_by_username=?, created_by_name=?, "
+                "updated_by_user_id=?, updated_by_username=?, updated_by_name=? WHERE id=?",
+                (kode_cabang, created_at) + actor_values + (existing[0],),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO invoice_resi("
+                "no_invoice,no_resi,kode_cabang,created_at,"
+                "created_by_user_id,created_by_username,created_by_name,"
+                "updated_by_user_id,updated_by_username,updated_by_name"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (no_invoice, no_resi, kode_cabang, created_at) + actor_values,
+            )
+        return True
+
+    return False
+
+
+def _is_missing_invoice_remote_table(error: BaseException) -> bool:
+    code = str(getattr(error, "code", "") or "").strip().upper()
+    message = str(error or "").casefold()
+    return (
+        code in {"42P01", "PGRST205"}
+        or "could not find the table" in message
+        or ("relation" in message and "does not exist" in message)
+    )
+
+
+def initial_sync_invoice_tables() -> Dict[str, int]:
+    """One-time full pull of Invoice tables, including on already-bootstrapped PCs."""
+    empty = {
+        "invoice_workbook": 0, "invoice_header": 0, "invoice_detail": 0,
+        "invoice_payment": 0, "invoice_resi": 0,
+    }
+    if not _session_ready():
+        return empty
+
+    conn = _connect()
+    try:
+        if _get_state(conn, "initial_invoice_sync_done", "0").strip() == "1":
+            return empty
+    finally:
+        conn.close()
+
+    remote_rows: Dict[str, list[Dict[str, Any]]] = {}
+    order = (
+        "invoice_workbook", "invoice_header", "invoice_detail",
+        "invoice_payment", "invoice_resi",
+    )
+    for table in order:
+        columns = ",".join(sorted(SYNC_COLUMNS[table]))
+        try:
+            remote_rows[table] = _fetch_all(table, columns=columns, page_size=500)
+        except Exception as exc:
+            if _is_missing_invoice_remote_table(exc):
+                # Keep all local Invoice outbox rows queued and let the other
+                # modules continue syncing. Once the SQL migration is installed,
+                # the next cycle performs this full Invoice bootstrap.
+                logger.warning(
+                    "[SYNC] Initial Invoice pull ditunda: tabel Supabase %s belum tersedia. "
+                    "Jalankan supabase_invoice_sync.sql terlebih dahulu. Error: %s",
+                    table, exc,
+                )
+                return empty
+            raise
+
+    conn = _connect()
+    counts = dict(empty)
+    try:
+        _set_suppress(conn, True)
+        for table in order:
+            for payload in remote_rows[table]:
+                record_key = _record_key_from_remote(table, payload)
+                if not record_key:
+                    raise RuntimeError(
+                        f"Initial pull {table} menerima baris tanpa identitas bisnis."
+                    )
+                if _local_has_pending_or_conflict(conn, table, record_key):
+                    _store_pull_conflict(
+                        conn,
+                        f"INITIAL-INVOICE:{table}:{record_key}:{payload.get('updated_at') or ''}",
+                        table,
+                        record_key,
+                        payload,
+                    )
+                    continue
+                if _apply_remote_invoice_row(conn, table, payload, "UPSERT"):
+                    counts[table] += 1
+                else:
+                    raise RuntimeError(
+                        f"Initial pull {table}/{record_key} gagal: header Invoice induk belum tersedia."
+                    )
+        _set_suppress(conn, False)
+        _set_state(conn, "initial_invoice_sync_done", "1")
+        _set_state(conn, "initial_invoice_sync_at", _utc_now())
+        conn.commit()
+        return counts
+    except Exception:
+        _set_suppress(conn, False)
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 def _server_detail_position_conflict(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Cari detail remote yang sudah memakai pasangan (no_resi, urutan).
@@ -1898,6 +2480,43 @@ def _hydrate_immutable_created_by(conn, table_name: str, payload: Dict[str, Any]
             f"SELECT created_by_user_id, created_by_username, created_by_name FROM {table_name} WHERE sync_id=? LIMIT 1",
             (key,),
         ).fetchone()
+    elif table_name == "invoice_workbook":
+        key = str(result.get("workbook_id") or "").strip()
+        row = conn.execute(
+            "SELECT created_by_user_id, created_by_username, created_by_name FROM invoice_workbook WHERE workbook_id=? LIMIT 1",
+            (key,),
+        ).fetchone() if key else None
+    elif table_name == "invoice_header":
+        key = str(result.get("no_invoice") or "").strip()
+        row = conn.execute(
+            "SELECT created_by_user_id, created_by_username, created_by_name FROM invoice_header WHERE no_invoice=? LIMIT 1",
+            (key,),
+        ).fetchone() if key else None
+    elif table_name == "invoice_payment":
+        key = str(result.get("payment_id") or "").strip()
+        row = conn.execute(
+            "SELECT created_by_user_id, created_by_username, created_by_name FROM invoice_payment WHERE payment_id=? LIMIT 1",
+            (key,),
+        ).fetchone() if key else None
+    elif table_name == "invoice_detail":
+        no_invoice = str(result.get("no_invoice") or "").strip().upper()
+        try:
+            nomor_urut = int(result.get("nomor_urut"))
+        except (TypeError, ValueError):
+            return result
+        row = conn.execute(
+            "SELECT created_by_user_id, created_by_username, created_by_name "
+            "FROM invoice_detail WHERE UPPER(no_invoice)=? AND nomor_urut=? ORDER BY id LIMIT 1",
+            (no_invoice, nomor_urut),
+        ).fetchone() if no_invoice else None
+    elif table_name == "invoice_resi":
+        no_invoice = str(result.get("no_invoice") or "").strip().upper()
+        no_resi = str(result.get("no_resi") or "").strip().upper()
+        row = conn.execute(
+            "SELECT created_by_user_id, created_by_username, created_by_name "
+            "FROM invoice_resi WHERE UPPER(no_invoice)=? AND UPPER(no_resi)=? ORDER BY id LIMIT 1",
+            (no_invoice, no_resi),
+        ).fetchone() if no_invoice and no_resi else None
     else:
         return result
 
@@ -1987,9 +2606,27 @@ def _supersede_obsolete_pending_resi_updates(conn) -> int:
     return superseded
 
 
-def push_pending(limit: int = BATCH_SIZE) -> int:
+def push_pending(limit: int = BATCH_SIZE, *, include_draft_stats: bool = False):
     if not _session_ready():
-        return 0
+        return (0, 0) if include_draft_stats else 0
+
+    # Draft Resi offline tidak masuk sync_outbox dan belum memiliki nomor resmi.
+    # Promosikan terlebih dahulu: minta tepat satu nomor ke Supabase, buat parent,
+    # detail, dan Buku Gudang lokal, lalu trigger outbox mengantrekan payload resmi.
+    # Import lokal menghindari siklus import antara database_service dan sync_service.
+    promoted = 0
+    try:
+        from services.database_service import proses_draft_resi_offline
+        promoted = proses_draft_resi_offline(limit=max(1, min(int(limit), 100)))
+        if promoted:
+            logger.info(
+                "[SYNC] %s draft Resi offline berhasil memperoleh nomor resmi dan siap disinkronkan.",
+                promoted,
+            )
+    except Exception:
+        # Kegagalan mempromosikan draft tidak boleh membatalkan sinkronisasi
+        # Resi dan master lain yang sudah memiliki identitas resmi.
+        logger.exception("[SYNC] Gagal memproses antrean draft Resi offline.")
 
     conn = _connect()
     berhasil = 0
@@ -2030,24 +2667,44 @@ def push_pending(limit: int = BATCH_SIZE) -> int:
                   'numbering_settings', 'numbering_counters',
                   'master_penerima', 'master_pengirim', 'truk', 'kapal',
                   'buku_gudang', 'manifest',
-                  'data_resi', 'data_resi_detail'
+                  'data_resi', 'data_resi_detail',
+                  'invoice_workbook', 'invoice_header', 'invoice_detail',
+                  'invoice_payment', 'invoice_resi'
+              )
+              AND (
+                  table_name NOT IN (
+                      'invoice_workbook', 'invoice_header', 'invoice_detail',
+                      'invoice_payment', 'invoice_resi'
+                  )
+                  OR COALESCE((
+                      SELECT nilai FROM sync_state
+                      WHERE kunci='initial_invoice_sync_done' LIMIT 1
+                  ), '0') = '1'
               )
             ORDER BY
-                CASE table_name
-                    WHEN 'cabang_wilayah' THEN 1
-                    WHEN 'numbering_settings' THEN 2
-                    WHEN 'numbering_counters' THEN 3
-                    WHEN 'master_penerima' THEN 5
-                    WHEN 'master_pengirim' THEN 6
-                    WHEN 'truk' THEN 7
-                    WHEN 'kapal' THEN 8
-                    WHEN 'manifest' THEN 9
-                    -- Resi/detail must reach the server before Buku Gudang
-                    -- because Buku Gudang references the Resi.
-                    WHEN 'data_resi' THEN 10
-                    WHEN 'data_resi_detail' THEN 11
-                    WHEN 'buku_gudang' THEN 12
-                    ELSE 12
+                CASE
+                    WHEN operation = 'DELETE' AND table_name = 'invoice_detail' THEN 1
+                    WHEN operation = 'DELETE' AND table_name = 'invoice_resi' THEN 2
+                    WHEN operation = 'DELETE' AND table_name = 'invoice_payment' THEN 3
+                    WHEN operation = 'DELETE' AND table_name = 'invoice_header' THEN 4
+                    WHEN operation = 'DELETE' AND table_name = 'invoice_workbook' THEN 5
+                    WHEN table_name = 'cabang_wilayah' THEN 6
+                    WHEN table_name = 'numbering_settings' THEN 7
+                    WHEN table_name = 'numbering_counters' THEN 8
+                    WHEN table_name = 'master_penerima' THEN 9
+                    WHEN table_name = 'master_pengirim' THEN 10
+                    WHEN table_name = 'truk' THEN 11
+                    WHEN table_name = 'kapal' THEN 12
+                    WHEN table_name = 'manifest' THEN 13
+                    WHEN table_name = 'data_resi' THEN 14
+                    WHEN table_name = 'data_resi_detail' THEN 15
+                    WHEN table_name = 'buku_gudang' THEN 16
+                    WHEN table_name = 'invoice_workbook' THEN 17
+                    WHEN table_name = 'invoice_header' THEN 18
+                    WHEN table_name = 'invoice_detail' THEN 19
+                    WHEN table_name = 'invoice_payment' THEN 20
+                    WHEN table_name = 'invoice_resi' THEN 21
+                    ELSE 99
                 END, id ASC
             LIMIT ?
             """,
@@ -2116,6 +2773,22 @@ def push_pending(limit: int = BATCH_SIZE) -> int:
                         )
                         continue
 
+                if table_name.startswith("invoice_"):
+                    invoice_remote_conflict = _invoice_push_conflict(
+                        conn, table_name, operation, payload
+                    )
+                    if invoice_remote_conflict:
+                        _mark_conflict(
+                            conn, outbox_id, table_name, record_key, payload,
+                            invoice_remote_conflict,
+                        )
+                        conn.commit()
+                        logger.warning(
+                            "[SYNC] Konflik %s/%s: perubahan Invoice di server lebih baru atau berbeda.",
+                            table_name, record_key,
+                        )
+                        continue
+
                 _server_upsert(table_name, operation, payload)
                 _mark_success(conn, outbox_id, table_name, record_key)
                 if table_name == "data_resi_detail":
@@ -2133,7 +2806,10 @@ def push_pending(limit: int = BATCH_SIZE) -> int:
                 berhasil += 1
             except SyncConflictError as exc:
                 conn.rollback()
-                remote = _server_resi_row(str(payload.get("sync_id") or "").strip()) or {}
+                if table_name.startswith("invoice_"):
+                    remote = _server_invoice_row(table_name, payload) or {}
+                else:
+                    remote = _server_resi_row(str(payload.get("sync_id") or "").strip()) or {}
                 _mark_conflict(conn, outbox_id, table_name, record_key, payload, remote)
                 conn.commit()
                 logger.warning(
@@ -2179,7 +2855,7 @@ def push_pending(limit: int = BATCH_SIZE) -> int:
                 )
                 # Jangan menerobos antrean. Urutan perubahan satu per satu lebih aman.
                 break
-        return berhasil
+        return (berhasil, promoted) if include_draft_stats else berhasil
     finally:
         conn.close()
 
@@ -2316,6 +2992,20 @@ def _resolve_merged_numbering_counter_pull_conflicts(
 def _record_key_from_remote(table_name: str, payload: Dict[str, Any]) -> str:
     if table_name == "data_resi":
         return str(payload.get("no_resi") or "").strip().upper()
+    if table_name == "invoice_workbook":
+        return str(payload.get("workbook_id") or "").strip()
+    if table_name == "invoice_header":
+        return str(payload.get("no_invoice") or "").strip().upper()
+    if table_name == "invoice_detail":
+        no_invoice = str(payload.get("no_invoice") or "").strip().upper()
+        nomor_urut = payload.get("nomor_urut")
+        return f"{no_invoice}:{nomor_urut}" if no_invoice and nomor_urut is not None else ""
+    if table_name == "invoice_payment":
+        return str(payload.get("payment_id") or "").strip()
+    if table_name == "invoice_resi":
+        no_invoice = str(payload.get("no_invoice") or "").strip().upper()
+        no_resi = str(payload.get("no_resi") or "").strip().upper()
+        return f"{no_invoice}:{no_resi}" if no_invoice and no_resi else ""
     return str(payload.get("sync_id") or "").strip()
 
 
@@ -3756,7 +4446,8 @@ def pull_server_changes(limit: int = BATCH_SIZE) -> int:
             .gt("id", cursor)
             .in_("table_name", [
                 "data_resi", "data_resi_detail", "numbering_settings", "numbering_counters",
-                "cabang_wilayah", "master_penerima", "master_pengirim", "truk", "kapal", "buku_gudang", "manifest"
+                "cabang_wilayah", "master_penerima", "master_pengirim", "truk", "kapal", "buku_gudang", "manifest",
+                "invoice_workbook", "invoice_header", "invoice_detail", "invoice_payment", "invoice_resi"
             ])
             .order("id", desc=False)
             .limit(int(limit))
@@ -3896,6 +4587,18 @@ def pull_server_changes(limit: int = BATCH_SIZE) -> int:
                             table_name, record_key, cursor,
                         )
                         break
+                elif table_name.startswith("invoice_"):
+                    applied_invoice = _apply_remote_invoice_row(
+                        conn, table_name, payload, operation
+                    )
+                    if not applied_invoice:
+                        _set_suppress(conn, False)
+                        conn.rollback()
+                        logger.warning(
+                            "[SYNC] %s/%s ditahan; header Invoice induk belum tersedia. Cursor tetap di %s.",
+                            table_name, record_key, cursor,
+                        )
+                        break
                 else:
                     if operation != "DELETE":
                         parent_no_resi = str(payload.get("no_resi") or "").strip().upper()
@@ -4006,6 +4709,11 @@ def _local_is_safe_for_initial_sync(conn) -> bool:
         "data_resi",
         "data_resi_detail",
         "manifest",
+        "invoice_workbook",
+        "invoice_header",
+        "invoice_detail",
+        "invoice_payment",
+        "invoice_resi",
     )
     for table in operational_tables:
         row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
@@ -5291,7 +5999,15 @@ def sync_once(cancel_event=None) -> Dict[str, int]:
         _check_sync_cancelled(cancel_event)
 
         try:
-            pushed = push_pending()
+            invoice_bootstrap = initial_sync_invoice_tables()
+        except Exception as exc:
+            if _is_offline_network_error(exc):
+                raise SyncOfflineError(str(exc)) from exc
+            raise RuntimeError(f"initial_sync_invoice_tables: {type(exc).__name__}: {exc}") from exc
+        _check_sync_cancelled(cancel_event)
+
+        try:
+            pushed, resi_drafts_promoted = push_pending(include_draft_stats=True)
         except Exception as exc:
             if _is_offline_network_error(exc):
                 raise SyncOfflineError(str(exc)) from exc
@@ -5349,27 +6065,23 @@ def sync_once(cancel_event=None) -> Dict[str, int]:
             raise SyncOfflineError(str(exc)) from exc
         raise
 
-    # Siapkan cadangan kecil untuk Resi/Manifest agar perangkat yang baru saja
-    # online tetap dapat membuat beberapa dokumen jika Wi-Fi putus sesaat. Invoice
-    # sengaja tidak diprefetch karena sinkronisasi invoice belum termasuk scope.
+    # Nomor Resi, Manifest, dan Invoice kini diminta satu per satu ke Supabase
+    # saat transaksi disimpan. Siklus sync tidak lagi melakukan prefetch blok.
     _check_sync_cancelled(cancel_event)
-    try:
-        reserved_ranges = numbering_service.prefetch_local_reservations()
-        if reserved_ranges:
-            logger.info(
-                "[SYNC] Reservasi nomor offline disiapkan: %s rentang.",
-                reserved_ranges,
-            )
-    except Exception as exc:
-        logger.debug("[SYNC] Prefetch reservasi nomor tertunda: %s", exc)
 
     return {
         "pushed": pushed,
+        "resi_drafts_promoted": int(resi_drafts_promoted),
         "pulled": pulled,
         "authoritative_deleted": int(operational_snapshot.get("deleted", 0)),
         "authoritative_protected": int(operational_snapshot.get("protected", 0)),
         "initial_resi": int(bootstrap.get("resi", 0)),
         "initial_details": int(bootstrap.get("details", 0)),
+        "initial_invoice_workbooks": int(invoice_bootstrap.get("invoice_workbook", 0)),
+        "initial_invoice_headers": int(invoice_bootstrap.get("invoice_header", 0)),
+        "initial_invoice_details": int(invoice_bootstrap.get("invoice_detail", 0)),
+        "initial_invoice_payments": int(invoice_bootstrap.get("invoice_payment", 0)),
+        "initial_invoice_resi": int(invoice_bootstrap.get("invoice_resi", 0)),
         "branches": int(branches),
         "cabang_wilayah": int(wilayah.get("cabang_wilayah", 0)),
         "numbering": int(generic.get("numbering", 0)),

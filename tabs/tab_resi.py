@@ -48,7 +48,6 @@ from PySide6.QtWidgets import (
 
 from config import CURRENT_SESSION
 import services.database_service as db_service
-import services.numbering_service as numbering_service
 
 from themes.components.notification import FADE_NOTIFICATION_STYLE
 from themes.components.table import get_table_input_styles
@@ -244,10 +243,10 @@ class TabResi(QWidget):
         self._subtotal_auto_ongkir = None
         self._sedang_set_total_ongkir = False
         self._sedang_simpan = False
-        self._read_generation = {"history": 0, "autocomplete": 0}
-        self._read_workers = {"history": None, "autocomplete": None}
-        self._read_worker_generations = {"history": None, "autocomplete": None}
-        self._read_pending = {"history": None, "autocomplete": None}
+        self._read_generation = {"history": 0, "autocomplete": 0, "number_preview": 0}
+        self._read_workers = {"history": None, "autocomplete": None, "number_preview": None}
+        self._read_worker_generations = {"history": None, "autocomplete": None, "number_preview": None}
+        self._read_pending = {"history": None, "autocomplete": None, "number_preview": None}
         self._history_render_state = None
         self._history_display_key = None
         self._history_loading = False
@@ -267,6 +266,10 @@ class TabResi(QWidget):
         self._timer_autocomplete_sync = QTimer(self)
         self._timer_autocomplete_sync.setInterval(10_000)
         self._timer_autocomplete_sync.timeout.connect(self._refresh_autocomplete_sync)
+        self._timer_preview_nomor_resi = QTimer(self)
+        self._timer_preview_nomor_resi.setSingleShot(True)
+        self._timer_preview_nomor_resi.setInterval(180)
+        self._timer_preview_nomor_resi.timeout.connect(self._request_preview_nomor_resi)
 
         with db_service.performance_timer(
             "Resi.init_ui", threshold=0.02
@@ -467,6 +470,10 @@ class TabResi(QWidget):
         self.txt_resi_display = QLabel("GEN-RESI-CODE")
         self.txt_resi_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.txt_resi_display.setFixedWidth(200)
+        self.txt_resi_display.setToolTip(
+            "Nomor perkiraan dari counter penomoran. "
+            "Nomor final dikonfirmasi server saat Simpan."
+        )
         self.txt_resi_display.setSizePolicy(
             QSizePolicy.Policy.Fixed,
             QSizePolicy.Policy.Fixed,
@@ -966,6 +973,9 @@ class TabResi(QWidget):
 
         if not self._first_show_event_seen:
             self._first_show_event_seen = True
+            # Preview dapat berubah selama startup sync berlangsung. Segarkan
+            # saat tab pertama kali benar-benar ditampilkan.
+            self.otomatisasi_nomor_resi()
             QTimer.singleShot(0, self._terapkan_tema_setelah_show_awal)
             return
 
@@ -984,6 +994,7 @@ class TabResi(QWidget):
             "Resi.show_event.load_data", threshold=0.001
         ):
             self.load_data_resi()
+        self.otomatisasi_nomor_resi()
 
     def _terapkan_tema_setelah_show_awal(self):
         """Terapkan tema lokal setelah event show pertama selesai diproses Qt."""
@@ -1561,6 +1572,17 @@ class TabResi(QWidget):
                 ):
                     if model.stringList() != values:
                         model.setStringList(values)
+            elif kind == "number_preview":
+                # Preview boleh berubah selama pengguna mengisi form. Jangan
+                # pernah menimpa nomor aktual saat mode edit atau proses Simpan.
+                if not self._mode_edit and not self._sedang_simpan:
+                    nomor = str(result or "").strip().upper()
+                    if nomor:
+                        self.txt_resi_display.setText(nomor)
+                        self.txt_resi_display.setToolTip(
+                            "Nomor perkiraan dari counter penomoran. "
+                            "Nomor final dikonfirmasi server saat Simpan."
+                        )
             else:
                 self._isi_tree_histori(result or [])
         except Exception as error:
@@ -1585,6 +1607,13 @@ class TabResi(QWidget):
 
     def _gagal_read(self, kind, error):
         logger.error("Gagal membaca %s resi: %s", kind, error)
+        if kind == "number_preview":
+            if not self._mode_edit and not self._sedang_simpan:
+                self.txt_resi_display.setText("—")
+                self.txt_resi_display.setToolTip(
+                    "Preview nomor belum tersedia. Periksa koneksi dan konfigurasi counter."
+                )
+            return
         if kind != "history":
             return
         self._timer_render_histori.stop()
@@ -1673,9 +1702,15 @@ class TabResi(QWidget):
     def _buat_item_histori(self, raw_row, state):
         row = tuple(raw_row or ())
         no_resi = str(row[0] or "").strip() if row else ""
-        if not no_resi:
+        item_key = str(row[3] or "").strip() if len(row) > 3 else ""
+        is_offline_draft = item_key.upper().startswith("DRAFT-OFFLINE-")
+        if not no_resi and not is_offline_draft:
             return
         detail = str(row[1] or "").strip() if len(row) > 1 else ""
+        display_no_resi = (
+            f"⏳ {no_resi}" if no_resi else "⏳ Menunggu nomor"
+        ) if is_offline_draft else no_resi
+        identity_key = item_key if is_offline_draft else no_resi
         raw_date = str(row[2] or "") if len(row) > 2 else ""
         cached = state["date_cache"].get(raw_date)
         if cached is None:
@@ -1697,18 +1732,24 @@ class TabResi(QWidget):
             # Bangun tree terlepas dari view, lalu pasang sekaligus setelah selesai.
             parent = QTreeWidgetItem([title, ""])
             state["parents"][title] = parent
-        child = QTreeWidgetItem(parent, [tanggal, f"{no_resi} | {detail}" if detail else no_resi])
+        child = QTreeWidgetItem(parent, [tanggal, f"{display_no_resi} | {detail}" if detail else display_no_resi])
         child.setFont(0, state["font"])
         child.setForeground(0, state["brush"])
-        child.setData(0, Qt.ItemDataRole.UserRole, no_resi)
+        child.setData(0, Qt.ItemDataRole.UserRole, identity_key)
+        if is_offline_draft:
+            child.setToolTip(
+                1,
+                "Nomor ini masih perkiraan lokal dan belum diterbitkan server. "
+                "Nomor resmi dapat berubah setelah sinkronisasi.",
+            )
 
         # Referensi item yang perlu dipulihkan dicatat saat item dibuat, bukan
         # dicari dengan menelusuri semua child setelah tree dipasang.
         view = state.get("view")
         if view and (
-            no_resi in view["selected"] or no_resi == view["current"]
+            identity_key in view["selected"] or identity_key == view["current"]
         ):
-            state["restore_items"].setdefault(no_resi, []).append(child)
+            state["restore_items"].setdefault(identity_key, []).append(child)
 
     @db_service.profile_performance("Resi.render_history_batch", threshold=0.025)
     def _render_histori_batch(self):
@@ -1757,6 +1798,8 @@ class TabResi(QWidget):
                 tree.setToolTip(tooltip_kosong)
             else:
                 tree.setToolTip("")
+            # Draft offline dihitung sebagai item histori biasa; statusnya cukup
+            # ditandai ikon pasir di depan nomor, tanpa label tambahan pada judul.
             self.lbl_histori_title.setText(f"Histori Resi ({total_resi})")
             view = state["view"]
             if view:
@@ -2145,6 +2188,12 @@ class TabResi(QWidget):
 
     def otomatisasi_nomor_resi(self):
         if self._mode_edit and self._resi_sedang_diedit:
+            # Batalkan preview yang mungkin sedang berjalan agar tidak menimpa
+            # nomor Resi aktual ketika pengguna sedang mengedit transaksi lama.
+            if hasattr(self, "_timer_preview_nomor_resi"):
+                self._timer_preview_nomor_resi.stop()
+            self._read_generation["number_preview"] += 1
+            self._read_pending["number_preview"] = None
             jenis_pajak = "PAJAK" if self._transaksi_kena_ppn() else "NONPAJAK"
             no_resi_edit = db_service.sesuaikan_nomor_resi_dengan_pajak(
                 self._resi_sedang_diedit, jenis_pajak
@@ -2152,22 +2201,27 @@ class TabResi(QWidget):
             self.txt_resi_display.setText(no_resi_edit or self._resi_sedang_diedit)
             return
 
-        wilayah = self.cb_provinsi.currentText().strip().upper()
-        kode_cabang = self._kode_cabang_aktif()
-        suffix_setting = db_service.get_setting("kode_akhiran_pajak") or "-P"
-        suffix = suffix_setting if self._transaksi_kena_ppn() else ""
+        # Tampilkan perkiraan nomor berikutnya dengan pembacaan read-only.
+        # Alokasi resmi tetap dilakukan satu nomor secara atomik saat Simpan.
+        if hasattr(self, "_read_generation"):
+            self._read_generation["number_preview"] += 1
+            self._read_pending["number_preview"] = None
+        if hasattr(self, "_timer_preview_nomor_resi"):
+            self._timer_preview_nomor_resi.start()
+
+    def _request_preview_nomor_resi(self):
+        if self._mode_edit or self._sedang_simpan:
+            return
         try:
-            result = numbering_service.peek_next_number(
-                "RESI",
-                kode_cabang,
-                wilayah=wilayah,
-                suffix=suffix,
-                tanggal=QDate.currentDate().toString("yyyy-MM-dd"),
+            konteks = self._buat_konteks_atomic_resi()
+            kode_cabang = self._kode_cabang_aktif()
+            self._request_read(
+                "number_preview",
+                "dapatkan_preview_nomor_resi",
+                (kode_cabang, konteks.get("wilayah", ""), konteks.get("suffix", "")),
             )
-            self.txt_resi_display.setText(result.nomor)
-        except Exception as exc:
-            logger.warning("[Resi] Gagal preview nomor fixed: %s", exc)
-            self.txt_resi_display.clear()
+        except Exception:
+            logger.exception("Gagal menjadwalkan preview nomor Resi")
 
     def _peringatkan_validasi(self, pesan, widget=None):
         QMessageBox.warning(self, "Data Resi Belum Lengkap", pesan)
@@ -2214,13 +2268,16 @@ class TabResi(QWidget):
                 return
             tanggal_transaksi = QDate.currentDate()
             self.set_tanggal_resi(tanggal_transaksi)
-            self.otomatisasi_nomor_resi()
+            if hasattr(self, "_timer_preview_nomor_resi"):
+                self._timer_preview_nomor_resi.stop()
+            self._read_generation["number_preview"] += 1
+            self._read_pending["number_preview"] = None
             ctx = self._siapkan_transaksi_form(
                 self.txt_resi_display.text(), format_tanggal_ke_db(tanggal_transaksi)
             )
             try:
-                sukses, pesan_error, no_resi_final = db_service.simpan_transaksi_resi(
-                    ctx["payload"], return_final_number=True
+                sukses, pesan_error, no_resi_final, status_simpan = db_service.simpan_transaksi_resi(
+                    ctx["payload"], return_final_number=True, return_status=True
                 )
             except Exception as exc:
                 logger.exception("Gagal menyimpan resi %s", self.txt_resi_display.text())
@@ -2230,6 +2287,15 @@ class TabResi(QWidget):
                 self._tampilkan_error_simpan(pesan_error)
                 return
             self._transaksi_tersimpan = True
+            if status_simpan == "PENDING_OFFLINE":
+                # Draft sudah disimpan persisten di antrean lokal. Belum ada
+                # nomor resmi, jadi jangan cetak dokumen yang tampak terbit.
+                # Tidak tampilkan modal khusus. Gunakan notifikasi singkat yang sama
+                # seperti penyimpanan normal; status antrean terlihat dari ikon pasir
+                # pada nomor di Histori Resi.
+                self._selesaikan_simpan_sukses()
+                return
+
             no_resi_final = str(no_resi_final or "").strip().upper()
             if not no_resi_final:
                 raise RuntimeError(
@@ -2251,6 +2317,11 @@ class TabResi(QWidget):
         finally:
             self._sedang_simpan = False
             self.btn_generate_simpan.setEnabled(enabled)
+            if self._transaksi_tersimpan and not self._mode_edit:
+                # clear_form() dipanggil sebelum flag Simpan dilepas. Jadwalkan
+                # ulang preview setelah transaksi benar-benar selesai agar timer
+                # tidak berhenti pada pemeriksaan _sedang_simpan.
+                QTimer.singleShot(0, self.otomatisasi_nomor_resi)
 
     def _laporkan_error_proses_simpan(self, error, *, validasi=False):
         if self._transaksi_tersimpan:
@@ -2469,8 +2540,8 @@ class TabResi(QWidget):
             "ongkir_m3_raw": ongkir_m3,
         }
 
-    def _selesaikan_simpan_sukses(self):
-        self.notif_tengah = FadeNotification("💾 TERSIMPAN", self)
+    def _selesaikan_simpan_sukses(self, teks_notifikasi="💾 TERSIMPAN"):
+        self.notif_tengah = FadeNotification(teks_notifikasi, self)
         self.notif_tengah.show()
         self.clear_form()
         self.setup_autocomplete()
@@ -2493,18 +2564,23 @@ class TabResi(QWidget):
             return
 
         self.list_histori.setCurrentItem(item)
+        no_resi_item = self._ambil_no_resi_dari_item(item)
+        is_offline_draft = no_resi_item.upper().startswith("DRAFT-OFFLINE-")
         menu = QMenu(self.list_histori)
-        aksi_view = menu.addAction("View")
-        aksi_edit = menu.addAction("Edit")
-        menu.addSeparator()
-        aksi_audit = menu.addAction("Riwayat Perubahan")
+        aksi_view = menu.addAction("Lihat Data" if is_offline_draft else "View")
+        aksi_edit = None
+        aksi_audit = None
+        if not is_offline_draft:
+            aksi_edit = menu.addAction("Edit")
+            menu.addSeparator()
+            aksi_audit = menu.addAction("Riwayat Perubahan")
         aksi = menu.exec(self.list_histori.viewport().mapToGlobal(pos))
 
         if aksi is aksi_view:
             self.munculkan_preview(item)
-        elif aksi is aksi_edit:
+        elif aksi_edit is not None and aksi is aksi_edit:
             self.mulai_edit_resi(item)
-        elif aksi is aksi_audit:
+        elif aksi_audit is not None and aksi is aksi_audit:
             self.tampilkan_riwayat_perubahan(item)
 
     @staticmethod
@@ -3119,6 +3195,42 @@ class TabResi(QWidget):
         no_resi = self._ambil_no_resi_dari_item(item)
         if not no_resi:
             return
+        if no_resi.upper().startswith("DRAFT-OFFLINE-"):
+            draft_id = no_resi[len("DRAFT-OFFLINE-"):]
+            draft = db_service.ambil_detail_draft_resi_offline(draft_id) or {}
+            rincian = draft.get("rincian") or []
+            if not rincian and draft.get("rincian_json"):
+                try:
+                    rincian = json.loads(draft.get("rincian_json") or "[]")
+                except (TypeError, ValueError):
+                    rincian = []
+            daftar_barang = []
+            for index, barang in enumerate(rincian, start=1):
+                if not isinstance(barang, dict):
+                    continue
+                nama = str(barang.get("nama") or "Barang").strip()
+                qty = str(barang.get("qty") or "-").strip()
+                daftar_barang.append(f"{index}. {nama} (Koli: {qty})")
+            detail_barang = "\n".join(daftar_barang[:12]) or "Belum ada rincian barang."
+            nomor_preview = str(draft.get("_preview_no_resi") or "").strip()
+            pesan = (
+                "Resi ini masih tersimpan lokal dan belum memiliki nomor resmi.\n\n"
+                f"Nomor perkiraan: {nomor_preview or '-'}\n"
+                f"Tanggal: {draft.get('tanggal_masuk') or '-'}\n"
+                f"Pengirim: {draft.get('pengirim') or '-'}\n"
+                f"Penerima: {draft.get('penerima') or '-'}\n"
+                f"Tujuan: {draft.get('kota_tujuan') or draft.get('provinsi_tujuan') or '-'}\n"
+                f"Total ongkir: Rp {draft.get('total_ongkir') or 0}\n\n"
+                f"Rincian barang:\n{detail_barang}\n\n"
+                "Draft akan diproses otomatis setelah koneksi Supabase pulih. "
+                "Nomor resmi akan dialokasikan saat itu; setelah muncul di Histori Resi, "
+                "dokumen dapat dicetak dan digunakan di Buku Gudang/Manifest."
+            )
+            error_draft = str(draft.get("_draft_error") or "").strip()
+            if error_draft:
+                pesan += "\n\nStatus sinkronisasi terakhir: " + error_draft[:500]
+            QMessageBox.information(self, "Draft Resi Offline", pesan)
+            return
         try:
             row = db_service.ambil_detail_resi(no_resi)
             if not row:
@@ -3206,6 +3318,10 @@ class TabResi(QWidget):
         try:
             self.load_data_resi()
             self._refresh_autocomplete_sync()
+            # Setelah draft offline dipromosikan, preview lama pada form tidak
+            # lagi valid. Ambil ulang perkiraan dari counter server terbaru.
+            if not self._mode_edit and not self._sedang_simpan:
+                self.otomatisasi_nomor_resi()
         except Exception:
             logger.exception("Gagal auto-refresh histori dari tab utama")
 

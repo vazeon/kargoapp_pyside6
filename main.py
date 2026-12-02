@@ -939,12 +939,49 @@ class MainWindow(QMainWindow):
         if not isinstance(result, dict):
             return
 
+        try:
+            promoted_drafts = int(result.get("resi_drafts_promoted", 0) or 0)
+        except (TypeError, ValueError):
+            promoted_drafts = 0
+        try:
+            pushed_rows = int(result.get("pushed", 0) or 0)
+        except (TypeError, ValueError):
+            pushed_rows = 0
+
+        if promoted_drafts or pushed_rows:
+            # Draft offline kini menjadi Resi resmi di SQLite. Segarkan histori
+            # jika Tab Resi sedang terlihat, dan invalidasi cache modul gudang.
+            tab_resi = getattr(self, "tab_resi_widget", None)
+            if tab_resi is not None and tab_resi.isVisible():
+                self._panggil_opsional(tab_resi, "auto_refresh_histori")
+
+            halaman_gudang = getattr(self, "tab_buku_gudang", None)
+            widget_gudang = (
+                self._konten_tab(halaman_gudang, muat=False)
+                if halaman_gudang is not None else None
+            )
+            invalidate = getattr(widget_gudang, "invalidate_data_cache", None)
+            if callable(invalidate):
+                invalidate(refresh_active=True)
+
+            # Perbarui tab turunan yang sedang terbuka tanpa memaksa lazy tab
+            # yang belum pernah dibuka untuk dikonstruksi dari background sync.
+            for nama_halaman in ("tab_manifest", "tab_manifest_penagihan"):
+                halaman = getattr(self, nama_halaman, None)
+                widget = self._konten_tab(halaman, muat=False) if halaman is not None else None
+                if widget is not None and widget.isVisible():
+                    # refresh_session_ui pada kedua tab mempertahankan draft/form
+                    # yang sedang diedit sambil memuat ulang sumber data operasional.
+                    self._panggil_opsional(widget, "refresh_session_ui")
+
         relevant_keys = (
+            "pushed",
             "pulled",
             "manifest",
             "authoritative_deleted",
             "initial_resi",
             "initial_details",
+            "resi_drafts_promoted",
         )
         has_relevant_changes = False
         for key in relevant_keys:

@@ -913,7 +913,7 @@ function populateWorksheetFromModel(targetSheet, payload) {
         return parseNumber(cell.value, column.type)
       }))
     }
-    targetSheet.getRange(`A1:${columnName(modelColumnCount - 1)}${modelRowCount}`).setValues(matrix)
+    if (columns.length) targetSheet.getRange(`A1:${columnName(modelColumnCount - 1)}${matrix.length}`).setValues(matrix)
     registerColumnMetadata(targetSheet, columns)
     registerRowMetadata(targetSheet, rows)
     targetSheet.setFrozenRows(1)

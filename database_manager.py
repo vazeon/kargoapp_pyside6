@@ -10,7 +10,7 @@ from audit_context import install_sqlite_audit_functions
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_NAME = "database_cargo.db"
-DB_SCHEMA_VERSION = 21
+DB_SCHEMA_VERSION = 24
 
 _SCHEMA_STATEMENTS = (
     """
@@ -2644,6 +2644,231 @@ def _migration_v21(cursor) -> None:
 
 
 
+def _migration_v22(cursor) -> None:
+    """Antrean draft Resi offline tanpa nomor resmi atau foreign key sementara.
+
+    Payload tetap lokal sampai Supabase berhasil mengalokasikan satu nomor.
+    Dengan demikian ID sementara tidak pernah masuk data_resi/outbox/Supabase.
+    """
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS resi_offline_drafts (
+            draft_id TEXT PRIMARY KEY,
+            kode_cabang TEXT NOT NULL,
+            tanggal_masuk TEXT NOT NULL,
+            pengirim TEXT NOT NULL DEFAULT '',
+            penerima TEXT NOT NULL DEFAULT '',
+            wilayah TEXT NOT NULL DEFAULT '',
+            suffix TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_resi_offline_drafts_queue "
+        "ON resi_offline_drafts(status, kode_cabang, created_at)"
+    )
+
+
+def _migration_v23(cursor) -> None:
+    """Simpan nomor preview lokal pada antrean Resi offline untuk histori UI.
+
+    Nilai ini hanya label sementara; tidak menjadi nomor resmi, tidak masuk
+    data_resi, dan tidak dipakai saat promosi draft ke nomor server.
+    """
+    kolom = {
+        str(row[1])
+        for row in cursor.execute("PRAGMA table_info(resi_offline_drafts)").fetchall()
+    }
+    if not kolom:
+        # Proteksi untuk database yang belum pernah membuat antrean draft.
+        _migration_v22(cursor)
+        kolom = {
+            str(row[1])
+            for row in cursor.execute("PRAGMA table_info(resi_offline_drafts)").fetchall()
+        }
+    if "preview_no_resi" not in kolom:
+        cursor.execute(
+            "ALTER TABLE resi_offline_drafts "
+            "ADD COLUMN preview_no_resi TEXT NOT NULL DEFAULT ''"
+        )
+
+
+def _migration_v24(cursor) -> None:
+    """Fondasi local-first sync untuk Workbook Invoice dan seluruh child-nya.
+
+    Trigger menulis snapshot baris ke outbox dalam transaksi yang sama dengan
+    perubahan data. Upgrade pertama juga mengantrekan seluruh Invoice yang sudah
+    ada agar perangkat lama dapat mengisi tabel Supabase tanpa input ulang.
+    """
+    required_tables = (
+        "invoice_workbook", "invoice_header", "invoice_detail",
+        "invoice_payment", "invoice_resi", "sync_outbox", "sync_control",
+    )
+    existing_tables = {
+        str(row[0]) for row in cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    missing_tables = [name for name in required_tables if name not in existing_tables]
+    if missing_tables:
+        raise RuntimeError(
+            "Migration v24: tabel wajib belum tersedia: " + ", ".join(missing_tables)
+        )
+
+    fields_by_table = {
+        "invoice_workbook": (
+            "workbook_id", "no_workbook", "client", "tanggal", "snapshot_json",
+            "sheet_order_json", "metadata_json", "created_at", "updated_at",
+            "created_by_user_id", "created_by_username", "created_by_name",
+            "updated_by_user_id", "updated_by_username", "updated_by_name",
+        ),
+        "invoice_header": (
+            "no_invoice", "tanggal", "client", "tipe_invoice", "jenis_pajak",
+            "subtotal", "total_akhir", "status", "created_at", "metadata_json",
+            "template_version", "updated_at", "workbook_id", "sheet_id",
+            "sheet_name", "sheet_order", "created_by_user_id",
+            "created_by_username", "created_by_name", "updated_by_user_id",
+            "updated_by_username", "updated_by_name",
+        ),
+        "invoice_detail": (
+            "no_invoice", "nomor_urut", "data_kolom", "nominal_subtotal",
+            "created_by_user_id", "created_by_username", "created_by_name",
+            "updated_by_user_id", "updated_by_username", "updated_by_name",
+        ),
+        "invoice_payment": (
+            "payment_id", "no_invoice", "tanggal", "nominal", "metode",
+            "referensi", "catatan", "created_at", "created_by_user_id",
+            "created_by_username", "created_by_name",
+        ),
+        "invoice_resi": (
+            "no_invoice", "no_resi", "kode_cabang", "created_at",
+            "created_by_user_id", "created_by_username", "created_by_name",
+            "updated_by_user_id", "updated_by_username", "updated_by_name",
+        ),
+    }
+    record_keys = {
+        "invoice_workbook": "NEW.workbook_id",
+        "invoice_header": "NEW.no_invoice",
+        "invoice_detail": "NEW.no_invoice || ':' || CAST(NEW.nomor_urut AS TEXT)",
+        "invoice_payment": "NEW.payment_id",
+        "invoice_resi": "NEW.no_invoice || ':' || NEW.no_resi",
+    }
+
+    for table, fields in fields_by_table.items():
+        actual = {
+            str(row[1]).strip()
+            for row in cursor.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        missing = sorted(set(fields) - actual)
+        if missing:
+            raise RuntimeError(
+                f"Migration v24: schema {table} belum lengkap; kolom hilang: "
+                + ", ".join(missing)
+            )
+
+        key_old = record_keys[table].replace("NEW.", "OLD.")
+        pairs_new = ", ".join(
+            part for field in fields for part in (f"'{field}'", f"NEW.{field}")
+        )
+        pairs_old = ", ".join(
+            part for field in fields for part in (f"'{field}'", f"OLD.{field}")
+        )
+        payload_new = f"json_object({pairs_new})"
+        payload_old = f"json_object({pairs_old})"
+        changed = " OR ".join(f"NEW.{field} IS NOT OLD.{field}" for field in fields)
+        trigger_specs = {
+            f"trg_local_{table}_outbox_insert": f"""
+                CREATE TRIGGER trg_local_{table}_outbox_insert
+                AFTER INSERT ON {table}
+                WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id=1),0)=0
+                BEGIN
+                    INSERT INTO sync_outbox(table_name,record_key,operation,payload_json)
+                    VALUES('{table}', {record_keys[table]}, 'INSERT', {payload_new});
+                END
+            """,
+            f"trg_local_{table}_outbox_update": f"""
+                CREATE TRIGGER trg_local_{table}_outbox_update
+                AFTER UPDATE ON {table}
+                WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id=1),0)=0
+                 AND ({changed})
+                BEGIN
+                    INSERT INTO sync_outbox(table_name,record_key,operation,payload_json)
+                    VALUES('{table}', {record_keys[table]}, 'UPDATE', {payload_new});
+                END
+            """,
+            f"trg_local_{table}_outbox_delete": f"""
+                CREATE TRIGGER trg_local_{table}_outbox_delete
+                AFTER DELETE ON {table}
+                WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id=1),0)=0
+                BEGIN
+                    INSERT INTO sync_outbox(table_name,record_key,operation,payload_json)
+                    VALUES('{table}', {key_old}, 'DELETE', {payload_old});
+                END
+            """,
+        }
+        for name, definition in trigger_specs.items():
+            cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
+            cursor.execute(definition)
+
+    # Indeks lokal mempercepat pencarian pasangan detail saat pull. Tidak
+    # memaksakan UNIQUE ke database lama yang mungkin memiliki duplikasi legacy;
+    # handler pull melakukan update berdasarkan pasangan bisnis secara aman.
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_invoice_detail_sync_pair "
+        "ON invoice_detail(no_invoice, nomor_urut)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_invoice_resi_sync_pair "
+        "ON invoice_resi(no_invoice, no_resi)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_invoice_payment_sync_invoice "
+        "ON invoice_payment(no_invoice, payment_id)"
+    )
+
+    # Backfill satu kali saat upgrade. Upsert di Supabase bersifat idempoten;
+    # perubahan lokal yang sudah memiliki antrean tidak diduplikasi.
+    def queue_existing(table: str, fields: tuple[str, ...], key_expr, order_sql: str) -> None:
+        quoted = ", ".join(f'"{field}"' for field in fields)
+        rows = cursor.execute(
+            f"SELECT {quoted} FROM {table} ORDER BY {order_sql}"
+        ).fetchall()
+        for raw in rows:
+            payload = dict(zip(fields, raw))
+            if table == "invoice_detail":
+                record_key = f"{payload.get('no_invoice') or ''}:{payload.get('nomor_urut')}"
+            elif table == "invoice_resi":
+                record_key = f"{payload.get('no_invoice') or ''}:{payload.get('no_resi') or ''}"
+            else:
+                record_key = str(payload.get(key_expr) or "").strip()
+            if not record_key:
+                continue
+            pending = cursor.execute(
+                "SELECT 1 FROM sync_outbox WHERE table_name=? AND record_key=? "
+                "AND status IN ('PENDING','CONFLICT') LIMIT 1",
+                (table, record_key),
+            ).fetchone()
+            if pending:
+                continue
+            cursor.execute(
+                "INSERT INTO sync_outbox(table_name,record_key,operation,payload_json) "
+                "VALUES(?,?, 'INSERT', ?)" ,
+                (table, record_key, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))),
+            )
+
+    queue_existing("invoice_workbook", fields_by_table["invoice_workbook"], "workbook_id", "workbook_id")
+    queue_existing("invoice_header", fields_by_table["invoice_header"], "no_invoice", "no_invoice")
+    queue_existing("invoice_detail", fields_by_table["invoice_detail"], "", "no_invoice, nomor_urut, id")
+    queue_existing("invoice_payment", fields_by_table["invoice_payment"], "payment_id", "no_invoice, created_at, payment_id")
+    queue_existing("invoice_resi", fields_by_table["invoice_resi"], "", "no_invoice, no_resi")
+
+
 _SCHEMA_MIGRATIONS = {
     1: _migration_v1,
     2: _migration_v2,
@@ -2666,6 +2891,9 @@ _SCHEMA_MIGRATIONS = {
     19: _migration_v19,
     20: _migration_v20,
     21: _migration_v21,
+    22: _migration_v22,
+    23: _migration_v23,
+    24: _migration_v24,
 }
 
 

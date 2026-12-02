@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 
-from PySide6.QtCore import QDate, QRectF, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QDate, QRectF, QSettings, Qt, QTimer, Signal, QSignalBlocker
 from PySide6.QtGui import QKeySequence, QPalette, QPen, QValidator
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -80,6 +80,7 @@ from utils.reset_form_helper import reset_form_input_global
 from utils.validators import UppercaseValidator
 from utils.widget_helpers import blokir_signal_sementara
 from utils.invoice_univer import InvoiceSheetContainer
+from utils.number_preview_worker import NumberPreviewWorker
 
 # KONFIGURASI TEMPLATE
 INVOICE_TEMPLATES = {
@@ -736,17 +737,25 @@ class InvoiceSheet(InvoiceSheetContainer):
 # TAB INVOICE
 
 class DialogPilihClientBilling(QDialog):
-    def __init__(self, list_resi, parent=None):
+    def __init__(self, list_resi, parent=None, default_client=None):
         super().__init__(parent)
         terapkan_style_input_global(self)
         self.setWindowTitle("Pilih Pihak Tertagih")
         self.setMinimumWidth(520)
         self._list_resi = [item for item in (list_resi or []) if isinstance(item, dict)]
+        self._default_client = " ".join(str(default_client or "").strip().upper().split())
 
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("<b>Invoice akan ditagihkan kepada:</b>"))
 
         self.cmb_client = QComboBox()
+        # Saat menambah invoice di Workbook yang sudah dibuka, utamakan
+        # Bill To milik Workbook sebagai pilihan awal. Ini hanya default dialog,
+        # bukan penguncian nama client.
+        if self._default_client:
+            self.cmb_client.addItem(
+                f"WORKBOOK — {self._default_client}", self._default_client
+            )
         kandidat = []
         sudah = set()
         for label, key in (("PENGIRIM", "pengirim"), ("PENERIMA", "penerima")):
@@ -760,6 +769,8 @@ class DialogPilihClientBilling(QDialog):
         for label, nama in kandidat:
             self.cmb_client.addItem(f"{label} — {nama}", nama)
         self.cmb_client.addItem("PIHAK KETIGA / INPUT MANUAL...", None)
+        if self._default_client:
+            self.cmb_client.setCurrentIndex(0)
         layout.addWidget(self.cmb_client)
 
         self.txt_manual = QLineEdit()
@@ -1111,10 +1122,20 @@ class TabInvoice(QWidget):
     def __init__(self):
         super().__init__()
         self.no_invoice_aktif = None
+        self._preview_no_invoice_generation = 0
+        self._timer_preview_no_invoice = QTimer(self)
+        self._timer_preview_no_invoice.setSingleShot(True)
+        self._timer_preview_no_invoice.setInterval(160)
+        self._timer_preview_no_invoice.timeout.connect(
+            self._request_preview_no_invoice
+        )
         self.workbook_id_aktif = None
         self.no_workbook_aktif = None
         self._workbook_mode_active = False
         self._workbook_dirty = False
+        # Nama default untuk invoice baru dalam Workbook. Tiap invoice-sheet
+        # tetap menyimpan client masing-masing secara independen.
+        self._workbook_client_default = ""
         self._active_workbook_sheet_id = ""
         self._workbook_sheet_meta = {}
         self._workbook_sheet_payment = {}
@@ -1153,6 +1174,8 @@ class TabInvoice(QWidget):
         self.headers_aktif = [column["title"] for column in self.active_columns]
 
         self.init_ui()
+        # Editor awal juga menampilkan perkiraan nomor untuk draft baru.
+        QTimer.singleShot(0, self._jadwalkan_preview_no_invoice)
 
     def init_ui(self):
         layout_utama = QHBoxLayout(self)
@@ -1263,8 +1286,9 @@ class TabInvoice(QWidget):
             "Ship To / tujuan penerima", validator_kapital,
         )
         self.txt_no_invoice = self._buat_lineedit_invoice(
-            "Kosongkan untuk nomor otomatis", validator_kapital,
+            "Nomor perkiraan — final saat Simpan", validator_kapital,
         )
+        self.txt_no_invoice.setReadOnly(True)
         self.date_invoice = QDateEdit(QDate.currentDate())
         self.date_invoice.setCalendarPopup(True)
         self.date_invoice.setDisplayFormat("dd/MM/yyyy")
@@ -1372,7 +1396,7 @@ class TabInvoice(QWidget):
             self.txt_catatan,
         ):
             field.textChanged.connect(self._on_metadata_changed)
-        self.date_invoice.dateChanged.connect(self._on_metadata_changed)
+        self.date_invoice.dateChanged.connect(self._on_invoice_date_changed)
 
         self.btn_ambil_resi.clicked.connect(self.buka_billing_queue)
         self.btn_simpan_db.clicked.connect(self.simpan_invoice_ke_db)
@@ -1755,6 +1779,11 @@ class TabInvoice(QWidget):
         self.hitung_ulang_total_tagihan()
         self._mark_dirty()
 
+    def _on_invoice_date_changed(self, *_):
+        if not self._loading_invoice and not self._invoice_lunas_locked and not self.no_invoice_aktif:
+            self._jadwalkan_preview_no_invoice()
+        self._on_metadata_changed()
+
     def _on_metadata_changed(self, *_):
         if self._loading_invoice or self._invoice_lunas_locked:
             return
@@ -1986,7 +2015,14 @@ class TabInvoice(QWidget):
         if not list_resi_data:
             return False
 
-        dialog_client = DialogPilihClientBilling(list_resi_data, self)
+        client_default = ""
+        if self._workbook_mode_active and self._active_workbook_sheet_id:
+            client_default = str(
+                self._workbook_client_default or self.txt_client.text() or ""
+            ).strip().upper()
+        dialog_client = DialogPilihClientBilling(
+            list_resi_data, self, default_client=client_default
+        )
         if dialog_client.exec() != QDialog.DialogCode.Accepted:
             return False
 
@@ -2031,6 +2067,27 @@ class TabInvoice(QWidget):
                 "revision": data.get("revision"),
             },
         }
+
+    def _ubah_default_client_workbook(self, nama_client_baru):
+        """Ubah default Bill To untuk invoice berikutnya tanpa menyentuh invoice lama."""
+        client_baru = " ".join(str(nama_client_baru or "").strip().upper().split())
+        if not client_baru or not self._workbook_mode_active:
+            return False
+        if client_baru == str(self._workbook_client_default or "").strip().upper():
+            return True
+
+        # Jangan ubah txt_client atau metadata sheet aktif di sini. Field/form
+        # tersebut milik invoice aktif; menggantinya dapat mengubah client
+        # Invoice lama ketika snapshot Workbook berikutnya disimpan.
+        self._workbook_client_default = client_baru
+        self._workbook_edit_revision += 1
+        self._workbook_dirty = True
+        if not self._sedang_menyimpan_invoice and not self._pending_workbook_rename:
+            self.btn_simpan_db.setEnabled(True)
+        self.lbl_title_editor.setText(
+            f"WORKBOOK INVOICE: {self.no_workbook_aktif or 'DRAFT'} *"
+        )
+        return True
 
     def terima_data_baru(self, nama_client, list_resi_data):
         if self._invoice_lunas_locked and not (
@@ -2091,23 +2148,39 @@ class TabInvoice(QWidget):
                 )
                 return False
 
-        nama_client_bersih = str(nama_client or "").strip().upper()
+        nama_client_bersih = " ".join(str(nama_client or "").strip().upper().split())
         in_workbook = bool(
             self._workbook_mode_active
             and self._active_workbook_sheet_id
             and self.tabel_item_invoice.using_univer
         )
         if in_workbook:
-            client_workbook = str(self.txt_client.text() or "").strip().upper()
+            client_workbook = " ".join(
+                str(
+                    self._workbook_client_default or self.txt_client.text() or ""
+                ).strip().upper().split()
+            )
             if client_workbook and client_workbook != nama_client_bersih:
-                QMessageBox.warning(
+                jawaban = QMessageBox.warning(
                     self,
-                    "Customer Berbeda",
-                    "Workbook ini sudah dimiliki customer "
-                    f"{client_workbook}. Resi dari {nama_client_bersih} tidak dapat "
-                    "dimasukkan ke Workbook yang sama.",
+                    "Nama Tertagih Berbeda",
+                    "Nama tertagih yang dipilih berbeda dari default Workbook.\n\n"
+                    f"Default Workbook: {client_workbook}\n"
+                    f"Nama untuk invoice baru ini: {nama_client_bersih}\n\n"
+                    "Ya: jadikan nama baru sebagai default untuk invoice berikutnya.\n"
+                    "Tidak: gunakan nama baru hanya untuk invoice ini; default Workbook tetap.\n"
+                    "Batal: batalkan proses Ambil Resi.\n\n"
+                    "Invoice yang sudah tersimpan tidak akan berubah.",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No
+                    | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.No,
                 )
-                return False
+                if jawaban == QMessageBox.StandardButton.Cancel:
+                    return False
+                if jawaban == QMessageBox.StandardButton.Yes:
+                    if not self._ubah_default_client_workbook(nama_client_bersih):
+                        return False
 
             # Kolom "no" diisi otomatis oleh model/Univer sebagai nomor urut
             # (mis. baris kosong pertama berisi angka 1). Nilai ini bukan data
@@ -2200,16 +2273,76 @@ class TabInvoice(QWidget):
         return True
 
     def _generate_no_invoice(self):
-        try:
-            result = numbering_service.peek_next_number(
-                "INVOICE",
-                numbering_service.CENTRAL_INVOICE_BRANCH,
-                tanggal=self.date_invoice.date().toString("yyyy-MM-dd"),
-            )
-            return result.nomor
-        except Exception as exc:
-            print(f"Gagal membaca nomor invoice fixed: {exc}")
-            return ""
+        """Jadwalkan preview nomor Invoice; bukan reservasi atau nomor resmi."""
+        self._jadwalkan_preview_no_invoice()
+        return ""
+
+    def _jadwalkan_preview_no_invoice(self):
+        self._preview_no_invoice_generation += 1
+        if self._timer_preview_no_invoice.isActive():
+            self._timer_preview_no_invoice.stop()
+        if (
+            self.no_invoice_aktif
+            or self._invoice_lunas_locked
+            or self._sedang_menyimpan_invoice
+        ):
+            return
+        self._timer_preview_no_invoice.start()
+
+    def _batalkan_preview_no_invoice(self):
+        self._preview_no_invoice_generation += 1
+        if self._timer_preview_no_invoice.isActive():
+            self._timer_preview_no_invoice.stop()
+
+    def _request_preview_no_invoice(self):
+        if (
+            self.no_invoice_aktif
+            or self._invoice_lunas_locked
+            or self._sedang_menyimpan_invoice
+        ):
+            return
+        generation = self._preview_no_invoice_generation
+        tanggal = self.date_invoice.date().toString("yyyy-MM-dd")
+        worker = NumberPreviewWorker(
+            generation,
+            "INVOICE",
+            numbering_service.CENTRAL_INVOICE_BRANCH,
+            tanggal=tanggal,
+        )
+        worker.result_ready.connect(self._terima_preview_no_invoice)
+        worker.error_occurred.connect(self._gagal_preview_no_invoice)
+        worker.start()
+
+    def _terima_preview_no_invoice(self, generation, nomor):
+        if (
+            generation != self._preview_no_invoice_generation
+            or self.no_invoice_aktif
+            or self._sedang_menyimpan_invoice
+        ):
+            return
+        nomor = str(nomor or "").strip().upper()
+        if not nomor:
+            return
+        with QSignalBlocker(self.txt_no_invoice):
+            self.txt_no_invoice.setText(nomor)
+        self.txt_no_invoice.setToolTip(
+            "Nomor perkiraan dari counter penomoran. "
+            "Nomor final dikonfirmasi server saat Simpan."
+        )
+
+    def _gagal_preview_no_invoice(self, generation, pesan):
+        if (
+            generation != self._preview_no_invoice_generation
+            or self.no_invoice_aktif
+            or self._sedang_menyimpan_invoice
+        ):
+            return
+        with QSignalBlocker(self.txt_no_invoice):
+            self.txt_no_invoice.setText("")
+        self.txt_no_invoice.setToolTip(
+            "Preview nomor Invoice belum tersedia. "
+            f"Nomor final tetap diminta saat Simpan. Detail: {pesan}"
+        )
 
     def _prefix_no_invoice_otomatis(self):
         # Kompatibilitas modul lama; bukan sumber aturan nomor.
@@ -2334,8 +2467,11 @@ class TabInvoice(QWidget):
             QMessageBox.warning(self, "Peringatan", pesan_teks)
 
     def _tandai_invoice_tersimpan(self, no_invoice):
+        self._batalkan_preview_no_invoice()
         self.no_invoice_aktif = no_invoice
-        self.txt_no_invoice.setText(str(no_invoice))
+        with QSignalBlocker(self.txt_no_invoice):
+            self.txt_no_invoice.setText(str(no_invoice))
+        self.txt_no_invoice.setToolTip("Nomor Invoice resmi yang berhasil disimpan.")
         self._dirty = False
         self.btn_simpan_db.setEnabled(False)
         self._update_print_menu_state()
@@ -2464,6 +2600,8 @@ class TabInvoice(QWidget):
                     self._pending_workbook_capture = False
                     if not self._pending_workbook_rename:
                         self._sedang_menyimpan_invoice = False
+                        if not self.no_invoice_aktif:
+                            self._jadwalkan_preview_no_invoice()
                     self.btn_simpan_db.setEnabled(
                         (not self._pending_workbook_rename)
                         and (
@@ -2475,6 +2613,8 @@ class TabInvoice(QWidget):
             if not self.tabel_item_invoice.capture_workbook(_captured):
                 self._pending_workbook_capture = False
                 self._sedang_menyimpan_invoice = False
+                if not self.no_invoice_aktif:
+                    self._jadwalkan_preview_no_invoice()
                 self.btn_simpan_db.setEnabled(True)
                 QMessageBox.warning(self, "Univer Belum Siap", "Editor Univer belum siap untuk mengambil snapshot workbook.")
             return
@@ -2501,6 +2641,8 @@ class TabInvoice(QWidget):
             QMessageBox.critical(self, "Error", f"Gagal menyimpan invoice:\n{exc}")
         finally:
             self._sedang_menyimpan_invoice = False
+            if not self.no_invoice_aktif:
+                self._jadwalkan_preview_no_invoice()
             self.btn_simpan_db.setEnabled(
                 (not self._invoice_lunas_locked) and (self._dirty or self._workbook_dirty)
             )
@@ -2618,7 +2760,13 @@ class TabInvoice(QWidget):
         try:
             client = str(meta.get("client") or self.txt_client.text()).strip().upper()
             self.txt_client.setText(client)
-            self.txt_no_invoice.setText(self.no_invoice_aktif or "")
+            with QSignalBlocker(self.txt_no_invoice):
+                self.txt_no_invoice.setText(self.no_invoice_aktif or "")
+            self.txt_no_invoice.setToolTip(
+                "Nomor Invoice resmi yang tersimpan."
+                if self.no_invoice_aktif
+                else "Nomor perkiraan — nomor final dikonfirmasi saat Simpan."
+            )
             self.txt_ship_to.setText(str(meta.get("ship_to") or "").strip().upper())
             self.txt_catatan.setText(str(meta.get("notes") or "").strip().upper())
             self._payment_info_snapshot = str(meta.get("payment_info") or self._payment_info_otomatis(meta.get("jenis_pajak"))).strip().upper()
@@ -2647,6 +2795,10 @@ class TabInvoice(QWidget):
             and bool(self._workbook_dirty or self._dirty)
         )
         self._update_print_menu_state()
+        if self.no_invoice_aktif:
+            self._batalkan_preview_no_invoice()
+        else:
+            self._jadwalkan_preview_no_invoice()
         QTimer.singleShot(0, self.hitung_ulang_total_tagihan)
 
     def _simpan_payload_workbook(self, payload):
@@ -2658,7 +2810,11 @@ class TabInvoice(QWidget):
             raise ValueError("Snapshot Univer tidak berisi data workbook yang valid.")
         active_sheet_id = str(payload.get("activeSheetId") or self._active_workbook_sheet_id or "")
         sheet_entries = []
-        workbook_client = self.txt_client.text().strip().upper()
+        workbook_client = " ".join(
+            str(self._workbook_client_default or self.txt_client.text() or "").strip().upper().split()
+        )
+        if not self._workbook_client_default and workbook_client:
+            self._workbook_client_default = workbook_client
 
         for order_index, raw_sheet in enumerate(sheets):
             if not isinstance(raw_sheet, dict):
@@ -2750,11 +2906,9 @@ class TabInvoice(QWidget):
                     status = "BELUM LUNAS"
                 if status not in {"BELUM LUNAS", "CICILAN", "LUNAS", "BATAL", "MACET"}:
                     status = "BELUM LUNAS"
-            client = str(meta.get("client") or workbook_client).strip().upper()
+            client = " ".join(str(meta.get("client") or workbook_client).strip().upper().split())
             if not client:
                 raise ValueError(f"Customer pada {sheet_name} belum diisi.")
-            if workbook_client and client != workbook_client:
-                raise ValueError("Semua sheet dalam satu Workbook harus memakai customer yang sama.")
             meta.update({
                 "sheet_name": sheet_name,
                 "template_name": template_name,
@@ -2833,6 +2987,7 @@ class TabInvoice(QWidget):
 
         self.workbook_id_aktif = hasil.get("workbook_id")
         self.no_workbook_aktif = hasil.get("no_workbook")
+        self._workbook_client_default = workbook_client
 
         # Database returns the authoritative name for every sheet. A newly
         # persisted sheet is renamed only after its invoice number has been
@@ -2851,6 +3006,9 @@ class TabInvoice(QWidget):
             meta["status"] = str(
                 result_sheet.get("status") or meta.get("status") or "BELUM LUNAS"
             ).strip().upper()
+            # Client pada invoice tersimpan berasal dari header database.
+            # Default Workbook dapat berubah tanpa menimpa Bill To historis.
+            meta["client"] = str(result_sheet.get("client") or meta.get("client") or "").strip().upper()
             authoritative_name = str(
                 result_sheet.get("sheet_name") or meta.get("sheet_name") or "Sheet"
             )
@@ -2898,7 +3056,17 @@ class TabInvoice(QWidget):
                 self.status_invoice_aktif in {"LUNAS", "BATAL"},
                 dibatalkan=self.status_invoice_aktif == "BATAL",
             )
-            self.txt_no_invoice.setText(self.no_invoice_aktif or "")
+            if self.no_invoice_aktif:
+                self._batalkan_preview_no_invoice()
+                nomor_display = self.no_invoice_aktif
+                tooltip_nomor = "Nomor Invoice resmi yang berhasil disimpan."
+            else:
+                self._jadwalkan_preview_no_invoice()
+                nomor_display = ""
+                tooltip_nomor = "Nomor perkiraan — nomor final dikonfirmasi saat Simpan."
+            with QSignalBlocker(self.txt_no_invoice):
+                self.txt_no_invoice.setText(nomor_display)
+            self.txt_no_invoice.setToolTip(tooltip_nomor)
             self.lbl_title_editor.setText(
                 f"{self.status_invoice_aktif} INVOICE: "
                 f"{self.no_invoice_aktif or self.no_workbook_aktif or 'WORKBOOK'}"
@@ -3009,21 +3177,11 @@ class TabInvoice(QWidget):
         # Saat sheet baru dibuat dari Billing Queue, Bill To berasal dari dialog
         # "Invoice akan ditagihkan kepada". Sinkronkan sebelum capture metadata;
         # sebelumnya validasi hanya membaca txt_client yang masih kosong.
-        client_dipilih = str(nama_client or "").strip().upper()
-        client_form = str(self.txt_client.text() or "").strip().upper()
-        if client_dipilih:
-            if client_form and client_form != client_dipilih:
-                QMessageBox.warning(
-                    self,
-                    "Customer Berbeda",
-                    "Workbook ini sudah dimiliki customer "
-                    f"{client_form}. Sheet baru tidak dapat memakai customer "
-                    f"{client_dipilih}.",
-                )
-                return False
-            if not client_form:
-                self.txt_client.setText(client_dipilih)
-        elif not client_form:
+        client_dipilih = " ".join(str(nama_client or "").strip().upper().split())
+        client_sheet_baru = client_dipilih or " ".join(
+            str(self.txt_client.text() or self._workbook_client_default or "").strip().upper().split()
+        )
+        if not client_sheet_baru:
             QMessageBox.warning(self, "Customer Belum Diisi", "Isi nama customer sebelum menambah invoice sheet.")
             self.txt_client.setFocus()
             return False
@@ -3058,6 +3216,9 @@ class TabInvoice(QWidget):
                     "created_by_user_id": None,
                     "created_by_username": "",
                     "created_by_name": "",
+                    # Client sheet baru mengikuti pilihan Ambil Resi, bukan
+                    # client invoice lama yang sedang aktif.
+                    "client": client_sheet_baru,
                     "is_new_sheet": True,
                 })
                 new_columns = deepcopy(active_sheet.get("columns") or self.active_columns)
@@ -3425,6 +3586,9 @@ class TabInvoice(QWidget):
                 QMessageBox.warning(self, "Workbook Tidak Ditemukan", f"Workbook {workbook_key} tidak ditemukan.")
                 return False
             workbook = loaded.get("workbook") or {}
+            self._workbook_client_default = " ".join(
+                str(workbook.get("client") or "").strip().upper().split()
+            )
             db_sheets = list(loaded.get("sheets") or [])
             snapshot = self._parse_meta_json(workbook.get("snapshot_json"))
             if not snapshot:
@@ -3674,6 +3838,7 @@ class TabInvoice(QWidget):
         )
 
     def _terapkan_header_invoice_loaded(self, no_invoice, header):
+        self._batalkan_preview_no_invoice()
         client, template_name, tax_name, status, date_text, metadata_text = header[:6]
         created_by_user_id = header[6] if len(header) > 6 else None
         created_by_username = header[7] if len(header) > 7 else None
@@ -3689,7 +3854,9 @@ class TabInvoice(QWidget):
         self._created_by_name = str(created_by_name or created_by_username or "").strip()
         self._created_by_username = str(created_by_username or "").strip().upper()
         self.status_invoice_aktif = status or "DRAFT"
-        self.txt_no_invoice.setText(str(no_invoice or "").upper())
+        with QSignalBlocker(self.txt_no_invoice):
+            self.txt_no_invoice.setText(str(no_invoice or "").upper())
+        self.txt_no_invoice.setToolTip("Nomor Invoice resmi yang tersimpan.")
         self.txt_client.setText(str(client or "").upper())
         self.txt_ship_to.setText(str(metadata.get("ship_to", "") or "").upper())
         # Pertahankan snapshot rekening pada invoice lama. Jika metadata lama
@@ -3828,6 +3995,7 @@ class TabInvoice(QWidget):
             self.no_workbook_aktif = None
             self._workbook_mode_active = False
             self._workbook_dirty = False
+            self._workbook_client_default = ""
             self._active_workbook_sheet_id = ""
             self._workbook_sheet_meta = {}
             self._workbook_sheet_payment = {}
@@ -3863,6 +4031,7 @@ class TabInvoice(QWidget):
             self.no_workbook_aktif = None
             self._workbook_mode_active = False
             self._workbook_dirty = False
+            self._workbook_client_default = ""
             self._active_workbook_sheet_id = ""
             self._workbook_sheet_meta = {}
             self._workbook_sheet_payment = {}

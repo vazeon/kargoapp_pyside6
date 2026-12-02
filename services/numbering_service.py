@@ -14,12 +14,11 @@ from audit_context import install_sqlite_audit_functions
 from config import CURRENT_SESSION, cabang_boleh_tulis, ROLE_SUPER_APP
 
 logger = logging.getLogger(__name__)
+_OFFLINE_PREVIEW_WARNED_KEYS = set()
 
-# Rentang kecil membatasi lompatan nomor yang tidak terpakai, tetapi tetap memberi
-# cadangan untuk beberapa transaksi saat koneksi terputus.
-RESERVATION_BLOCK_SIZE = 5
-RESERVATION_PREFETCH_THRESHOLD = 1
-LOCAL_RESERVATION_TABLE = "numbering_local_reservations"
+# Nomor resmi dialokasikan satu per satu secara atomik di Supabase saat Simpan.
+# Tidak ada reservasi blok atau nomor resmi lokal untuk user produksi.
+LEGACY_LOCAL_RESERVATION_TABLE = "numbering_local_reservations"
 
 ALLOWED_DOCUMENT_TYPES = frozenset({"RESI", "MANIFEST", "INVOICE"})
 DEFAULT_PADDING = {"RESI": 5, "MANIFEST": 4, "INVOICE": 4}
@@ -27,7 +26,34 @@ CENTRAL_INVOICE_BRANCH = "SBY"
 
 
 class NumberingError(Exception):
-    pass
+    """Kesalahan konfigurasi atau alokasi nomor yang tidak boleh dianggap offline."""
+
+
+class NumberingOfflineError(NumberingError):
+    """Supabase tidak dapat dijangkau; transaksi boleh masuk antrean lokal."""
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    """Bedakan gangguan jaringan sementara dari error RPC/schema/permission."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    try:
+        import httpx
+        if isinstance(exc, httpx.TransportError):
+            return True
+    except Exception:
+        pass
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        try:
+            return int(status) in {502, 503, 504}
+        except (TypeError, ValueError):
+            pass
+    # PostgREST/Supabase wrappers may retain the original transport error as cause.
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if cause is not None and cause is not exc:
+        return _is_transport_error(cause)
+    return False
 
 
 @dataclass(frozen=True)
@@ -215,294 +241,117 @@ def _online_supabase_client():
         return None
 
 
-def _ensure_local_reservation_schema(cursor) -> None:
-    """Tabel cadangan lokal tidak disinkronkan; hanya menyimpan rentang milik PC ini."""
-    cursor.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {LOCAL_RESERVATION_TABLE} (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            kode_cabang TEXT NOT NULL,
-            document_type TEXT NOT NULL,
-            series_code TEXT NOT NULL,
-            next_value INTEGER NOT NULL,
-            end_value INTEGER NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            CHECK (next_value <= end_value + 1)
-        )
-        """
-    )
-    cursor.execute(
-        f"""
-        CREATE INDEX IF NOT EXISTS idx_{LOCAL_RESERVATION_TABLE}_available
-        ON {LOCAL_RESERVATION_TABLE}
-           (kode_cabang, document_type, series_code, next_value, end_value)
-        """
-    )
+def _drop_legacy_local_reservation_table(cursor) -> None:
+    """Buang sisa tabel cadangan dari versi lama; rentangnya tidak dipakai lagi.
+
+    Counter Supabase sudah memajukan high-water saat blok lama dicadangkan.
+    Karena itu nomor sisa dari blok lama sengaja tidak diklaim ulang agar tidak
+    bertabrakan dengan PC yang mungkin masih menjalankan versi lama.
+    """
+    cursor.execute(f"DROP TABLE IF EXISTS {LEGACY_LOCAL_RESERVATION_TABLE}")
 
 
-def _reservation_remaining(cursor, branch: str, doc: str, series: str) -> int:
-    _ensure_local_reservation_schema(cursor)
-    row = cursor.execute(
-        f"""
-        SELECT COALESCE(SUM(end_value - next_value + 1), 0)
-        FROM {LOCAL_RESERVATION_TABLE}
-        WHERE kode_cabang=? AND document_type=? AND series_code=?
-          AND next_value <= end_value
-        """,
-        (branch, doc, series),
-    ).fetchone()
-    return max(0, int(row[0] or 0)) if row else 0
+def _rpc_row(data):
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, (list, tuple)):
+        for item in data:
+            if isinstance(item, dict):
+                return item
+    return None
 
 
-def _next_reserved_sequence_cursor(cursor, branch: str, doc: str, series: str):
-    """Nomor cadangan berikutnya, hanya untuk preview dan allocation lokal."""
-    _ensure_local_reservation_schema(cursor)
-    row = cursor.execute(
-        f"""
-        SELECT next_value
-        FROM {LOCAL_RESERVATION_TABLE}
-        WHERE kode_cabang=? AND document_type=? AND series_code=?
-          AND next_value <= end_value
-        ORDER BY next_value ASC, id ASC
-        LIMIT 1
-        """,
-        (branch, doc, series),
-    ).fetchone()
-    return int(row[0]) if row else None
+def _allocate_single_remote_sequence(
+    cursor,
+    branch: str,
+    doc: str,
+    series: str,
+    *,
+    local_starting_count: int,
+    local_current_count: int,
+    local_padding: int,
+) -> tuple[int, int, int]:
+    """Minta tepat satu nomor ke counter Supabase yang dikunci secara atomik.
 
-
-def _reserve_remote_range(
-    cursor, branch: str, doc: str, series: str, *, block_size: int = RESERVATION_BLOCK_SIZE
-) -> tuple[int, int, int, int]:
-    """Reservasi rentang atomik di PostgreSQL dan simpan salinannya di SQLite.
-
-    RPC mengunci counter server dan menghitung rentang setelah nilai maksimum
-    counter server serta high-water lokal. Ini mencegah dua PC online mengambil
-    rentang yang tumpang tindih. Jika RPC sukses tetapi commit lokal gagal, rentang
-    mungkin terbuang; rentang tersebut tidak akan dipakai ulang.
+    RPC meng-update satu row counter dalam satu statement PostgreSQL. Jika dua
+    PC meminta nomor bersamaan, row lock membuat permintaan kedua membaca nilai
+    current_count setelah permintaan pertama commit. Tidak ada rentang cadangan.
     """
     branch = str(branch or "").strip().upper()
     doc = normalize_document_type(doc)
     series = str(series or "").strip().upper()
     if not branch or not series:
-        raise NumberingError("Cabang dan seri wajib diisi untuk reservasi nomor.")
-    size = int(block_size)
-    if size < 1 or size > 50:
-        raise NumberingError("Ukuran reservasi nomor harus antara 1 dan 50.")
-
-    local_counter = cursor.execute(
-        """
-        SELECT starting_count, current_count, padding
-        FROM numbering_counters
-        WHERE kode_cabang=? AND document_type=? AND series_code=?
-          AND COALESCE(aktif,0)=1 AND deleted_at IS NULL
-        LIMIT 1
-        """,
-        (branch, doc, series),
-    ).fetchone()
-    if not local_counter:
-        raise NumberingError(
-            f"Counter {branch}/{doc}/{series} tidak aktif atau belum tersedia di database lokal. "
-            "Sinkronkan konfigurasi penomoran terlebih dahulu."
-        )
+        raise NumberingError("Cabang dan seri wajib diisi untuk penomoran.")
 
     client = _online_supabase_client()
     if client is None:
-        raise NumberingError(
-            f"Tidak ada nomor cadangan tersisa untuk {branch}/{doc}/{series}. "
-            "Sambungkan ke Supabase dan jalankan sinkronisasi sebelum membuat dokumen berikutnya."
+        raise NumberingOfflineError(
+            f"Nomor resmi {doc} hanya dapat diterbitkan saat online. "
+            "Draft dapat disimpan lokal dan akan diproses setelah koneksi pulih."
         )
 
-    local_start = int(local_counter[0] or 0)
-    local_current = int(local_counter[1] or 0)
     try:
         response = client.rpc(
-            "reserve_number_range",
+            "allocate_next_number",
             {
                 "p_kode_cabang": branch,
                 "p_document_type": doc,
                 "p_series_code": series,
-                "p_local_starting_count": local_start,
-                "p_local_current_count": local_current,
-                "p_block_size": size,
+                "p_local_starting_count": int(local_starting_count),
+                "p_local_current_count": int(local_current_count),
             },
         ).execute()
     except Exception as exc:
+        if _is_transport_error(exc):
+            raise NumberingOfflineError(
+                f"Koneksi ke Supabase terputus saat meminta nomor {doc}. "
+                "Draft dapat disimpan lokal dan akan diproses setelah koneksi pulih."
+            ) from exc
         raise NumberingError(
-            f"Gagal reservasi nomor {branch}/{doc}/{series} di server. "
-            "Nomor tidak dibuat agar tidak berisiko bentrok. Periksa koneksi dan SQL reservasi Supabase."
+            f"Gagal meminta satu nomor {doc} {branch}/{series} ke Supabase. "
+            "Data tidak disimpan agar nomor tidak berpotensi duplikat. "
+            "Periksa konfigurasi RPC allocate_next_number dan izin counter."
         ) from exc
 
-    data = getattr(response, "data", None)
-    if isinstance(data, dict):
-        row = data
-    elif isinstance(data, (list, tuple)) and data and isinstance(data[0], dict):
-        row = data[0]
-    else:
-        row = None
+    row = _rpc_row(getattr(response, "data", None))
     if not row:
         raise NumberingError(
-            f"Supabase tidak mengembalikan rentang nomor untuk {branch}/{doc}/{series}. "
-            "Pastikan counter aktif, izin cabang benar, dan SQL reservasi sudah dipasang."
+            f"Supabase tidak mengembalikan nomor {doc} untuk {branch}/{series}. "
+            "Pastikan counter aktif, sudah tersinkron, dan RPC allocate_next_number tersedia."
         )
 
     try:
-        range_start = int(row.get("range_start"))
-        range_end = int(row.get("range_end"))
-        effective_start = int(row.get("starting_count", local_start))
-        padding = max(1, int(row.get("padding", local_counter[2] or DEFAULT_PADDING[doc])))
+        sequence = int(row.get("sequence_value", row.get("sequence", row.get("current_count"))))
+        effective_start = int(row.get("starting_count", local_starting_count))
+        padding = max(1, int(row.get("padding", local_padding)))
+        server_current = int(row.get("current_count", sequence))
     except (TypeError, ValueError) as exc:
-        raise NumberingError("Respons rentang nomor dari Supabase tidak valid.") from exc
-    if range_start < 0 or range_end < range_start or range_end - range_start + 1 != size:
-        raise NumberingError("Rentang nomor dari Supabase tidak valid atau ukurannya tidak sesuai.")
+        raise NumberingError("Respons nomor tunggal dari Supabase tidak valid.") from exc
 
-    _ensure_local_reservation_schema(cursor)
+    if sequence < 1 or server_current < sequence or effective_start < 0:
+        raise NumberingError("Supabase mengembalikan sequence penomoran yang tidak valid.")
+
+    # Simpan high-water server secara lokal di transaksi caller. Trigger outbox
+    # yang ada akan mengirim nilai ini kembali secara monotonic saat sync; sync
+    # tidak boleh menurunkan counter server yang mungkin sudah lebih tinggi.
     cursor.execute(
-        f"""
-        INSERT INTO {LOCAL_RESERVATION_TABLE}
-            (kode_cabang, document_type, series_code, next_value, end_value)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (branch, doc, series, range_start, range_end),
-    )
-    # High-water lokal juga mencerminkan seluruh rentang yang telah diklaim di
-    # server. Karena RPC sudah memajukan counter Supabase secara atomik, update
-    # lokal ini bukan perubahan baru yang perlu dimasukkan lagi ke sync_outbox.
-    # Supress hanya trigger outbox untuk update counter ini; pulihkan nilai lama
-    # agar status suppress milik pemanggil (jika ada) tidak tertimpa.
-    has_sync_control = cursor.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_control' LIMIT 1"
-    ).fetchone()
-    previous_suppress = None
-    if has_sync_control:
-        cursor.execute(
-            "INSERT OR IGNORE INTO sync_control(id, suppress_outbox) VALUES (1, 0)"
-        )
-        state_row = cursor.execute(
-            "SELECT suppress_outbox FROM sync_control WHERE id=1 LIMIT 1"
-        ).fetchone()
-        previous_suppress = int(state_row[0] or 0) if state_row else 0
-        cursor.execute("UPDATE sync_control SET suppress_outbox=1 WHERE id=1")
-    try:
-        cursor.execute(
-            """
-            UPDATE numbering_counters
-            SET starting_count=MAX(COALESCE(starting_count,0), ?),
-                current_count=MAX(COALESCE(current_count,0), ?),
-                padding=?, updated_at=CURRENT_TIMESTAMP
-            WHERE kode_cabang=? AND document_type=? AND series_code=?
-            """,
-            (effective_start, range_end, padding, branch, doc, series),
-        )
-    finally:
-        if previous_suppress is not None:
-            cursor.execute(
-                "UPDATE sync_control SET suppress_outbox=? WHERE id=1",
-                (previous_suppress,),
-            )
-    return range_start, range_end, effective_start, padding
-
-
-def _consume_reserved_sequence(cursor, branch: str, doc: str, series: str) -> Optional[int]:
-    _ensure_local_reservation_schema(cursor)
-    row = cursor.execute(
-        f"""
-        SELECT id, next_value
-        FROM {LOCAL_RESERVATION_TABLE}
+        """
+        UPDATE numbering_counters
+        SET starting_count=MAX(COALESCE(starting_count,0), ?),
+            current_count=MAX(COALESCE(current_count,0), ?),
+            padding=?, updated_at=CURRENT_TIMESTAMP
         WHERE kode_cabang=? AND document_type=? AND series_code=?
-          AND next_value <= end_value
-        ORDER BY next_value ASC, id ASC
-        LIMIT 1
+          AND COALESCE(aktif,0)=1 AND deleted_at IS NULL
         """,
-        (branch, doc, series),
-    ).fetchone()
-    if not row:
-        return None
-    reservation_id, sequence = int(row[0]), int(row[1])
-    cursor.execute(
-        f"""
-        UPDATE {LOCAL_RESERVATION_TABLE}
-        SET next_value = next_value + 1
-        WHERE id=? AND next_value=? AND next_value <= end_value
-        """,
-        (reservation_id, sequence),
+        (effective_start, server_current, padding, branch, doc, series),
     )
     if cursor.rowcount != 1:
-        raise NumberingError("Cadangan nomor lokal berubah saat sedang dipakai; ulangi transaksi.")
-    return sequence
+        raise NumberingError(
+            f"Counter lokal {branch}/{doc}/{series} berubah atau tidak aktif. "
+            "Simpan dibatalkan; periksa konfigurasi penomoran dan sinkronkan ulang."
+        )
 
-
-def peek_reserved_sequence_cursor(cursor, kode_cabang, document_type, series_code):
-    """API kecil untuk preview modul yang membaca sequence counter langsung."""
-    branch = str(kode_cabang or "").strip().upper()
-    doc = normalize_document_type(document_type)
-    series = str(series_code or "").strip().upper()
-    if not branch or not series or doc == "INVOICE" or _is_local_only_mode():
-        return None
-    return _next_reserved_sequence_cursor(cursor, branch, doc, series)
-
-
-def prefetch_local_reservations(*, db_name: Optional[str] = None) -> int:
-    """Siapkan rentang offline setelah satu siklus sync online berhasil.
-
-    Hanya series RESI/MANIFEST pada cabang aktif yang diisi agar tidak mengambil
-    rentang untuk cabang lain tanpa perlu. Invoice sengaja tidak diubah karena
-    modul invoice-sync belum masuk cakupan perubahan ini.
-    """
-    if _is_local_only_mode() or bool(CURRENT_SESSION.get("is_offline_session")):
-        return 0
-    client = _online_supabase_client()
-    if client is None:
-        return 0
-
-    branch = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()
-    if not branch or not cabang_boleh_tulis(branch):
-        return 0
-
-    conn = _conn(db_name)
-    reserved = 0
-    try:
-        cur = conn.cursor()
-        _ensure_local_reservation_schema(cur)
-        conn.commit()
-        keys = cur.execute(
-            """
-            SELECT kode_cabang, document_type, series_code
-            FROM numbering_counters
-            WHERE kode_cabang=?
-              AND document_type IN ('RESI','MANIFEST')
-              AND COALESCE(aktif,0)=1 AND deleted_at IS NULL
-            ORDER BY document_type, series_code
-            """,
-            (branch,),
-        ).fetchall()
-
-        for counter_branch, doc, series in keys:
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                remaining = _reservation_remaining(cur, counter_branch, doc, series)
-                if remaining <= RESERVATION_PREFETCH_THRESHOLD:
-                    _reserve_remote_range(
-                        cur, counter_branch, doc, series,
-                        block_size=RESERVATION_BLOCK_SIZE,
-                    )
-                    conn.commit()
-                    reserved += 1
-                elif conn.in_transaction:
-                    conn.rollback()
-            except Exception as exc:
-                if conn.in_transaction:
-                    conn.rollback()
-                # Kegagalan prefetch tidak menggagalkan sync data lainnya. Bila
-                # nanti rentang benar-benar habis, allocator akan menolak dengan
-                # pesan aman alih-alih memakai counter lokal yang bisa bentrok.
-                logger.debug(
-                    "[Numbering] Prefetch %s/%s/%s tertunda: %s",
-                    counter_branch, doc, series, exc,
-                )
-        return reserved
-    finally:
-        conn.close()
+    return sequence, effective_start, padding
 
 
 def allocate_number_cursor(
@@ -514,12 +363,11 @@ def allocate_number_cursor(
     tanggal=None,
     suffix="",
 ):
-    """Alokasikan nomor di transaksi SQLite caller.
+    """Alokasikan tepat satu nomor di transaksi SQLite caller.
 
-    Untuk RESI/MANIFEST user normal, nomor selalu berasal dari rentang yang
-    sebelumnya dicadangkan atomik di Supabase. Ketika offline, rentang lokal yang
-    tersisa tetap dapat dipakai. DEV_SUPER tetap sepenuhnya lokal; Invoice tidak
-    diubah karena alur invoice-sync belum termasuk perubahan ini.
+    User normal wajib meminta nomor resmi ke Supabase saat transaksi disimpan.
+    DEV_SUPER tetap lokal karena merupakan lingkungan terisolasi dan tidak
+    menyinkronkan nomor produksi.
     """
     doc = normalize_document_type(document_type)
     branch, series, default_start, default_padding = resolve_series(
@@ -533,9 +381,12 @@ def allocate_number_cursor(
     current = int(current or 0)
     padding = max(1, int(padding or default_padding))
 
-    # DEV_SUPER adalah aplikasi lokal independen. Invoice tetap menggunakan alur
-    # counter yang sudah ada karena sinkronisasi invoice belum diaktifkan.
-    if doc == "INVOICE" or _is_local_only_mode():
+    # Bersihkan sisa rentang dari versi lama. Nomor yang sebelumnya telah
+    # dicadangkan tetap dianggap terpakai pada high-water server dan tidak
+    # pernah digunakan ulang.
+    _drop_legacy_local_reservation_table(cursor)
+
+    if _is_local_only_mode():
         sequence = max(start, current + 1)
         cursor.execute(
             """
@@ -547,35 +398,18 @@ def allocate_number_cursor(
             (sequence, branch, doc, series),
         )
         if cursor.rowcount != 1:
-            raise NumberingError("Counter penomoran gagal diperbarui.")
-        nomor = _format_number(doc, series, sequence, padding, tanggal, suffix)
-        return NumberingResult(doc, branch, series, sequence, nomor, start, padding)
-
-    _ensure_local_reservation_schema(cursor)
-    sequence = _consume_reserved_sequence(cursor, branch, doc, series)
-    if sequence is None:
-        _reserve_remote_range(cursor, branch, doc, series, block_size=RESERVATION_BLOCK_SIZE)
-        sequence = _consume_reserved_sequence(cursor, branch, doc, series)
-    if sequence is None:
-        raise NumberingError(
-            f"Rentang nomor {branch}/{doc}/{series} tidak tersedia. "
-            "Sinkronkan aplikasi saat online, lalu ulangi penyimpanan."
+            raise NumberingError("Counter penomoran lokal gagal diperbarui.")
+    else:
+        sequence, start, padding = _allocate_single_remote_sequence(
+            cursor,
+            branch,
+            doc,
+            series,
+            local_starting_count=start,
+            local_current_count=current,
+            local_padding=padding,
         )
 
-    # Baca metadata lokal setelah reservasi, karena RPC dapat menyelaraskan
-    # padding/starting_count dengan konfigurasi resmi server.
-    local = cursor.execute(
-        """
-        SELECT starting_count, padding
-        FROM numbering_counters
-        WHERE kode_cabang=? AND document_type=? AND series_code=?
-        LIMIT 1
-        """,
-        (branch, doc, series),
-    ).fetchone()
-    if local:
-        start = int(local[0] or start)
-        padding = max(1, int(local[1] or padding))
     nomor = _format_number(doc, series, sequence, padding, tanggal, suffix)
     return NumberingResult(doc, branch, series, sequence, nomor, start, padding)
 
@@ -588,7 +422,14 @@ def peek_next_number(
     tanggal=None,
     suffix="",
     db_name=None,
+    allow_offline_preview=False,
 ):
+    """Preview baca-saja; bukan reservasi dan bukan jaminan nomor final.
+
+    Saat online, preview membaca current_count server. Bila diizinkan dan server
+    tidak dapat diakses, gunakan high-water lokal hanya sebagai perkiraan UI.
+    Nomor resmi tetap dialokasikan atomik dari Supabase saat Simpan.
+    """
     doc = normalize_document_type(document_type)
     conn = _conn(db_name)
     try:
@@ -610,14 +451,59 @@ def peek_next_number(
             start, current, padding = default_start, 0, default_padding
         else:
             start, current, padding = row
-        reserved_sequence = None
-        if doc != "INVOICE" and not _is_local_only_mode():
-            reserved_sequence = _next_reserved_sequence_cursor(cursor, branch, doc, series)
-        sequence = (
-            int(reserved_sequence)
-            if reserved_sequence is not None
-            else max(int(start or 0), int(current or 0) + 1)
-        )
+
+        if not _is_local_only_mode():
+            client = _online_supabase_client()
+            remote = None
+            if client is not None:
+                try:
+                    response = (
+                        client.table("numbering_counters")
+                        .select("starting_count,current_count,padding,aktif,deleted_at")
+                        .eq("kode_cabang", branch)
+                        .eq("document_type", doc)
+                        .eq("series_code", series)
+                        .limit(1)
+                        .execute()
+                    )
+                    remote_rows = getattr(response, "data", None) or []
+                    remote = _rpc_row(remote_rows)
+                except Exception as exc:
+                    if not allow_offline_preview:
+                        raise NumberingError("Gagal membaca preview counter dari Supabase.") from exc
+                    warning_key = (doc, branch, series)
+                    if warning_key not in _OFFLINE_PREVIEW_WARNED_KEYS:
+                        logger.warning(
+                            "Preview %s %s/%s memakai counter lokal karena Supabase tidak dapat dibaca: %s",
+                            doc, branch, series, exc,
+                        )
+                        _OFFLINE_PREVIEW_WARNED_KEYS.add(warning_key)
+                else:
+                    if not remote:
+                        raise NumberingError(
+                            f"Counter {branch}/{doc}/{series} belum tersedia di Supabase."
+                        )
+            elif not allow_offline_preview:
+                raise NumberingError(
+                    "Preview nomor resmi tidak tersedia saat offline. "
+                    "Nomor final tetap dialokasikan saat transaksi disimpan ketika online."
+                )
+
+            if remote is not None:
+                _OFFLINE_PREVIEW_WARNED_KEYS.discard((doc, branch, series))
+                deleted_at = str(remote.get("deleted_at") or "").strip()
+                if (
+                    str(remote.get("aktif", True)).lower() not in {"true", "1", "t"}
+                    or deleted_at
+                ):
+                    raise NumberingError(
+                        f"Counter {branch}/{doc}/{series} tidak aktif di Supabase."
+                    )
+                start = max(int(start or 0), int(remote.get("starting_count") or 0))
+                current = max(int(current or 0), int(remote.get("current_count") or 0))
+                padding = max(1, int(remote.get("padding") or padding or default_padding))
+
+        sequence = max(int(start or 0), int(current or 0) + 1)
         nomor = _format_number(doc, series, sequence, int(padding or default_padding), tanggal, suffix)
         return NumberingResult(
             doc,
@@ -722,14 +608,9 @@ def update_counter_settings(
                 """,
                 (branch, doc, series, start, current, pad, str(uuid.uuid4())),
             )
-        # Rentang lokal untuk counter yang diubah tidak boleh digunakan setelah
-        # konfigurasi berubah. Rentang yang sudah dicadangkan server tetap tidak
-        # pernah dipakai ulang; nilai berikutnya akan diminta setelah high-water.
-        _ensure_local_reservation_schema(conn.cursor())
-        conn.execute(
-            f"DELETE FROM {LOCAL_RESERVATION_TABLE} WHERE kode_cabang=? AND document_type=? AND series_code=?",
-            (branch, doc, series),
-        )
+        # Hapus tabel cadangan versi lama bila masih ada. Tidak ada rentang
+        # lokal yang digunakan oleh allocator baru.
+        conn.execute(f"DROP TABLE IF EXISTS {LEGACY_LOCAL_RESERVATION_TABLE}")
         conn.commit()
     except Exception:
         if conn.in_transaction:
@@ -751,6 +632,4 @@ __all__ = [
     "normalize_document_type",
     "resolve_series",
     "update_counter_settings",
-    "peek_reserved_sequence_cursor",
-    "prefetch_local_reservations",
 ]

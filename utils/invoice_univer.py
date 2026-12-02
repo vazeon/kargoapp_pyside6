@@ -540,21 +540,16 @@ class InvoiceSheetContainer(QWidget):
 
     @staticmethod
     def _is_transient_blank_sheet_payload(data):
-        """Kenali snapshot sementara saat ActiveSheetChanged mendahului SheetCreated.
+        """Kenali snapshot placeholder saat sheet native baru mulai diaktifkan.
 
-        Pada sebagian urutan event Univer, sheet baru sempat dikirim sebagai satu
-        kolom placeholder ``custom_* / KOLOM 1`` sebelum handler SheetCreated
-        menyalin struktur Invoice dari sheet sumber. Snapshot sementara ini tidak
-        boleh mengganti state model atau dianggap sebagai penghapusan kolom amount.
+        Event ActiveSheetChanged dan SheetCreated tidak selalu tiba dalam urutan
+        yang sama. Pada sebagian urutan, metadata ``is_new_sheet`` sudah terpasang
+        ketika snapshot awal masih berisi satu kolom placeholder ``custom_* /
+        KOLOM 1``. Karena itu bentuk snapshot harus diperiksa lebih dahulu;
+        metadata draft baru tidak boleh membuat placeholder tersebut dianggap
+        sebagai penghapusan kolom amount.
         """
         if not isinstance(data, dict) or not bool(data.get("activeSheetChanged")):
-            return False
-
-        meta = data.get("sheetMeta")
-        meta = meta if isinstance(meta, dict) else {}
-        # Sheet yang sudah dikenali Kargo (termasuk draft yang selesai dibuat)
-        # harus selalu melewati validasi struktur normal.
-        if meta.get("is_new_sheet") or meta.get("template_config") or meta.get("no_invoice"):
             return False
 
         columns = data.get("columns")
@@ -568,6 +563,8 @@ class InvoiceSheetContainer(QWidget):
         if not key.startswith("custom_") or title != "KOLOM 1":
             return False
 
+        # Placeholder hanya boleh diabaikan bila benar-benar kosong. Sheet baru
+        # yang sudah berisi data/formula tetap melewati validasi normal.
         rows = data.get("rows")
         if not isinstance(rows, list):
             return False
@@ -789,16 +786,65 @@ class InvoiceSheetContainer(QWidget):
         if not isinstance(data, dict):
             return
 
-        # Ignore the transient blank snapshot that can arrive when Univer emits
-        # ActiveSheetChanged before SheetCreated. The SheetCreated handler will
-        # immediately send a fully initialized draft with its template metadata.
-        # This guard must run before the activation callback so the temporary
-        # placeholder column cannot overwrite active_template/active_columns.
-        if self._is_transient_blank_sheet_payload(data):
-            return
-
         active_sheet_changed = bool(data.get("activeSheetChanged"))
-        if active_sheet_changed:
+        activation_notified = False
+
+        # A native '+' sheet can first arrive as a one-column placeholder.
+        # Do not discard that event entirely: doing so leaves the Python form
+        # pointing at the previous saved invoice (e.g. 0004) while Univer is
+        # already showing the new blank sheet. That stale state then makes
+        # Ambil Resi treat the new sheet as the old invoice and can trigger the
+        # amount-column protection against the placeholder schema.
+        if self._is_transient_blank_sheet_payload(data):
+            sheet_id = str(data.get("sheetId") or "")
+            sheet_name = str(data.get("sheetName") or "Sheet")
+            raw_meta = data.get("sheetMeta")
+            sheet_meta = deepcopy(raw_meta) if isinstance(raw_meta, dict) else {}
+            sheet_meta.update({
+                "no_invoice": "",
+                "status": "DRAFT",
+                "paid_total": 0,
+                "subtotal": 0,
+                "total_akhir": 0,
+                "source_resi": [],
+                "is_new_sheet": True,
+                "sheet_name": sheet_name,
+            })
+
+            callback = getattr(self._owner, "_on_workbook_sheet_activated", None)
+            if callable(callback):
+                try:
+                    # Empty columns tells the owner to retain the currently
+                    # selected template instead of adopting Univer's temporary
+                    # custom_* / KOLOM 1 placeholder as a real schema.
+                    callback(sheet_id, sheet_name, sheet_meta, [])
+                    activation_notified = True
+                except Exception as exc:
+                    self._on_web_error(f"Gagal mengganti invoice sheet aktif: {exc}")
+                    return
+
+            # Apply an empty row set using the real active template. This clears
+            # stale rows from the previously selected invoice in the hidden Qt
+            # model and ensures subsequent Ambil Resi fills this new sheet
+            # instead of creating another sheet based on stale invoice state.
+            template = getattr(self._owner, "active_template", {})
+            template_columns = template.get("columns") if isinstance(template, dict) else None
+            amount_key = str(template.get("amount_key") or "amount") if isinstance(template, dict) else "amount"
+            has_amount_column = (
+                isinstance(template_columns, list)
+                and any(
+                    isinstance(column, dict) and str(column.get("key")) == amount_key
+                    for column in template_columns
+                )
+            )
+            if not isinstance(template_columns, list) or not template_columns or not has_amount_column:
+                template_columns = self._columns_payload()
+            data["sheetMeta"] = sheet_meta
+            data["columns"] = deepcopy(template_columns)
+            data["rows"] = []
+            data["rowTokens"] = []
+
+        if active_sheet_changed and not activation_notified:
             callback = getattr(self._owner, "_on_workbook_sheet_activated", None)
             if callable(callback):
                 try:

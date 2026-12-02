@@ -534,12 +534,220 @@ def cari_histori_resi(keyword, kode_cabang):
         logger.error("[Resi] Gagal mencari histori: %s", exc)
         return []
 
-def ambil_histori_resi_by_tanggal(tgl_pilih, kode_cabang):
-    """Memuat daftar resi di sidebar kanan berdasarkan kalender yang dipilih"""
-    return _fetchall(
-        "SELECT no_resi, penerima FROM data_resi WHERE tanggal_masuk = ? AND kode_cabang = ? AND COALESCE(TRIM(deleted_at), '') = '' ORDER BY rowid ASC",
-        (tgl_pilih, kode_cabang),
+def _normalisasi_preview_draft_resi_cursor(cursor, kode_cabang):
+    """Beri label preview berurutan dan unik untuk draft lokal pada PC ini.
+
+    Preview tidak menaikkan counter resmi. Urutan dihitung dari high-water
+    lokal terakhir ditambah jumlah draft PENDING dalam seri yang sama.
+    Label hanya untuk Histori Resi dan akan diganti nomor resmi saat promosi.
+    """
+    cabang = str(kode_cabang or "").strip().upper()
+    if not cabang:
+        return 0
+
+    rows = cursor.execute(
+        """
+        SELECT draft_id, wilayah, suffix
+        FROM resi_offline_drafts
+        WHERE kode_cabang=? AND status='PENDING'
+        ORDER BY created_at ASC, rowid ASC
+        """,
+        (cabang,),
+    ).fetchall()
+    if not rows:
+        return 0
+
+    groups = {}
+    for draft_id, wilayah, suffix in rows:
+        try:
+            branch, series, default_start, default_padding = numbering_service.resolve_series(
+                cursor, "RESI", cabang, str(wilayah or "")
+            )
+        except Exception:
+            logger.exception(
+                "[Resi Offline] Gagal menentukan seri preview draft %s.", draft_id
+            )
+            continue
+        groups.setdefault((branch, series), []).append(
+            (str(draft_id), str(suffix or "").strip().upper(),
+             int(default_start or 0), int(default_padding or 5))
+        )
+
+    changed = 0
+    for (branch, series), drafts in groups.items():
+        counter = cursor.execute(
+            """
+            SELECT starting_count, current_count, padding
+            FROM numbering_counters
+            WHERE kode_cabang=? AND document_type='RESI' AND series_code=?
+              AND COALESCE(aktif,0)=1 AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            (branch, series),
+        ).fetchone()
+        if counter:
+            starting_count, current_count, padding = counter
+        else:
+            starting_count, current_count, padding = (
+                drafts[0][2], 0, drafts[0][3]
+            )
+        base_sequence = max(
+            int(starting_count or 0), int(current_count or 0) + 1
+        )
+        padding = max(1, int(padding or drafts[0][3] or 5))
+
+        for offset, (draft_id, suffix, _default_start, _default_padding) in enumerate(drafts):
+            nomor_preview = numbering_service._format_number(
+                "RESI", series, base_sequence + offset, padding, None, suffix
+            )
+            current = cursor.execute(
+                "SELECT preview_no_resi FROM resi_offline_drafts WHERE draft_id=? LIMIT 1",
+                (draft_id,),
+            ).fetchone()
+            if current and str(current[0] or "").strip().upper() == nomor_preview:
+                continue
+            cursor.execute(
+                "UPDATE resi_offline_drafts SET preview_no_resi=?, updated_at=CURRENT_TIMESTAMP WHERE draft_id=?",
+                (nomor_preview, draft_id),
+            )
+            changed += int(cursor.rowcount or 0)
+    return changed
+
+
+def _normalisasi_preview_draft_resi(kode_cabang):
+    """Normalisasi label draft saat Histori dibaca; tidak mengubah counter resmi."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        changed = _normalisasi_preview_draft_resi_cursor(cursor, kode_cabang)
+        if changed:
+            conn.commit()
+        else:
+            conn.rollback()
+        return changed
+    except Exception:
+        _rollback(conn)
+        logger.exception("[Resi Offline] Gagal menormalisasi nomor preview draft.")
+        return 0
+    finally:
+        _close(conn)
+
+
+def _hitung_draft_resi_pending_cursor(cursor, kode_cabang, wilayah=""):
+    """Hitung draft pending pada seri Resi yang sama untuk offset preview UI."""
+    cabang_target, seri_target, _start, _padding = numbering_service.resolve_series(
+        cursor, "RESI", kode_cabang, wilayah
     )
+    rows = cursor.execute(
+        "SELECT wilayah FROM resi_offline_drafts WHERE kode_cabang=? AND status='PENDING'",
+        (str(kode_cabang or "").strip().upper(),),
+    ).fetchall()
+    jumlah = 0
+    for (wilayah_draft,) in rows:
+        try:
+            cabang_draft, seri_draft, _s, _p = numbering_service.resolve_series(
+                cursor, "RESI", kode_cabang, str(wilayah_draft or "")
+            )
+            if (cabang_draft, seri_draft) == (cabang_target, seri_target):
+                jumlah += 1
+        except Exception:
+            continue
+    return jumlah
+
+
+def _preview_nomor_resi_lokal(kode_cabang, wilayah="", suffix=""):
+    """Baca nomor Resi perkiraan dari counter lokal tanpa alokasi/reservasi.
+
+    Digunakan hanya untuk menampilkan draft lama yang dibuat sebelum kolom
+    preview_no_resi tersedia. Nomor ini bukan nomor resmi dan tidak menaikkan
+    current_count.
+    """
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        branch, series, default_start, default_padding = numbering_service.resolve_series(
+            cursor, "RESI", kode_cabang, wilayah
+        )
+        row = cursor.execute(
+            """SELECT starting_count, current_count, padding
+               FROM numbering_counters
+               WHERE kode_cabang=? AND document_type='RESI' AND series_code=?
+                 AND COALESCE(aktif,0)=1 AND deleted_at IS NULL
+               LIMIT 1""",
+            (branch, series),
+        ).fetchone()
+        if row:
+            starting_count, current_count, padding = row
+        else:
+            starting_count, current_count, padding = (
+                default_start, 0, default_padding
+            )
+        sequence = max(int(starting_count or 0), int(current_count or 0) + 1)
+        return numbering_service._format_number(
+            "RESI", series, sequence, max(1, int(padding or default_padding)),
+            None, suffix,
+        )
+    except Exception:
+        logger.exception(
+            "[Resi Offline] Gagal menghitung label preview lokal untuk histori."
+        )
+        return ""
+    finally:
+        _close(conn)
+
+def _lengkapi_preview_histori_draft(rows):
+    """Tambahkan preview lokal untuk draft lama yang belum menyimpan preview.
+
+    Bentuk hasil untuk renderer tetap (nomor tampil, penerima, tanggal, item_key).
+    """
+    hasil = []
+    cache = {}
+    for raw in rows or []:
+        row = tuple(raw or ())
+        if len(row) < 4:
+            continue
+        preview = str(row[0] or "").strip().upper()
+        if not preview:
+            key = (
+                str(row[4] or "").strip().upper() if len(row) > 4 else "",
+                str(row[5] or "").strip().upper() if len(row) > 5 else "",
+                str(row[6] or "").strip().upper() if len(row) > 6 else "",
+            )
+            if key not in cache:
+                cache[key] = _preview_nomor_resi_lokal(*key) if key[0] else ""
+            preview = cache[key]
+        hasil.append((preview, str(row[1] or ""), str(row[2] or ""), str(row[3] or "")))
+    return hasil
+
+
+def ambil_histori_resi_by_tanggal(tgl_pilih, kode_cabang):
+    """Memuat Resi resmi dan draft offline yang menunggu nomor untuk tanggal pilihan."""
+    try:
+        _normalisasi_preview_draft_resi(kode_cabang)
+        resmi = _fetchall(
+            "SELECT no_resi, penerima, tanggal_masuk FROM data_resi "
+            "WHERE tanggal_masuk = ? AND kode_cabang = ? "
+            "AND COALESCE(TRIM(deleted_at), '') = '' ORDER BY rowid ASC",
+            (tgl_pilih, kode_cabang),
+        )
+        draft = _fetchall(
+            """SELECT COALESCE(NULLIF(preview_no_resi, ''), ''),
+                      COALESCE(penerima, ''),
+                      tanggal_masuk,
+                      'DRAFT-OFFLINE-' || draft_id AS item_key,
+                      kode_cabang, wilayah, suffix
+               FROM resi_offline_drafts
+               WHERE tanggal_masuk=? AND kode_cabang=? AND status='PENDING'
+               ORDER BY created_at ASC""",
+            (tgl_pilih, kode_cabang),
+        )
+        resmi = [tuple(row) + ("",) for row in (resmi or [])]
+        return list(resmi or []) + _lengkapi_preview_histori_draft(draft)
+    except sqlite3.Error as exc:
+        logger.error("[Resi] Gagal mengambil histori tanggal/draft offline: %s", exc)
+        return []
 
 def ambil_histori_resi_by_rentang(
     tanggal_awal, tanggal_akhir, keyword="", kode_cabang=None
@@ -559,8 +767,9 @@ def ambil_histori_resi_by_rentang(
     if not tanggal_awal or not tanggal_akhir or tanggal_awal > tanggal_akhir:
         return []
 
+    _normalisasi_preview_draft_resi(cabang)
     query = [
-        "SELECT no_resi, penerima, tanggal_masuk",
+        "SELECT no_resi, penerima, tanggal_masuk, '' AS item_key",
         "FROM data_resi",
         "WHERE kode_cabang = ?",
         "  AND COALESCE(TRIM(deleted_at), '') = ''",
@@ -580,9 +789,34 @@ def ambil_histori_resi_by_rentang(
     query.append("ORDER BY tanggal_masuk ASC, rowid ASC")
 
     try:
-        return _fetchall("\n".join(query), tuple(params))
+        hasil = _fetchall("\n".join(query), tuple(params))
+        draft_query = [
+            "SELECT COALESCE(NULLIF(preview_no_resi, ''), '') AS no_resi,",
+            "       COALESCE(penerima, '') AS penerima,",
+            "       tanggal_masuk,",
+            "       'DRAFT-OFFLINE-' || draft_id AS item_key,",
+            "       kode_cabang, wilayah, suffix",
+            "FROM resi_offline_drafts",
+            "WHERE kode_cabang = ? AND status = 'PENDING'",
+            "  AND tanggal_masuk BETWEEN ? AND ?",
+        ]
+        draft_params = [cabang, tanggal_awal, tanggal_akhir]
+        draft_rows = _fetchall("\n".join(draft_query), tuple(draft_params))
+        # Draft lama yang belum punya preview tersimpan memakai pembacaan lokal
+        # read-only. Hasil renderer tetap empat kolom seperti Resi resmi.
+        draft_rows = _lengkapi_preview_histori_draft(draft_rows)
+        if keyword:
+            draft_rows = [
+                row for row in draft_rows
+                if keyword in str(row[0] or "").casefold()
+                or keyword in str(row[1] or "").casefold()
+                or keyword in str(row[3] or "").casefold()
+            ]
+        hasil.extend(draft_rows)
+        hasil.sort(key=lambda row: (str(row[2] or ""), str(row[0] or "")))
+        return hasil
     except sqlite3.Error as exc:
-        logger.error("[Resi] Gagal mengambil histori rentang: %s", exc)
+        logger.error("[Resi] Gagal mengambil histori rentang/draft offline: %s", exc)
         return []
 
 def ambil_identitas_pembuat_resi(no_resi):
@@ -877,6 +1111,41 @@ def ambil_sekuens_resi(kode_cabang, pref):
         _close(conn)
 
 
+def dapatkan_preview_nomor_resi(kode_cabang, wilayah="", suffix=""):
+    """Kembalikan preview berikutnya setelah antrean draft lokal yang pending.
+
+    Preview memakai counter server saat online atau high-water lokal saat offline,
+    lalu melewati jumlah draft lokal pada seri yang sama agar beberapa draft di
+    satu PC tidak menampilkan nomor perkiraan identik. Nilai ini bukan reservasi.
+    """
+    preview = numbering_service.peek_next_number(
+        "RESI",
+        kode_cabang,
+        wilayah=wilayah,
+        suffix=suffix,
+        allow_offline_preview=True,
+    )
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        pending_count = _hitung_draft_resi_pending_cursor(
+            cursor, kode_cabang, wilayah
+        )
+        sequence = int(preview.sequence) + int(pending_count)
+        nomor = numbering_service._format_number(
+            "RESI", preview.series_code, sequence, preview.padding, None, suffix
+        )
+        return str(nomor or "").strip().upper()
+    except Exception:
+        logger.exception(
+            "[Resi] Gagal menambahkan offset draft lokal pada preview nomor."
+        )
+        return str(preview.nomor or "").strip().upper()
+    finally:
+        _close(conn)
+
+
 def _nomor_resi_atomic_cursor(cursor, data, kode_cabang, fallback_no_resi):
     """Alokasikan nomor RESI fixed di dalam transaction penyimpanan."""
     cfg = data.get("_atomic_resi")
@@ -893,14 +1162,18 @@ def _nomor_resi_atomic_cursor(cursor, data, kode_cabang, fallback_no_resi):
         if not nomor:
             raise ValueError("allocator tidak mengembalikan nomor Resi.")
         return nomor
+    except numbering_service.NumberingOfflineError:
+        # Offline adalah kondisi yang boleh masuk antrean lokal tersendiri.
+        # Jangan membuat ID sementara di data_resi atau mengirimnya ke outbox.
+        raise
     except Exception as exc:
-        # Atomic allocation may not fall back to a stale preview/local counter:
-        # for multi-device online/offline work that could reuse another PC's number.
+        # Error RPC/schema/permission bukan dianggap offline. Tolak agar masalah
+        # konfigurasi tidak tersembunyi sebagai draft yang tertunda.
         logger.exception("[Resi] Gagal alokasi numbering fixed; transaksi dibatalkan.")
         raise KesalahanTransaksiResi(
             KODE_DB_ERROR,
             "Nomor Resi gagal dialokasikan dengan aman. Data tidak disimpan; "
-            "sambungkan ke jaringan dan sinkronkan nomor, lalu coba lagi.",
+            "periksa koneksi, RPC penomoran, dan izin counter.",
         ) from exc
 
 def _insert_resi_baru(cursor, data, no_resi, kode_cabang):
@@ -938,8 +1211,20 @@ def _insert_resi_baru(cursor, data, no_resi, kode_cabang):
             str(data.get("pembayaran", "")).strip().upper(),
             data.get("rincian_json", "[]"),
             str(data.get("sync_id") or uuid.uuid4()),
-            *_audit_actor_values(),
-            *_audit_actor_values(),
+            *tuple(
+                data.get(key) if data.get(key) not in (None, "") else fallback
+                for key, fallback in zip(
+                    ("created_by_user_id", "created_by_username", "created_by_name"),
+                    _audit_actor_values(),
+                )
+            ),
+            *tuple(
+                data.get(key) if data.get(key) not in (None, "") else fallback
+                for key, fallback in zip(
+                    ("updated_by_user_id", "updated_by_username", "updated_by_name"),
+                    _audit_actor_values(),
+                )
+            ),
         ),
     )
 
@@ -1413,6 +1698,20 @@ def _ganti_rincian_resi(cursor, no_resi, data):
     """
     rincian = _normalisasi_rincian_resi(data)
     nomor = str(no_resi or "").strip().upper()
+    creator_values = tuple(
+        data.get(key) if data.get(key) not in (None, "") else fallback
+        for key, fallback in zip(
+            ("created_by_user_id", "created_by_username", "created_by_name"),
+            _audit_actor_values(),
+        )
+    )
+    updater_values = tuple(
+        data.get(key) if data.get(key) not in (None, "") else fallback
+        for key, fallback in zip(
+            ("updated_by_user_id", "updated_by_username", "updated_by_name"),
+            _audit_actor_values(),
+        )
+    )
     rows = cursor.execute(
         """
         SELECT id_detail, urutan, sync_id, deleted_at
@@ -1453,8 +1752,8 @@ def _ganti_rincian_resi(cursor, no_resi, data):
                 (
                     nomor, urutan, item["nama"], item["qty"],
                     item["berat"], item["cbm"], sync_id_fallback,
-                    *_audit_actor_values(),
-                    *_audit_actor_values(),
+                    *creator_values,
+                    *updater_values,
                 ),
             )
 
@@ -1729,14 +2028,244 @@ def ambil_audit_resi(no_resi, kode_cabang=None, limit=200):
             conn.commit()
             conn.close()
 
-def simpan_transaksi_resi(data, *, return_final_number=False):
+def _simpan_resi_draft_offline_cursor(cursor, data, kode_cabang):
+    """Simpan payload Resi ke antrean lokal, tanpa nomor/record operasional.
+
+    Draft offline tidak masuk data_resi, Buku Gudang, atau sync_outbox sebelum
+    nomor resmi berhasil dialokasikan. Ini mencegah identitas sementara bocor
+    ke modul lain atau ke Supabase.
+    """
+    cfg = data.get("_atomic_resi")
+    if not isinstance(cfg, dict):
+        raise KesalahanTransaksiResi(
+            KODE_DB_ERROR,
+            "Draft offline hanya didukung untuk form Resi dengan penomoran otomatis.",
+        )
+    draft_id = str(uuid.uuid4())
+    payload = dict(data)
+    preview_no_resi = str(payload.get("no_resi") or "").strip().upper()
+    if preview_no_resi in {"—", "-", "DIBERIKAN SAAT SIMPAN"}:
+        preview_no_resi = ""
+    payload["no_resi"] = ""
+    payload["kode_cabang"] = str(kode_cabang or "").strip().upper()
+    payload["sync_id"] = str(payload.get("sync_id") or uuid.uuid4())
+    payload["_atomic_resi"] = {
+        "wilayah": str(cfg.get("wilayah") or payload.get("provinsi_tujuan") or "").strip().upper(),
+        "suffix": str(cfg.get("suffix") or "").strip().upper(),
+    }
+    actor = _audit_actor_values()
+    for field, value in zip(
+        ("created_by_user_id", "created_by_username", "created_by_name"), actor
+    ):
+        payload[field] = payload.get(field) or value
+    for field, value in zip(
+        ("updated_by_user_id", "updated_by_username", "updated_by_name"), actor
+    ):
+        payload[field] = payload.get(field) or value
+
+    cfg_saved = payload["_atomic_resi"]
+    cursor.execute(
+        """
+        INSERT INTO resi_offline_drafts(
+            draft_id, kode_cabang, tanggal_masuk, pengirim, penerima,
+            wilayah, suffix, payload_json, preview_no_resi, status, attempt_count,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0,
+                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """,
+        (
+            draft_id,
+            payload["kode_cabang"],
+            str(payload.get("tanggal_masuk") or ""),
+            str(payload.get("pengirim") or "").strip().upper(),
+            str(payload.get("penerima") or "").strip().upper(),
+            cfg_saved["wilayah"],
+            cfg_saved["suffix"],
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str),
+            preview_no_resi,
+        ),
+    )
+    # Normalisasi seluruh draft dalam seri yang sama, termasuk draft lama yang
+    # mungkin tersimpan dengan preview identik. Ini hanya label lokal; counter
+    # resmi tidak dinaikkan dan nomor tetap diminta satu per satu saat promosi.
+    try:
+        _normalisasi_preview_draft_resi_cursor(cursor, kode_cabang)
+    except Exception:
+        logger.exception(
+            "[Resi Offline] Draft %s tersimpan, tetapi label preview belum dapat dinormalisasi.",
+            draft_id,
+        )
+    return draft_id
+
+
+def proses_draft_resi_offline(limit=20):
+    """Terbitkan nomor dan promosikan draft offline setelah sesi Supabase online.
+
+    Masing-masing draft diproses dalam satu transaksi SQLite. Nomor Supabase
+    dialokasikan satu-per-satu. Jika penulisan lokal gagal setelah alokasi,
+    nomor boleh menjadi gap, tetapi draft tetap tersimpan dan tidak ada nomor
+    yang akan digunakan ulang.
+    """
+    if numbering_service._online_supabase_client() is None:
+        return 0
+    try:
+        batas = max(1, min(int(limit or 20), 100))
+    except (TypeError, ValueError):
+        batas = 20
+
+    conn = None
+    dipromosikan = 0
+    try:
+        conn = get_db_connection()
+        daftar = conn.execute(
+            """
+            SELECT draft_id
+            FROM resi_offline_drafts
+            WHERE status='PENDING'
+            ORDER BY created_at ASC, rowid ASC
+            LIMIT ?
+            """,
+            (batas,),
+        ).fetchall()
+
+        for (draft_id,) in daftar:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cursor = conn.cursor()
+                row = cursor.execute(
+                    """
+                    SELECT kode_cabang, payload_json
+                    FROM resi_offline_drafts
+                    WHERE draft_id=? AND status='PENDING'
+                    LIMIT 1
+                    """,
+                    (draft_id,),
+                ).fetchone()
+                if not row:
+                    conn.rollback()
+                    continue
+
+                kode_cabang = str(row[0] or "").strip().upper()
+                payload = json.loads(row[1] or "{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("Payload draft Resi offline tidak valid.")
+                payload["kode_cabang"] = kode_cabang
+                payload["no_resi"] = ""
+                nomor = _nomor_resi_atomic_cursor(cursor, payload, kode_cabang, "")
+                if not nomor:
+                    raise numbering_service.NumberingError("Allocator tidak mengembalikan nomor Resi.")
+
+                if cursor.execute(
+                    "SELECT 1 FROM data_resi WHERE no_resi=? LIMIT 1", (nomor,)
+                ).fetchone():
+                    raise KesalahanTransaksiResi(
+                        KODE_RESI_DUPLIKAT,
+                        f"Nomor Resi hasil alokasi {nomor} sudah ada di database lokal. Draft ditahan untuk pemeriksaan counter.",
+                    )
+                varian = _cari_varian_resi_lokal_cursor(cursor, nomor, kode_cabang)
+                if varian:
+                    raise KesalahanTransaksiResi(
+                        KODE_RESI_DUPLIKAT,
+                        f"Nomor dasar {nomor} memiliki varian Resi aktif: {', '.join(varian)}. Draft ditahan agar tidak membuat duplikasi.",
+                    )
+
+                _insert_resi_baru(cursor, payload, nomor, kode_cabang)
+                _ganti_rincian_resi(cursor, nomor, payload)
+                _sinkronkan_ringkasan_resi_dari_detail(cursor, nomor, kode_cabang)
+                _upsert_buku_gudang_resi(cursor, payload, nomor, kode_cabang)
+                _upsert_master_pengirim_resi(cursor, payload, kode_cabang)
+                _upsert_master_penerima_resi(cursor, payload, kode_cabang)
+                cursor.execute(
+                    "DELETE FROM resi_offline_drafts WHERE draft_id=?",
+                    (draft_id,),
+                )
+                # Counter lokal sudah diperbarui dari alokasi server. Geser label
+                # sementara draft yang tersisa agar tetap mengikuti high-water baru.
+                try:
+                    _normalisasi_preview_draft_resi_cursor(cursor, kode_cabang)
+                except Exception:
+                    logger.exception(
+                        "[Resi Offline] Gagal memperbarui label draft tersisa setelah promosi %s.",
+                        draft_id,
+                    )
+                conn.commit()
+                dipromosikan += 1
+                logger.info(
+                    "[Resi Offline] Draft %s dipromosikan menjadi %s.",
+                    draft_id, nomor,
+                )
+            except numbering_service.NumberingOfflineError as exc:
+                _rollback(conn)
+                try:
+                    conn.execute(
+                        """UPDATE resi_offline_drafts
+                           SET attempt_count=attempt_count+1, last_error=?,
+                               updated_at=CURRENT_TIMESTAMP
+                           WHERE draft_id=?""",
+                        (str(exc)[:1000], draft_id),
+                    )
+                    conn.commit()
+                except sqlite3.Error:
+                    _rollback(conn)
+                # Jaringan hilang: jangan mencoba draft berikutnya pada siklus ini.
+                break
+            except Exception as exc:
+                _rollback(conn)
+                try:
+                    conn.execute(
+                        """UPDATE resi_offline_drafts
+                           SET attempt_count=attempt_count+1, last_error=?,
+                               updated_at=CURRENT_TIMESTAMP
+                           WHERE draft_id=?""",
+                        (str(exc)[:1000], draft_id),
+                    )
+                    conn.commit()
+                except sqlite3.Error:
+                    _rollback(conn)
+                logger.exception(
+                    "[Resi Offline] Draft %s belum dapat dipromosikan; tetap disimpan lokal.",
+                    draft_id,
+                )
+                # Isolasi per-draft: satu payload bermasalah tidak menghapus draft lain.
+                continue
+    except sqlite3.Error:
+        _rollback(conn)
+        logger.exception("[Resi Offline] Gagal membaca antrean draft lokal.")
+    finally:
+        _close(conn)
+    return dipromosikan
+
+
+def ambil_detail_draft_resi_offline(draft_id):
+    """Ambil snapshot draft offline untuk inspeksi; bukan dokumen siap cetak."""
+    try:
+        row = _fetchone(
+            "SELECT payload_json, status, last_error, preview_no_resi "
+            "FROM resi_offline_drafts WHERE draft_id=? LIMIT 1",
+            (str(draft_id or "").strip(),),
+        )
+        if not row:
+            return None
+        payload = json.loads(row[0] or "{}")
+        payload["_draft_status"] = row[1]
+        payload["_draft_error"] = row[2]
+        payload["_preview_no_resi"] = row[3] or ""
+        return payload
+    except Exception:
+        logger.exception("[Resi Offline] Gagal membaca draft %s.", draft_id)
+        return None
+
+
+def simpan_transaksi_resi(data, *, return_final_number=False, return_status=False):
     """Simpan Resi dan, bila diminta, kembalikan nomor final hasil allocator.
 
     Kontrak lama ``(sukses, error)`` tetap dipertahankan untuk caller lain.
     Caller yang perlu mencetak nomor yang benar-benar tersimpan dapat meminta
     ``return_final_number=True`` untuk menerima ``(sukses, error, no_resi_final)``.
     """
-    def _hasil(sukses, error, nomor_final=None):
+    def _hasil(sukses, error, nomor_final=None, status="SAVED"):
+        if return_final_number and return_status:
+            return sukses, error, nomor_final, status
         if return_final_number:
             return sukses, error, nomor_final
         return sukses, error
@@ -1745,7 +2274,8 @@ def simpan_transaksi_resi(data, *, return_final_number=False):
     kode_cabang = str(
         data.get("kode_cabang") or CURRENT_SESSION.get("kode_cabang", "PUSAT")
     ).strip().upper()
-    if not no_resi:
+    has_atomic_numbering = isinstance(data.get("_atomic_resi"), dict)
+    if not no_resi and not has_atomic_numbering:
         return _hasil(False, KesalahanTransaksiResi(KODE_DB_ERROR, "Nomor resi tidak boleh kosong."))
     if not kode_cabang:
         return _hasil(False, KesalahanTransaksiResi(KODE_DB_ERROR, "Kode cabang tidak boleh kosong."))
@@ -1763,9 +2293,18 @@ def simpan_transaksi_resi(data, *, return_final_number=False):
         # Bila caller mengirim konteks atomic, nomor final baru ditentukan
         # setelah write-lock SQLite didapat. Caller lama tetap memakai no_resi
         # yang dikirim sehingga kontrak fungsi ini tetap kompatibel.
-        no_resi = _nomor_resi_atomic_cursor(
-            cursor, data, kode_cabang, no_resi
-        )
+        try:
+            no_resi = _nomor_resi_atomic_cursor(
+                cursor, data, kode_cabang, no_resi
+            )
+        except numbering_service.NumberingOfflineError:
+            # Hanya kegagalan transport/session yang masuk antrean lokal.
+            # Error RPC/schema/izin tetap ditampilkan sebagai kegagalan simpan.
+            if not has_atomic_numbering or numbering_service._is_local_only_mode():
+                raise
+            draft_id = _simpan_resi_draft_offline_cursor(cursor, data, kode_cabang)
+            conn.commit()
+            return _hasil(True, "", None, "PENDING_OFFLINE")
         if not no_resi:
             conn.rollback()
             return _hasil(False, KesalahanTransaksiResi(
@@ -3977,32 +4516,18 @@ def _sinkronkan_invoice_resi_cursor(cursor, no_invoice, items, source_resi=None)
         )
 
 
-def _sequence_invoice_berikutnya_cursor(cursor, prefix=None):
-    """Preview sequence Invoice fixed; final number is always allocated atomically on save."""
-    row = cursor.execute(
-        """
-        SELECT starting_count,current_count
-        FROM numbering_counters
-        WHERE kode_cabang=? AND document_type='INVOICE' AND series_code='INV'
-          AND COALESCE(aktif,0)=1 AND deleted_at IS NULL
-        LIMIT 1
-        """,
-        (numbering_service.CENTRAL_INVOICE_BRANCH,),
-    ).fetchone()
-    if not row:
-        return 1
-    return max(int(row[0] or 0), int(row[1] or 0) + 1)
-
 def dapatkan_sequence_invoice_baru(prefix=None):
-    conn = None
+    """Preview sequence Invoice dari counter server; bukan reservasi/nomor final."""
     try:
-        conn = get_db_connection()
-        return _sequence_invoice_berikutnya_cursor(conn.cursor(), prefix)
-    except (sqlite3.Error, ValueError) as exc:
-        logger.error("[Invoice] Gagal membaca sequence: %s", exc)
-        return 1
-    finally:
-        _close(conn)
+        preview = numbering_service.peek_next_number(
+            "INVOICE",
+            numbering_service.CENTRAL_INVOICE_BRANCH,
+            tanggal=datetime.now().strftime("%Y-%m-%d"),
+        )
+        return int(preview.sequence)
+    except Exception as exc:
+        logger.warning("[Invoice] Preview sequence tidak tersedia: %s", exc)
+        return None
 
 def _alokasikan_nomor_invoice_otomatis_cursor(cursor, header):
     result = numbering_service.allocate_number_cursor(
@@ -4315,13 +4840,13 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
     if len(set(submitted_invoice_numbers)) != len(submitted_invoice_numbers):
         return False, "Satu nomor invoice tidak boleh dipakai oleh lebih dari satu sheet."
 
+    # Setiap invoice-sheet boleh memiliki Bill To sendiri. Kolom client pada
+    # invoice_workbook hanya menyimpan default untuk pembuatan invoice berikutnya.
     clients = {
-        str((item.get("header") or {}).get("client") or "").strip().upper()
+        " ".join(str((item.get("header") or {}).get("client") or "").strip().upper().split())
         for item in sheets
     }
     clients.discard("")
-    if len(clients) > 1:
-        return False, "Semua sheet dalam satu Workbook harus menggunakan customer yang sama."
     if not clients:
         return False, "Nama customer / Bill To tidak boleh kosong."
 
@@ -4342,7 +4867,13 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
         cursor.execute("BEGIN IMMEDIATE")
 
         workbook = dict(workbook_data or {})
-        workbook.setdefault("client", next(iter(clients)))
+        workbook_client = " ".join(
+            str(workbook.get("client") or next(iter(clients))).strip().upper().split()
+        )
+        if not workbook_client:
+            conn.rollback()
+            return False, "Default nama customer / Bill To Workbook tidak boleh kosong."
+        workbook["client"] = workbook_client
         workbook_id = str(workbook.get("workbook_id") or "").strip()
         if not workbook_id:
             workbook_id = "WB-" + uuid.uuid4().hex[:20].upper()
@@ -4357,9 +4888,11 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
             str(row[0] or "").strip(): {
                 "no_invoice": str(row[1] or "").strip().upper(),
                 "sheet_name": str(row[2] or "").strip(),
+                "client": " ".join(str(row[3] or "").strip().upper().split()),
             }
             for row in cursor.execute(
-                "SELECT sheet_id, no_invoice, sheet_name FROM invoice_header WHERE workbook_id = ?",
+                "SELECT sheet_id, no_invoice, sheet_name, client "
+                "FROM invoice_header WHERE workbook_id = ?",
                 (workbook_id,),
             ).fetchall()
             if str(row[0] or "").strip()
@@ -4431,6 +4964,12 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                     )
                 no_invoice = nomor_tersimpan_sheet_ini
                 header["no_invoice"] = no_invoice
+                # Bill To invoice yang sudah memiliki nomor resmi adalah
+                # snapshot historis. Perubahan default pada invoice_workbook
+                # hanya berlaku untuk draft/invoice baru, bukan header lama.
+                persisted_client = existing_sheet_records.get(sheet_id, {}).get("client")
+                if persisted_client:
+                    header["client"] = persisted_client
                 # Nama sheet adalah label numeric singkat yang mewakili
                 # nomor urut Invoice, bukan nomor invoice lengkap.
                 header["sheet_name"] = _label_sheet_invoice(no_invoice, order_index)
@@ -4456,44 +4995,41 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                     "sheet_id": header["sheet_id"],
                     "sheet_name": header["sheet_name"],
                     "no_invoice": "",
+                    "client": header["client"],
                     "status": "DRAFT",
                     "total_akhir": 0,
                     "created": False,
                 })
                 continue
             else:
-                no_invoice = _alokasikan_nomor_invoice_otomatis_cursor(cursor, header)
-                if not no_invoice:
-                    conn.rollback()
-                    return False, f"Nomor invoice untuk sheet {header['sheet_name']} gagal dibuat."
+                # Tandai sebagai Invoice baru, tetapi jangan alokasikan nomor
+                # sebelum validasi sumber Resi dan nilai transaksi selesai.
                 is_new_invoice = True
-                header["no_invoice"] = no_invoice
-                header["sheet_name"] = _label_sheet_invoice(no_invoice, order_index)
 
-            # Nama sheet setiap Invoice adalah label urutan numeric yang
-            # diturunkan dari no_invoice. Pastikan label tidak bertabrakan
-            # dengan Invoice lain maupun draft yang pernah diganti nama manual.
-            label_sheet = _label_sheet_invoice(no_invoice, order_index)
-            konflik_nama = ""
-            for other_index, other_sheet in enumerate(sheets):
-                other_id = str(other_sheet.get("sheet_id") or "").strip()
-                if other_id == sheet_id:
-                    continue
-                other_no = submitted_by_sheet.get(other_id) or existing_by_sheet.get(other_id) or ""
-                if other_no:
-                    other_name = _label_sheet_invoice(other_no, other_index)
-                else:
-                    other_name = str(other_sheet.get("sheet_name") or "").strip()
-                if other_name.casefold() == label_sheet.casefold():
-                    konflik_nama = other_name
-                    break
-            if konflik_nama:
-                conn.rollback()
-                return False, (
-                    f"Nama sheet {label_sheet} sudah digunakan oleh sheet lain. "
-                    "Ubah nama draft yang bentrok, lalu simpan kembali."
-                )
-            header["sheet_name"] = label_sheet
+            # Untuk Invoice lama label bisa divalidasi sekarang. Invoice baru
+            # mendapat label sesudah RPC mengembalikan nomor final.
+            label_sheet = _label_sheet_invoice(no_invoice, order_index) if no_invoice else ""
+            if label_sheet:
+                konflik_nama = ""
+                for other_index, other_sheet in enumerate(sheets):
+                    other_id = str(other_sheet.get("sheet_id") or "").strip()
+                    if other_id == sheet_id:
+                        continue
+                    other_no = submitted_by_sheet.get(other_id) or existing_by_sheet.get(other_id) or ""
+                    if other_no:
+                        other_name = _label_sheet_invoice(other_no, other_index)
+                    else:
+                        other_name = str(other_sheet.get("sheet_name") or "").strip()
+                    if other_name.casefold() == label_sheet.casefold():
+                        konflik_nama = other_name
+                        break
+                if konflik_nama:
+                    conn.rollback()
+                    return False, (
+                        f"Nama sheet {label_sheet} sudah digunakan oleh sheet lain. "
+                        "Ubah nama draft yang bentrok, lalu simpan kembali."
+                    )
+                header["sheet_name"] = label_sheet
 
             # Nomor hasil alokasi baru belum memiliki baris invoice_header;
             # hanya nomor yang sudah terdaftar yang boleh masuk jalur UPDATE.
@@ -4509,16 +5045,20 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
             ).fetchone() if is_update else None
             terminal_status = str(terminal_row[0] or "").strip().upper() if terminal_row else ""
             if is_update and terminal_status in {"LUNAS", "BATAL"}:
-                # Isi/status invoice terminal tetap immutable. Nama sheet dan
-                # urutan workbook adalah metadata tampilan, sehingga aman ikut
-                # disinkronkan tanpa menulis ulang detail atau pembayaran.
+                # Isi, total, dan status invoice terminal tetap immutable.
+                # Bill To diambil dari metadata sheet ini; perubahan default
+                # Workbook tidak menimpa client pada Invoice yang sudah tersimpan.
                 header["status"] = terminal_status
+                actor_id, actor_username, actor_name = _audit_actor_values()
                 cursor.execute(
-                    "UPDATE invoice_header SET sheet_name = ?, sheet_order = ? "
-                    "WHERE no_invoice = ? AND workbook_id = ? AND sheet_id = ?",
+                    """UPDATE invoice_header
+                       SET sheet_name = ?, sheet_order = ?, updated_at = ?,
+                           updated_by_user_id = ?, updated_by_username = ?, updated_by_name = ?
+                       WHERE no_invoice = ? AND workbook_id = ? AND sheet_id = ?""",
                     (
-                        header["sheet_name"], order_index, no_invoice,
-                        workbook_id, sheet_id,
+                        header["sheet_name"], order_index, now,
+                        actor_id, actor_username, actor_name,
+                        no_invoice, workbook_id, sheet_id,
                     ),
                 )
             else:
@@ -4542,6 +5082,34 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                 if paid_total > 0:
                     header["status"] = "LUNAS" if paid_total == invoice_total else "CICILAN"
 
+                if is_new_invoice:
+                    no_invoice = _alokasikan_nomor_invoice_otomatis_cursor(cursor, header)
+                    if not no_invoice:
+                        conn.rollback()
+                        return False, f"Nomor invoice untuk sheet {header['sheet_name']} gagal dibuat."
+                    header["no_invoice"] = no_invoice
+                    label_sheet = _label_sheet_invoice(no_invoice, order_index)
+                    konflik_nama = ""
+                    for other_index, other_sheet in enumerate(sheets):
+                        other_id = str(other_sheet.get("sheet_id") or "").strip()
+                        if other_id == sheet_id:
+                            continue
+                        other_no = submitted_by_sheet.get(other_id) or existing_by_sheet.get(other_id) or ""
+                        if other_no:
+                            other_name = _label_sheet_invoice(other_no, other_index)
+                        else:
+                            other_name = str(other_sheet.get("sheet_name") or "").strip()
+                        if other_name.casefold() == label_sheet.casefold():
+                            konflik_nama = other_name
+                            break
+                    if konflik_nama:
+                        conn.rollback()
+                        return False, (
+                            f"Nama sheet {label_sheet} sudah digunakan oleh sheet lain. "
+                            "Ubah nama draft yang bentrok, lalu simpan kembali."
+                        )
+                    header["sheet_name"] = label_sheet
+
                 pesan = _simpan_header_invoice(cursor, header, no_invoice, now, is_update)
                 if pesan:
                     conn.rollback()
@@ -4556,12 +5124,15 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                 "sheet_id": header["sheet_id"],
                 "sheet_name": header["sheet_name"],
                 "no_invoice": no_invoice,
+                "client": header["client"],
                 "status": header["status"],
                 "total_akhir": int(header.get("total_akhir") or 0),
                 "created": is_new_invoice,
             })
 
-        workbook["client"] = next(iter(clients))
+        # Pertahankan default Workbook yang dipilih admin. Client setiap
+        # invoice_header tetap berasal dari metadata sheet masing-masing.
+        workbook["client"] = workbook_client
         workbook["sheet_order_json"] = json.dumps(order, ensure_ascii=False)
 
         # Simpan nama final dan nomor hasil alokasi ke metadata custom serta
@@ -4592,6 +5163,7 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                     sheet_meta = {}
                 sheet_meta.update({
                     "no_invoice": str(result_sheet.get("no_invoice") or ""),
+                    "client": str(result_sheet.get("client") or sheet_meta.get("client") or "").strip().upper(),
                     "status": str(result_sheet.get("status") or "DRAFT"),
                     "sheet_name": str(result_sheet.get("sheet_name") or "Sheet"),
                     "total_akhir": int(result_sheet.get("total_akhir") or 0),
@@ -4883,13 +5455,6 @@ def simpan_atau_update_invoice(header, items, is_update=False):
         header.setdefault("sheet_name", "Sheet 1")
         header.setdefault("sheet_order", 0)
 
-        if not is_update:
-            no_invoice = _alokasikan_nomor_invoice_otomatis_cursor(cursor, header)
-            if not no_invoice:
-                conn.rollback()
-                return False, "Nomor invoice tidak berhasil dibuat."
-            header["no_invoice"] = no_invoice
-
         snapshot = _snapshot_metadata_invoice(header.get("metadata_json"))
         workbook_payload = {
             "workbook_id": header["workbook_id"],
@@ -4910,6 +5475,13 @@ def simpan_atau_update_invoice(header, items, is_update=False):
         if pesan:
             conn.rollback()
             return False, pesan
+
+        if not is_update:
+            no_invoice = _alokasikan_nomor_invoice_otomatis_cursor(cursor, header)
+            if not no_invoice:
+                conn.rollback()
+                return False, "Nomor invoice tidak berhasil dibuat."
+            header["no_invoice"] = no_invoice
 
         pesan = _simpan_header_invoice(cursor, header, no_invoice, now, is_update)
         if pesan:
