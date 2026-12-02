@@ -1263,7 +1263,6 @@ class TabInvoice(QWidget):
         self._invoice_dibatalkan = False
         self.lbl_title_editor = QLabel("DRAFT INVOICE BARU")
         layout.addWidget(self.lbl_title_editor)
-        self._bangun_header_invoice(layout)
         self._bangun_toolbar_invoice(layout)
 
         self.tabel_item_invoice = InvoiceSheet(self)
@@ -1271,8 +1270,29 @@ class TabInvoice(QWidget):
         self.tabel_item_invoice.setAlternatingRowColors(True)
         layout.addWidget(self.tabel_item_invoice, 1)
 
-        self._bangun_total_invoice(layout)
-        self._bangun_aksi_invoice(layout)
+        # Footer dibuat dua bagian: informasi invoice di kiri, ringkasan dan
+        # aksi utama di kanan. Spreadsheet tetap menjadi area yang paling luas.
+        footer = QWidget(self.panel_kanan)
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 4, 0, 0)
+        footer_layout.setSpacing(10)
+
+        info_container = QWidget(footer)
+        info_layout = QVBoxLayout(info_container)
+        info_layout.setContentsMargins(0, 0, 0, 0)
+        info_layout.setSpacing(0)
+        self._bangun_header_invoice(info_layout)
+
+        summary_container = QWidget(footer)
+        summary_layout = QVBoxLayout(summary_container)
+        summary_layout.setContentsMargins(0, 0, 0, 0)
+        summary_layout.setSpacing(4)
+        self._bangun_total_invoice(summary_layout)
+        self._bangun_aksi_invoice(summary_layout)
+
+        footer_layout.addWidget(info_container, 7)
+        footer_layout.addWidget(summary_container, 3)
+        layout.addWidget(footer)
 
     def _bangun_header_invoice(self, layout):
         group_header = QGroupBox("Informasi Invoice")
@@ -1298,11 +1318,6 @@ class TabInvoice(QWidget):
         self.cmb_pajak = QComboBox()
         self.cmb_pajak.addItems(["NONPAJAK", "PPN 1,1%"])
 
-        self.txt_catatan = self._buat_lineedit_invoice(
-            "Catatan invoice, minimum charge, biaya bongkar, dll.",
-            validator_kapital,
-        )
-
         inputs = (
             self.txt_client,
             self.txt_ship_to,
@@ -1310,10 +1325,10 @@ class TabInvoice(QWidget):
             self.date_invoice,
             self.cmb_tipe_invoice,
             self.cmb_pajak,
-            self.txt_catatan,
         )
         atur_tinggi_input(inputs)
 
+        # Informasi Invoice disusun dua kolom x tiga baris seperti layout awal.
         fields = (
             ("Bill To", self.txt_client, 0, 0, 1, 1),
             ("Ship To", self.txt_ship_to, 0, 2, 1, 1),
@@ -1321,12 +1336,17 @@ class TabInvoice(QWidget):
             ("Tanggal", self.date_invoice, 1, 2, 1, 1),
             ("Template", self.cmb_tipe_invoice, 2, 0, 1, 1),
             ("Pajak", self.cmb_pajak, 2, 2, 1, 1),
-            ("Catatan", self.txt_catatan, 3, 0, 1, 3),
         )
         for label, widget, row, col, row_span, value_span in fields:
             grid.addWidget(QLabel(label), row, col)
             value_col = col + 1
             grid.addWidget(widget, row, value_col, row_span, value_span)
+
+        grid.setContentsMargins(9, 7, 9, 7)
+        grid.setHorizontalSpacing(7)
+        grid.setVerticalSpacing(5)
+        for column, stretch in ((1, 4), (3, 4), (5, 3), (7, 2)):
+            grid.setColumnStretch(column, stretch)
 
         layout.addWidget(group_header)
 
@@ -1349,6 +1369,8 @@ class TabInvoice(QWidget):
 
     def _bangun_total_invoice(self, layout):
         vbox = QVBoxLayout()
+        vbox.setContentsMargins(0, 0, 0, 0)
+        vbox.setSpacing(1)
         alignment = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         self.lbl_subtotal = QLabel("SUB TOTAL: Rp 0")
         self.lbl_pajak_nominal = QLabel("PAJAK: Rp 0")
@@ -1365,6 +1387,8 @@ class TabInvoice(QWidget):
     def _bangun_aksi_invoice(self, layout):
         """Aksi utama Invoice: simpan data atau buka satu alur Print Preview."""
         hbox = QHBoxLayout()
+        hbox.setContentsMargins(0, 0, 0, 0)
+        hbox.setSpacing(6)
         self.btn_simpan_db = QPushButton("💾 Simpan Workbook")
         self.btn_cetak = QPushButton("🖨️ Cetak Invoice")
         # Page Setup dibuka dari tab tambahan di ribbon Univer. Tombol Cetak
@@ -1393,7 +1417,6 @@ class TabInvoice(QWidget):
             self.txt_client,
             self.txt_ship_to,
             self.txt_no_invoice,
-            self.txt_catatan,
         ):
             field.textChanged.connect(self._on_metadata_changed)
         self.date_invoice.dateChanged.connect(self._on_invoice_date_changed)
@@ -2383,7 +2406,6 @@ class TabInvoice(QWidget):
         metadata = {
             "ship_to": self.txt_ship_to.text().strip().upper(),
             "payment_info": str(self._payment_info_snapshot or "").strip().upper(),
-            "notes": self.txt_catatan.text().strip().upper(),
         }
         if self.current_template_override:
             metadata["template_config"] = self.current_template_override
@@ -2657,6 +2679,8 @@ class TabInvoice(QWidget):
 
     def _meta_sheet_aktif_dari_form(self, base=None):
         meta = dict(base or {})
+        # Field Catatan Invoice sudah dihapus; jangan teruskan metadata lama.
+        meta.pop("notes", None)
         meta.update({
             "no_invoice": str(self.no_invoice_aktif or ""),
             "status": str(self.status_invoice_aktif or "DRAFT").upper(),
@@ -2667,7 +2691,6 @@ class TabInvoice(QWidget):
             "jenis_pajak": self.cmb_pajak.currentText().strip().upper(),
             "ship_to": self.txt_ship_to.text().strip().upper(),
             "payment_info": str(self._payment_info_snapshot or "").strip().upper(),
-            "notes": self.txt_catatan.text().strip().upper(),
             "source_resi": self._source_resi_dari_tabel(),
             "paid_total": int(meta.get("paid_total") or 0),
             "sheet_name": str(meta.get("sheet_name") or "Sheet 1"),
@@ -2683,6 +2706,15 @@ class TabInvoice(QWidget):
         setter = getattr(self.tabel_item_invoice, "set_invoice_sheet_meta", None)
         if callable(setter):
             setter(sheet_id, meta)
+
+    def _on_workbook_order_changed(self):
+        """Tandai urutan sheet Workbook berubah, termasuk saat Invoice aktif terkunci."""
+        if self._loading_invoice or not self._workbook_mode_active:
+            return
+        self._workbook_edit_revision += 1
+        self._workbook_dirty = True
+        if not self._sedang_menyimpan_invoice and not self._pending_workbook_rename:
+            self.btn_simpan_db.setEnabled(True)
 
     def _on_workbook_sheet_activated(self, sheet_id, sheet_name, sheet_meta, columns):
         # Every Univer workbook (including a fresh one-sheet draft) uses this
@@ -2707,6 +2739,7 @@ class TabInvoice(QWidget):
         meta = dict(sheet_meta or {})
         if not meta:
             meta = dict(cached_meta)
+        meta.pop("notes", None)
         was_new_sheet = bool(cached_meta.get("is_new_sheet"))
         meta.setdefault("sheet_name", str(sheet_name or "Sheet"))
         meta.setdefault("status", "DRAFT")
@@ -2721,7 +2754,6 @@ class TabInvoice(QWidget):
             meta.setdefault("jenis_pajak", self.cmb_pajak.currentText().strip().upper())
             meta.setdefault("ship_to", self.txt_ship_to.text().strip().upper())
             meta.setdefault("payment_info", str(self._payment_info_snapshot or "").strip().upper())
-            meta.setdefault("notes", self.txt_catatan.text().strip().upper())
             self._workbook_dirty = True
             if not was_new_sheet:
                 self._workbook_edit_revision += 1
@@ -2768,7 +2800,6 @@ class TabInvoice(QWidget):
                 else "Nomor perkiraan — nomor final dikonfirmasi saat Simpan."
             )
             self.txt_ship_to.setText(str(meta.get("ship_to") or "").strip().upper())
-            self.txt_catatan.setText(str(meta.get("notes") or "").strip().upper())
             self._payment_info_snapshot = str(meta.get("payment_info") or self._payment_info_otomatis(meta.get("jenis_pajak"))).strip().upper()
             self.cmb_tipe_invoice.setCurrentText(template_name)
             self.cmb_pajak.setCurrentText(str(meta.get("jenis_pajak") or "NONPAJAK").strip().upper())
@@ -2909,6 +2940,7 @@ class TabInvoice(QWidget):
             client = " ".join(str(meta.get("client") or workbook_client).strip().upper().split())
             if not client:
                 raise ValueError(f"Customer pada {sheet_name} belum diisi.")
+            meta.pop("notes", None)
             meta.update({
                 "sheet_name": sheet_name,
                 "template_name": template_name,
@@ -2927,7 +2959,6 @@ class TabInvoice(QWidget):
             metadata = {
                 "ship_to": str(meta.get("ship_to") or "").strip().upper(),
                 "payment_info": str(meta.get("payment_info") or "").strip().upper(),
-                "notes": str(meta.get("notes") or "").strip().upper(),
                 "template_config": template_config,
                 "source_resi": meta.get("source_resi") or [],
             }
@@ -3640,6 +3671,7 @@ class TabInvoice(QWidget):
                     if not isinstance(source_resi, list):
                         source_resi = []
                     meta = dict(snapshot_sheet_meta.get(sheet_id) or {})
+                    meta.pop("notes", None)
                     meta.update({
                         "no_invoice": str(sheet.get("no_invoice") or "").strip().upper(),
                         "status": str(sheet.get("status") or "DRAFT").strip().upper(),
@@ -3650,7 +3682,6 @@ class TabInvoice(QWidget):
                         "jenis_pajak": str(sheet.get("jenis_pajak") or "NONPAJAK").strip().upper(),
                         "ship_to": str(invoice_meta.get("ship_to") or "").strip().upper(),
                         "payment_info": str(invoice_meta.get("payment_info") or "").strip().upper(),
-                        "notes": str(invoice_meta.get("notes") or "").strip().upper(),
                         "source_resi": source_resi,
                         "paid_total": int(sheet.get("paid_total") or 0),
                         "subtotal": int(sheet.get("subtotal") or 0),
@@ -3672,6 +3703,7 @@ class TabInvoice(QWidget):
                 else:
                     # Sheet DRAFT kosong disimpan di snapshot workbook, belum punya invoice_header.
                     meta = dict(snapshot_sheet_meta.get(sheet_id) or {})
+                    meta.pop("notes", None)
                     template_name = str(meta.get("template_name") or "Standar")
                     template_config = meta.get("template_config")
                     if not isinstance(template_config, dict):
@@ -3865,7 +3897,6 @@ class TabInvoice(QWidget):
         self._payment_info_snapshot = (
             payment_info or self._payment_info_otomatis(tax_name)
         )
-        self.txt_catatan.setText(str(metadata.get("notes", "") or "").upper())
         raw_source_resi = metadata.get("source_resi", [])
         self._source_resi = [
             {
@@ -3932,7 +3963,6 @@ class TabInvoice(QWidget):
             self.date_invoice,
             self.cmb_tipe_invoice,
             self.cmb_pajak,
-            self.txt_catatan,
         )
         for widget in fields:
             widget.setEnabled(not locked)
@@ -4148,7 +4178,6 @@ class TabInvoice(QWidget):
         ship_to = self.txt_ship_to.text().strip().upper() or "-"
         date_text = self.date_invoice.date().toString("dd MMMM yyyy")
         payment = str(self._payment_info_snapshot or "").strip().upper()
-        notes = self.txt_catatan.text().strip().upper()
         data_perusahaan = self._muat_data_perusahaan()
 
         nama_perusahaan = (
@@ -4191,7 +4220,6 @@ class TabInvoice(QWidget):
             "ship_to": ship_to,
             "date_text": date_text,
             "payment": payment,
-            "notes": notes,
             "layout_type": self.active_template.get("layout", "standard"),
             "nama_perusahaan": nama_perusahaan,
             "logo_html": logo_html,
@@ -4309,7 +4337,6 @@ class TabInvoice(QWidget):
         .totals .value {{ text-align: right; white-space: nowrap; font-weight: normal; }}
         .totals .grand {{ font-size: 10.5pt; line-height: 1.1; font-weight: bold; }}
 
-        .notes {{ margin-top: 4px; padding: 3px; border: 1px solid #999; font-size: 7.5pt; line-height: 1.2; }}
         .signature {{ margin-top: 7px; text-align: right; padding-right: 8px; font-size: 8pt; line-height: 1.2; }}
         .signature .space {{ height: 38px; }}
         .signature .name {{ font-size: 8.5pt; font-weight: bold; text-decoration: underline; }}
@@ -4325,9 +4352,7 @@ class TabInvoice(QWidget):
         tax_name,
         tax_value,
     ):
-        notes = context["notes"]
         payment = context["payment"]
-        notes_html = f'<div class="notes"><b>Catatan:</b> {self._esc(notes)}</div>' if notes else ""
         payment_html = self._esc(payment).replace("\n", "<br>") if payment else "-"
         style_html = self._style_html_invoice(self._font_family_css())
         return f"""
@@ -4343,7 +4368,7 @@ class TabInvoice(QWidget):
     {party_header}
     <table class="items"><thead><tr>{headers_html}</tr></thead><tbody>{body_html}</tbody></table>
     <table class="bottom"><tr>
-    <td class="payment"><b>PAYMENT INFO</b><br>{payment_html}{notes_html}</td>
+    <td class="payment"><b>PAYMENT INFO</b><br>{payment_html}</td>
     <td class="total-container"><table class="totals">
     <tr><td class="label">SUB TOTAL</td><td class="value">Rp {format_ke_rupiah(subtotal)}</td></tr>
     <tr><td class="label">{self._esc(tax_name)}</td><td class="value">Rp {format_ke_rupiah(tax_value)}</td></tr>
@@ -4409,7 +4434,6 @@ class TabInvoice(QWidget):
             "company_address": str(company.get("alamat_perusahaan", "")).strip(),
             "company_phone": str(company.get("telp_perusahaan", "")).strip(),
             "payment": context["payment"],
-            "notes": context["notes"],
             "date_text": context["date_text"],
             "place_date": self._teks_pdfmake(context["tempat_tanggal"]),
             "signer": context["signer"],

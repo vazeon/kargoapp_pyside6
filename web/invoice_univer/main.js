@@ -1,6 +1,8 @@
 // web/invoice_univer/main.js
 
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets'
+import { CommandType, ICommandService, Inject, Injector, Plugin, UniverInstanceType } from '@univerjs/core'
+import { ContextMenuGroup, ContextMenuPosition, IMenuManagerService, MenuItemType } from '@univerjs/ui'
 import { buildInvoicePdfBlob, calculateInvoicePagePlan } from './pdfmake_export.js'
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core'
 import UniverPresetSheetsCoreEnUS from '@univerjs/preset-sheets-core/locales/en-US'
@@ -605,7 +607,10 @@ function registerEvents() {
       // Keep all other sheet mutations blocked while a terminal invoice is active.
       const isSheetActivation = /active|activate|switch/.test(id)
       const isInsertSheet = id === 'sheet.command.insert-sheet'
-      if (isSheetCommand && !isSheetActivation && !isInsertSheet) event.cancel = true
+      // Moving a tab changes workbook order only; it does not mutate the
+      // invoice contents, so keep this one operation available on LUNAS/BATAL.
+      const isSheetReorder = id === 'sheet.command.set-worksheet-order'
+      if (isSheetCommand && !isSheetActivation && !isInsertSheet && !isSheetReorder) event.cancel = true
     }))
   }
 }
@@ -913,7 +918,7 @@ function populateWorksheetFromModel(targetSheet, payload) {
         return parseNumber(cell.value, column.type)
       }))
     }
-    if (columns.length) targetSheet.getRange(`A1:${columnName(modelColumnCount - 1)}${matrix.length}`).setValues(matrix)
+    targetSheet.getRange(`A1:${columnName(modelColumnCount - 1)}${modelRowCount}`).setValues(matrix)
     registerColumnMetadata(targetSheet, columns)
     registerRowMetadata(targetSheet, rows)
     targetSheet.setFrozenRows(1)
@@ -1272,7 +1277,9 @@ function addInvoiceSheet(payload) {
     locked = false
     document.body.classList.remove('kargo-locked')
     suppressSheetCreatedEvent = true
-    const sheet = workbook.insertSheet(name)
+    const sheet = Number.isInteger(payload.index)
+      ? workbook.insertSheet(name, { index: Math.max(0, payload.index) })
+      : workbook.insertSheet(name)
     suppressSheetCreatedEvent = false
     if (!sheet) {
       locked = previousLock
@@ -1323,6 +1330,83 @@ function addInvoiceSheet(payload) {
     console.error('[Kargo] Add invoice sheet failed', error)
     safeCall('webError', `Gagal menambah sheet invoice: ${error?.message || error}`)
     return null
+  }
+}
+
+function uniqueInvoiceSheetName(sourceName) {
+  const base = `Copy of ${String(sourceName || 'Invoice').trim() || 'Invoice'}`
+  const used = new Set((workbook?.getSheets?.() || []).map((sheet) =>
+    String(sheet.getSheetName?.() || '').trim().toLocaleLowerCase()
+  ))
+  let candidate = base.slice(0, 31)
+  if (!used.has(candidate.toLocaleLowerCase())) return candidate
+  for (let index = 2; index < 10000; index += 1) {
+    const suffix = ` (${index})`
+    candidate = `${base.slice(0, Math.max(1, 31 - suffix.length))}${suffix}`
+    if (!used.has(candidate.toLocaleLowerCase())) return candidate
+  }
+  return `Copy ${Date.now()}`.slice(0, 31)
+}
+
+function moveInvoiceSheetToFront(sheetId) {
+  try {
+    const targetId = String(sheetId || worksheet?.getSheetId?.() || '')
+    const apiWorkbook = univerAPI?.getActiveWorkbook?.() || workbook
+    const target = apiWorkbook?.getSheetBySheetId?.(targetId)
+    if (!apiWorkbook || !target) return false
+
+    const sheets = apiWorkbook.getSheets?.() || []
+    if (sheets.length && String(sheets[0]?.getSheetId?.() || '') === targetId) return true
+
+    apiWorkbook.moveSheet(target, 0)
+    const reorderedSheets = apiWorkbook.getSheets?.() || []
+    if (String(reorderedSheets[0]?.getSheetId?.() || '') !== targetId) return false
+
+    // Unlike cell edits, reordering must remain saveable while the selected
+    // invoice is LUNAS/BATAL. Python marks the workbook dirty without touching
+    // the locked invoice payload; the normal Save flow captures the new order.
+    safeCall('workbookOrderChanged')
+    return true
+  } catch (error) {
+    console.error('[Kargo] Move invoice sheet to front failed', error)
+    safeCall('webError', `Could not move the sheet to the first position: ${error?.message || error}`)
+    return false
+  }
+}
+
+function copyInvoiceSheetToFront(sheetId) {
+  try {
+    const targetId = String(sheetId || worksheet?.getSheetId?.() || '')
+    const apiWorkbook = univerAPI?.getActiveWorkbook?.() || workbook
+    const source = apiWorkbook?.getSheetBySheetId?.(targetId)
+    if (!apiWorkbook || !source) return false
+
+    // Reuse Kargo's existing native '+' draft initialization, but source only
+    // the invoice columns and safe defaults. Transaction rows are never copied.
+    const sourcePayload = buildBridgePayloadForSheet(source)
+    const columns = Array.isArray(sourcePayload?.columns) && sourcePayload.columns.length
+      ? cloneJson(sourcePayload.columns)
+      : cloneJson(lastModelPayload?.columns || [])
+    if (!columns.length) {
+      safeCall('webError', 'The source sheet does not contain an Invoice column layout to copy.')
+      return false
+    }
+
+    const sourceName = String(source.getSheetName?.() || 'Invoice')
+    const newName = uniqueInvoiceSheetName(sourceName)
+    const sourceMeta = sourcePayload?.sheetMeta || sheetMetaFor(source)
+    const draftMeta = createDraftInvoiceSheetMeta(sourceMeta, newName)
+    const createdSheetId = addInvoiceSheet({
+      sheetName: newName,
+      index: 0,
+      columns,
+      sheetMeta: draftMeta,
+    })
+    return Boolean(createdSheetId)
+  } catch (error) {
+    console.error('[Kargo] Copy invoice sheet to front failed', error)
+    safeCall('webError', `Could not create a blank draft copy: ${error?.message || error}`)
+    return false
   }
 }
 
@@ -1785,6 +1869,64 @@ window.kargoDebugPageBreaks = () => ({
   columnBreaks: pageBreakPlan?.columnBreaks || [],
 })
 
+const KARGO_MOVE_SHEET_TO_FRONT = 'kargo.sheet.operation.move-to-front'
+const KARGO_COPY_SHEET_TO_FRONT = 'kargo.sheet.operation.copy-to-front'
+
+class KargoInvoiceSheetMenuPlugin extends Plugin {
+  constructor(injector) {
+    super()
+    this._injector = injector
+  }
+
+  onStarting() {
+    const commandService = this._injector.get(ICommandService)
+    const menuManager = this._injector.get(IMenuManagerService)
+
+    this.disposeWithMe(commandService.registerCommand({
+      id: KARGO_MOVE_SHEET_TO_FRONT,
+      type: CommandType.OPERATION,
+      handler: (_accessor, params) => moveInvoiceSheetToFront(params?.subUnitId),
+    }))
+    this.disposeWithMe(commandService.registerCommand({
+      id: KARGO_COPY_SHEET_TO_FRONT,
+      type: CommandType.OPERATION,
+      handler: (_accessor, params) => copyInvoiceSheetToFront(params?.subUnitId),
+    }))
+
+    menuManager.mergeMenu({
+      [ContextMenuPosition.FOOTER_TABS]: {
+        [ContextMenuGroup.OTHERS]: {
+          // The native copy command clones all values and Kargo billing metadata.
+          // Hide it here so users use the safe blank-DRAFT copy action instead.
+          'sheet.command.copy-sheet': { hidden: true },
+          [KARGO_MOVE_SHEET_TO_FRONT]: {
+            order: 11,
+            menuItemFactory: () => ({
+              id: KARGO_MOVE_SHEET_TO_FRONT,
+              type: MenuItemType.BUTTON,
+              title: 'Move to First',
+            }),
+          },
+          [KARGO_COPY_SHEET_TO_FRONT]: {
+            order: 12,
+            menuItemFactory: () => ({
+              id: KARGO_COPY_SHEET_TO_FRONT,
+              type: MenuItemType.BUTTON,
+              title: 'Copy to First (Blank Draft)',
+            }),
+          },
+        },
+      },
+    })
+  }
+}
+
+Inject(Injector)(KargoInvoiceSheetMenuPlugin, undefined, 0)
+KargoInvoiceSheetMenuPlugin.pluginName = 'KARGO_INVOICE_SHEET_MENU_PLUGIN'
+KargoInvoiceSheetMenuPlugin.packageName = '@kargo/invoice-univer'
+KargoInvoiceSheetMenuPlugin.version = APP_VERSION
+KargoInvoiceSheetMenuPlugin.type = UniverInstanceType.UNIVER_SHEET
+
 function initializeUniver() {
   try {
     initializePageBreakOverlay()
@@ -1805,6 +1947,7 @@ function initializeUniver() {
           UniverPresetSheetsThreadCommentEnUS,
         ),
       },
+      plugins: [KargoInvoiceSheetMenuPlugin],
       presets: [
         UniverSheetsCorePreset({
         // Keep the original Univer desktop spreadsheet interface. The Kargo

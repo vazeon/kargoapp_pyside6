@@ -90,6 +90,10 @@ class _InvoiceUniverBridge(QObject):
     def snapshotAvailable(self, payload: str):
         self.owner._on_snapshot_available(payload)
 
+    @Slot()
+    def workbookOrderChanged(self):
+        self.owner._on_workbook_order_changed()
+
     @Slot(str)
     def sheetSnapshotChanged(self, payload: str):
         self.owner._on_web_sheet_snapshot_changed(payload)
@@ -584,6 +588,11 @@ class InvoiceSheetContainer(QWidget):
                 if formula or (value is not None and str(value).strip()):
                     return False
         return True
+
+    def _on_workbook_order_changed(self):
+        callback = getattr(self._owner, "_on_workbook_order_changed", None)
+        if callable(callback):
+            callback()
 
     def _on_snapshot_available(self, payload):
         try:
