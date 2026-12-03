@@ -198,6 +198,30 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         self._siapkan_tema_aplikasi(app)
         self.init_ui()
+
+        # Bangun tab Invoice saat MainWindow belum ditampilkan. Dengan demikian,
+        # QWebEngineView dibuat langsung di parent/layout finalnya, bukan dibuat
+        # terpisah lalu dipindahkan (reparent) ketika tab diklik.
+        try:
+            with db_service.performance_timer(
+                "MainWindow.prepare_invoice_native_surface", threshold=0.01
+            ):
+                invoice_widget = self.tab_invoice.ensure_loaded()
+                invoice_container = getattr(
+                    invoice_widget, "tabel_item_invoice", None
+                )
+                prepare_surface = getattr(
+                    invoice_container, "prepare_native_surface", None
+                )
+                if callable(prepare_surface):
+                    prepare_surface()
+        except Exception as error:
+            print(
+                "[INVOICE-UNIVER] Persiapan WebView sebelum dashboard gagal: "
+                f"{type(error).__name__}: {error}",
+                flush=True,
+            )
+
         # Tetapkan normal geometry sebelum dashboard pertama kali dimaksimalkan.
         # Ini membuat ukuran saat Windows melakukan restore-on-drag konsisten.
         self._siapkan_geometri_jendela()
@@ -465,10 +489,11 @@ class MainWindow(QMainWindow):
         from tabs.tab_manifest_penagihan import TabManifestPenagihan
         return TabManifestPenagihan()
 
-    @staticmethod
-    def _buat_tab_invoice():
+    def _buat_tab_invoice(self):
         from tabs.tab_invoice import TabInvoice
-        return TabInvoice()
+        # Berikan parent LazyTab sejak konstruksi agar seluruh ancestor WebView
+        # sudah final sebelum native rendering surface disiapkan.
+        return TabInvoice(self.tab_invoice)
 
     @staticmethod
     def _buat_tab_kontak():

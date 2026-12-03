@@ -1119,8 +1119,8 @@ class TabInvoice(QWidget):
     MIN_LEBAR_KOLOM = 20
     MAX_LEBAR_KOLOM = 1500
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.no_invoice_aktif = None
         self._preview_no_invoice_generation = 0
         self._timer_preview_no_invoice = QTimer(self)
@@ -1166,6 +1166,7 @@ class TabInvoice(QWidget):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(250)
         self._search_timer.timeout.connect(self.load_histori_invoice)
+        self._preview_no_invoice_started = False
 
         self.template_configs = deepcopy(INVOICE_TEMPLATES)
         self.current_template_override = None
@@ -1174,8 +1175,6 @@ class TabInvoice(QWidget):
         self.headers_aktif = [column["title"] for column in self.active_columns]
 
         self.init_ui()
-        # Editor awal juga menampilkan perkiraan nomor untuk draft baru.
-        QTimer.singleShot(0, self._jadwalkan_preview_no_invoice)
 
     def init_ui(self):
         layout_utama = QHBoxLayout(self)
@@ -1435,7 +1434,8 @@ class TabInvoice(QWidget):
         self.apply_template(preserve_rows=False)
         self._set_rekening_otomatis(tandai_perubahan=False)
         self.sesuaikan_tema_lokal()
-        self.refresh_session_ui()
+        # Histori dan preview nomor dimuat saat tab pertama kali dibuka.
+        # Kerangka UI dapat dipersiapkan sebelum dashboard tanpa query tambahan.
 
     def refresh_session_ui(self):
         self._data_loaded = self.load_histori_invoice()
@@ -1445,6 +1445,9 @@ class TabInvoice(QWidget):
         super().showEvent(event)
         if not self._data_loaded:
             self.refresh_session_ui()
+        if not self._preview_no_invoice_started:
+            self._preview_no_invoice_started = True
+            self._jadwalkan_preview_no_invoice()
 
     def _settings_histori(self):
         return QSettings(

@@ -150,6 +150,9 @@ class InvoiceSheetContainer(QWidget):
         self._snapshot_timer.timeout.connect(self._emit_model_to_web)
         self._last_error = ""
         self._fallback_label = None
+        self._html_path = None
+        self._page_load_started = False
+        self._native_surface_prepared = False
         self._pending_pdf_callback = None
         self._page_setup_dialog_open = False
         self._pending_pdf_progress_callback = None
@@ -168,6 +171,7 @@ class InvoiceSheetContainer(QWidget):
 
         root = _project_root()
         html_path = root / "tabs" / "invoice_univer" / "index.html"
+        self._html_path = html_path
         js_bundle = root / "tabs" / "invoice_univer" / "vendor" / "invoice_univer.js"
         css_bundle = root / "tabs" / "invoice_univer" / "vendor" / "invoice_univer.css"
 
@@ -197,7 +201,9 @@ class InvoiceSheetContainer(QWidget):
             self._channel.registerObject("kargoBridge", self._bridge)
             self._view.page().setWebChannel(self._channel)
             self._view.loadFinished.connect(self._on_page_loaded)
-            self._view.load(QUrl.fromLocalFile(str(html_path)))
+            # WebView langsung menjadi child dari InvoiceSheetContainer dan
+            # tetap berada di layout ini sepanjang hidupnya. Jangan pindahkan
+            # native WebView ke parent lain setelah handle dibuat.
             self._layout.addWidget(self._view, 1)
             self._using_univer = True
         else:
@@ -225,6 +231,46 @@ class InvoiceSheetContainer(QWidget):
             qt_model.modelReset,
         ):
             signal.connect(self._on_model_structure_changed)
+
+    def prepare_native_surface(self):
+        """Siapkan native handle WebView pada hierarki parent final sebelum show().
+
+        Fungsi ini dipanggil MainWindow setelah LazyTabPage memasang TabInvoice
+        pada posisinya. WebView tidak di-reparent; layout Qt tetap menjadi satu-
+        satunya pengatur geometri.
+        """
+        view = self._view
+        if view is None or self._native_surface_prepared:
+            return bool(view is not None)
+        try:
+            view.winId()
+            self._native_surface_prepared = True
+            return True
+        except RuntimeError as exc:
+            print(
+                "[INVOICE-UNIVER] Native surface belum dapat disiapkan: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            return False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._using_univer and not self._page_load_started:
+            # Saat Invoice pertama kali dibuka, biarkan layout menyelesaikan
+            # geometri sebelum halaman HTML + bundle Univer dimuat.
+            self._page_load_started = True
+            QTimer.singleShot(0, self._load_univer_page_once)
+
+    def _load_univer_page_once(self):
+        if self._view is None or self._html_path is None:
+            return
+        try:
+            self._view.load(QUrl.fromLocalFile(str(self._html_path)))
+        except Exception as exc:
+            self._on_web_error(
+                f"Gagal memuat halaman Univer: {type(exc).__name__}: {exc}"
+            )
 
     def __getattr__(self, name):
         model = self.__dict__.get("_model")
