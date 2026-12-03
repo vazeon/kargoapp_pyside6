@@ -432,6 +432,10 @@ class InvoiceSheetModel(QTableWidget):
                     if item is None:
                         item = buat_tabel_item(str(row + 1))
                         self.setItem(row, no_column, item)
+                    elif item.text() != str(row + 1):
+                        # Kolom NO adalah nomor urut visual, bukan data yang
+                        # dipertahankan saat baris dipindah/diurutkan.
+                        item.setText(str(row + 1))
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
         parent = self.parent()
@@ -1682,6 +1686,24 @@ class TabInvoice(QWidget):
         finally:
             combo.blockSignals(previous)
 
+    def _editor_univer_belum_siap(self, aksi):
+        """Cegah operasi legacy ketika WebView workbook sudah dikonfigurasi."""
+        container = getattr(self, "tabel_item_invoice", None)
+        if not bool(getattr(container, "univer_present", False)):
+            return False
+        if bool(getattr(container, "using_univer", False)):
+            return False
+        detail = str(getattr(container, "_last_error", "") or "").strip()
+        pesan = (
+            f"Belum dapat {aksi} karena editor Univer belum siap. "
+            "Tunggu sampai workbook selesai dimuat atau gunakan tombol "
+            "'Coba Muat Ulang Univer' pada area editor."
+        )
+        if detail:
+            pesan += "\n\nDetail: " + detail
+        QMessageBox.warning(self, "Univer Belum Siap", pesan)
+        return True
+
     def _on_template_changed(self, *_):
         if self._loading_invoice or self._invoice_lunas_locked:
             return
@@ -1689,9 +1711,12 @@ class TabInvoice(QWidget):
             return
 
         container = self.tabel_item_invoice
+        previous_template = self._last_applied_template_name or "Standar"
+        if self._editor_univer_belum_siap("mengganti template"):
+            self._restore_template_selection(previous_template)
+            return
         capture_live_model = getattr(container, "capture_live_model", None)
         if callable(capture_live_model) and bool(getattr(container, "using_univer", False)):
-            previous_template = self._last_applied_template_name or "Standar"
             self._template_switch_pending = True
             self.cmb_tipe_invoice.setEnabled(False)
 
@@ -1734,9 +1759,18 @@ class TabInvoice(QWidget):
             if capture_live_model(_finish_template_switch):
                 return
 
-            # Fallback untuk mode tabel Qt lama / WebEngine yang belum siap.
+            # A configured Univer WebView must not fall through to the hidden
+            # Qt model: its snapshot may be newer than the legacy table.
             self._template_switch_pending = False
             self.cmb_tipe_invoice.setEnabled(not self._invoice_lunas_locked)
+            self._restore_template_selection(previous_template)
+            QMessageBox.warning(
+                self,
+                "Ganti Template",
+                "Snapshot Univer sedang digunakan atau belum dapat dibaca. "
+                "Template lama dipertahankan agar data tidak hilang. Coba lagi."
+            )
+            return
 
         old_rows = self._capture_rows_by_key()
         self.current_template_override = None
@@ -2027,6 +2061,8 @@ class TabInvoice(QWidget):
         return answer == QMessageBox.StandardButton.Yes
 
     def buka_billing_queue(self):
+        if self._editor_univer_belum_siap("membuka Billing Queue"):
+            return False
         # In Workbook mode a paid/cancelled sheet stays locked, but the admin
         # may still open Billing Queue; imported Resi will go to a new sheet.
         if self._invoice_lunas_locked and not (
@@ -2116,6 +2152,8 @@ class TabInvoice(QWidget):
         return True
 
     def terima_data_baru(self, nama_client, list_resi_data):
+        if self._editor_univer_belum_siap("memasukkan data Resi"):
+            return False
         if self._invoice_lunas_locked and not (
             self._workbook_mode_active and self.tabel_item_invoice.using_univer
         ):
@@ -2605,7 +2643,13 @@ class TabInvoice(QWidget):
             QMessageBox.warning(self, "Data Belum Lengkap", "Nama customer / Bill To wajib diisi.")
             self.txt_client.setFocus()
             return
-        if self.tabel_item_invoice.using_univer and callable(getattr(self.tabel_item_invoice, "capture_workbook", None)):
+        container_invoice = self.tabel_item_invoice
+        # Do not let a loading/failed WebView fall through to the legacy
+        # one-invoice path, which would omit the rest of the workbook.
+        if self._editor_univer_belum_siap("menyimpan workbook"):
+            return
+
+        if container_invoice.using_univer and callable(getattr(container_invoice, "capture_workbook", None)):
             self._pending_workbook_save_revision = self._workbook_edit_revision
             self._sedang_menyimpan_invoice = True
             self._pending_workbook_capture = True
@@ -3204,6 +3248,8 @@ class TabInvoice(QWidget):
     def tambah_invoice_sheet(self, on_added=None, nama_client=None):
         if not callable(on_added):
             on_added = None
+        if self._editor_univer_belum_siap("menambah sheet invoice"):
+            return False
         if not self.tabel_item_invoice.using_univer:
             QMessageBox.warning(self, "Univer Tidak Siap", "Tambah sheet memerlukan editor Univer aktif.")
             return False
@@ -4055,6 +4101,8 @@ class TabInvoice(QWidget):
             return False
 
     def buat_invoice_baru(self):
+        if self._editor_univer_belum_siap("membuat invoice baru"):
+            return False
         if not self._konfirmasi_buang_perubahan("membuat invoice baru"):
             return False
 

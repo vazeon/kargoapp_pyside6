@@ -10,9 +10,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import os
 import sys
-import time
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -23,6 +21,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QLabel,
     QMessageBox,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -154,20 +153,43 @@ class InvoiceSheetContainer(QWidget):
         self._fallback_label = None
         self._html_path = None
         self._page_load_started = False
-        self._page_load_started_at = None
-        self._perf_log_enabled = os.environ.get("KARGO_PERF_LOG", "").strip() == "1"
-        self._perf_first_web_ready_reported = False
-        self._perf_first_grid_ready_reported = False
         self._native_surface_prepared = False
         self._pending_pdf_callback = None
         self._page_setup_dialog_open = False
         self._pending_pdf_progress_callback = None
         self._last_pdf_progress_message = ""
         self._pending_pdf_request_id = None
-        self._pdf_request_timeout_ms = 90_000
+        # PDFMake's lazy V7 path can spend up to 60s loading the exporter,
+        # 45s rendering, and 15s encoding. Keep the Qt watchdog longer than
+        # that bounded JS work so Python does not report a false timeout.
+        self._pdf_request_timeout_ms = 150_000
         self._pdf_request_timer = QTimer(self)
         self._pdf_request_timer.setSingleShot(True)
         self._pdf_request_timer.timeout.connect(self._on_pdf_request_timeout)
+
+        # runJavaScript callbacks are not guaranteed to arrive when Chromium
+        # crashes, navigates, or loses its WebChannel. Watchdog every bridge
+        # capture so Save/Template controls cannot stay locked indefinitely.
+        self._pending_workbook_capture_callback = None
+        self._workbook_capture_generation = 0
+        self._workbook_capture_timeout_ms = 60_000
+        self._workbook_capture_timer = QTimer(self)
+        self._workbook_capture_timer.setSingleShot(True)
+        self._workbook_capture_timer.timeout.connect(
+            self._on_workbook_capture_timeout
+        )
+        self._pending_live_capture_callback = None
+        self._live_capture_generation = 0
+        self._live_capture_timer = QTimer(self)
+        self._live_capture_timer.setSingleShot(True)
+        self._live_capture_timer.timeout.connect(self._on_live_capture_timeout)
+
+        # Guard against a page that loaded but never delivered webReady/gridReady.
+        self._grid_ready_timeout_ms = 60_000
+        self._grid_ready_timer = QTimer(self)
+        self._grid_ready_timer.setSingleShot(True)
+        self._grid_ready_timer.timeout.connect(self._on_grid_ready_timeout)
+        self._retry_button = None
         self._pending_page_setup = None
         self._pending_page_setup_invoice_data = {"layout_type": "standard"}
 
@@ -207,6 +229,11 @@ class InvoiceSheetContainer(QWidget):
             self._channel.registerObject("kargoBridge", self._bridge)
             self._view.page().setWebChannel(self._channel)
             self._view.loadFinished.connect(self._on_page_loaded)
+            render_terminated = getattr(
+                self._view.page(), "renderProcessTerminated", None
+            )
+            if render_terminated is not None:
+                render_terminated.connect(self._on_render_process_terminated)
             # WebView langsung menjadi child dari InvoiceSheetContainer dan
             # tetap berada di layout ini sepanjang hidupnya. Jangan pindahkan
             # native WebView ke parent lain setelah handle dibuat.
@@ -260,44 +287,30 @@ class InvoiceSheetContainer(QWidget):
             )
             return False
 
-    def preload_univer(self):
-        """Mulai load Univer satu kali; aman dipanggil ketika tab masih tersembunyi.
-
-        V5 sudah membuat WebView langsung pada parent/layout final dan
-        menyiapkan native surface sebelum dashboard tampil. Karena itu halaman
-        dapat dipanaskan saat aplikasi idle tanpa reparenting atau perubahan
-        geometri widget.
-        """
-        if not self._using_univer or self._view is None or self._html_path is None:
-            return False
-        if self._page_load_started:
-            return True
-        self._page_load_started = True
-        QTimer.singleShot(0, self._load_univer_page_once)
-        return True
-
     def showEvent(self, event):
         super().showEvent(event)
         if self._using_univer and not self._page_load_started:
-            # Fallback jika pengguna membuka Invoice sebelum idle prewarm.
-            self.preload_univer()
+            # Saat Invoice pertama kali dibuka, biarkan layout menyelesaikan
+            # geometri sebelum halaman HTML + bundle Univer dimuat.
+            self._page_load_started = True
+            QTimer.singleShot(0, self._load_univer_page_once)
 
     def _load_univer_page_once(self):
         if self._view is None or self._html_path is None:
             return
+        self._web_ready = False
+        self._grid_ready = False
+        self._last_error = ""
+        self._hide_retry_ui()
+        self._grid_ready_timer.start(self._grid_ready_timeout_ms)
         try:
-            self._page_load_started_at = time.perf_counter()
             self._view.load(QUrl.fromLocalFile(str(self._html_path)))
         except Exception as exc:
+            self._grid_ready_timer.stop()
+            self._page_load_started = False
             self._on_web_error(
                 f"Gagal memuat halaman Univer: {type(exc).__name__}: {exc}"
             )
-
-    def _log_first_load_perf(self, stage):
-        if not self._perf_log_enabled or self._page_load_started_at is None:
-            return
-        elapsed = max(0.0, time.perf_counter() - self._page_load_started_at)
-        print(f"[INVOICE-PERF] {stage}: {elapsed:.3f}s sejak load HTML", flush=True)
 
     def __getattr__(self, name):
         model = self.__dict__.get("_model")
@@ -332,8 +345,18 @@ class InvoiceSheetContainer(QWidget):
         self.set_mutation_locked(locked)
 
     @property
+    def univer_present(self) -> bool:
+        """True when the WebEngine/Univer path is configured, even while loading."""
+        return bool(self._view is not None and self._using_univer)
+
+    @property
+    def univer_loading(self) -> bool:
+        return self.univer_present and not self._grid_ready and not self._last_error
+
+    @property
     def using_univer(self) -> bool:
-        return self._using_univer and self._grid_ready
+        # Kept as the public "ready for workbook operations" state.
+        return self._using_univer and self._grid_ready and self._web_ready
 
     def blockSignals(self, block):
         previous_model = self._model.blockSignals(bool(block))
@@ -402,13 +425,39 @@ class InvoiceSheetContainer(QWidget):
             else:
                 self._view.page().runJavaScript(str(source), callback)
 
+    def _complete_live_capture(self, generation, payload):
+        if generation != self._live_capture_generation:
+            return False
+        callback = self._pending_live_capture_callback
+        if callback is None:
+            return False
+        self._live_capture_timer.stop()
+        self._pending_live_capture_callback = None
+
+        def _invoke():
+            try:
+                callback(payload)
+            except Exception as exc:
+                print(f"[INVOICE-UNIVER] Template capture callback failed: {exc}")
+
+        QTimer.singleShot(0, _invoke)
+        return True
+
+    def _on_live_capture_timeout(self):
+        generation = self._live_capture_generation
+        if self._pending_live_capture_callback is None:
+            return
+        print("[INVOICE-UNIVER] Template model capture timeout; callback released.")
+        self._complete_live_capture(generation, None)
+
     def capture_live_model(self, callback):
-        """Ambil snapshot langsung dari workbook aktif sebelum template diganti."""
+        """Capture model aktif dengan watchdog agar pergantian template tidak terkunci."""
         if (
             not callable(callback)
             or self._view is None
             or not self._web_ready
             or not self._grid_ready
+            or self._pending_live_capture_callback is not None
         ):
             return False
 
@@ -423,29 +472,68 @@ class InvoiceSheetContainer(QWidget):
             " }"
             "})()"
         )
+        self._live_capture_generation += 1
+        generation = self._live_capture_generation
+        self._pending_live_capture_callback = callback
+        self._live_capture_timer.start(30_000)
 
         def _dispatch_capture():
+            if generation != self._live_capture_generation:
+                return
             if self._view is None or not self._web_ready or not self._grid_ready:
-                callback(None)
+                self._complete_live_capture(generation, None)
                 return
             try:
-                self._view.page().runJavaScript(source, callback)
+                self._view.page().runJavaScript(
+                    source,
+                    lambda result, current=generation:
+                        self._complete_live_capture(current, result),
+                )
             except Exception as exc:
                 print(f"[INVOICE-UNIVER] Template snapshot dispatch failed: {exc}")
-                callback(None)
+                self._complete_live_capture(generation, None)
 
-        # Beri Qt satu putaran event agar editor aktif Univer selesai commit
-        # setelah fokus berpindah ke ComboBox Template.
+        # Beri Qt satu putaran event agar editor selesai commit setelah fokus
+        # berpindah ke ComboBox Template.
         QTimer.singleShot(0, _dispatch_capture)
         return True
 
+    def _complete_workbook_capture(self, generation, payload):
+        if generation != self._workbook_capture_generation:
+            return False
+        callback = self._pending_workbook_capture_callback
+        if callback is None:
+            return False
+        self._workbook_capture_timer.stop()
+        self._pending_workbook_capture_callback = None
+
+        def _invoke():
+            try:
+                callback(payload)
+            except Exception as exc:
+                print(f"[INVOICE-UNIVER] Workbook capture callback failed: {exc}")
+
+        QTimer.singleShot(0, _invoke)
+        return True
+
+    def _on_workbook_capture_timeout(self):
+        generation = self._workbook_capture_generation
+        if self._pending_workbook_capture_callback is None:
+            return
+        print(
+            "[INVOICE-UNIVER] Workbook capture timeout after "
+            f"{self._workbook_capture_timeout_ms} ms; callback released."
+        )
+        self._complete_workbook_capture(generation, None)
+
     def capture_workbook(self, callback):
-        """Ambil snapshot semua sheet + model setiap invoice dari Univer."""
+        """Capture semua sheet dengan watchdog dan perlindungan callback ganda."""
         if (
             not callable(callback)
             or self._view is None
             or not self._web_ready
             or not self._grid_ready
+            or self._pending_workbook_capture_callback is not None
         ):
             return False
 
@@ -460,16 +548,26 @@ class InvoiceSheetContainer(QWidget):
             " }"
             "})()"
         )
+        self._workbook_capture_generation += 1
+        generation = self._workbook_capture_generation
+        self._pending_workbook_capture_callback = callback
+        self._workbook_capture_timer.start(self._workbook_capture_timeout_ms)
 
         def _dispatch_capture():
+            if generation != self._workbook_capture_generation:
+                return
             if self._view is None or not self._web_ready or not self._grid_ready:
-                callback(None)
+                self._complete_workbook_capture(generation, None)
                 return
             try:
-                self._view.page().runJavaScript(source, callback)
+                self._view.page().runJavaScript(
+                    source,
+                    lambda result, current=generation:
+                        self._complete_workbook_capture(current, result),
+                )
             except Exception as exc:
                 print(f"[INVOICE-UNIVER] Workbook capture dispatch failed: {exc}")
-                callback(None)
+                self._complete_workbook_capture(generation, None)
 
         QTimer.singleShot(0, _dispatch_capture)
         return True
@@ -568,15 +666,57 @@ class InvoiceSheetContainer(QWidget):
         return self._last_error == previous_error
 
     def _on_page_loaded(self, ok):
-        self._log_first_load_perf(f"page_load_finished ok={bool(ok)}")
         if not ok:
+            self._grid_ready_timer.stop()
+            self._page_load_started = False
+            self._web_ready = False
+            self._grid_ready = False
+            self._complete_workbook_capture(
+                self._workbook_capture_generation, None
+            )
+            self._complete_live_capture(self._live_capture_generation, None)
+            if self._pending_pdf_callback is not None:
+                self._complete_pdf_callback(
+                    None,
+                    "Halaman Univer gagal dimuat ketika proses PDF sedang berjalan.",
+                    request_id=self._pending_pdf_request_id,
+                )
             self._on_web_error("Halaman Univer gagal dimuat dari folder lokal.")
 
+    def _on_grid_ready_timeout(self):
+        if self._view is not None and not self._grid_ready:
+            self._page_load_started = False
+            self._on_web_error(
+                "Inisialisasi Univer tidak mengirim konfirmasi gridReady dalam "
+                f"{self._grid_ready_timeout_ms // 1000} detik. Periksa bundle JavaScript "
+                "atau Qt WebEngine, lalu coba muat ulang editor."
+            )
+
+    def _on_render_process_terminated(self, status, exit_code):
+        self._grid_ready_timer.stop()
+        self._page_load_started = False
+        self._web_ready = False
+        self._grid_ready = False
+        self._complete_workbook_capture(
+            self._workbook_capture_generation, None
+        )
+        self._complete_live_capture(self._live_capture_generation, None)
+        if self._pending_pdf_callback is not None:
+            self._complete_pdf_callback(
+                None,
+                "Proses renderer Qt WebEngine berhenti ketika PDF sedang dibuat.",
+                request_id=self._pending_pdf_request_id,
+            )
+        self._on_web_error(
+            "Proses renderer Qt WebEngine berhenti "
+            f"(status={status}, exit_code={exit_code}). "
+            "Muat ulang editor untuk mencoba kembali."
+        )
+
     def _on_web_ready(self):
-        if not self._perf_first_web_ready_reported:
-            self._perf_first_web_ready_reported = True
-            self._log_first_load_perf("web_ready / createUniver selesai")
         self._web_ready = True
+        if not self._grid_ready:
+            self._grid_ready_timer.start(45_000)
         if self._pending_theme:
             self._run_js(f"window.kargoApplyTheme({_json_dumps(self._pending_theme)});")
         if self._pending_snapshot:
@@ -594,10 +734,11 @@ class InvoiceSheetContainer(QWidget):
             self._emit_model_to_web()
 
     def _on_grid_ready(self):
-        if not self._perf_first_grid_ready_reported:
-            self._perf_first_grid_ready_reported = True
-            self._log_first_load_perf("grid_ready / model awal selesai")
+        self._grid_ready_timer.stop()
+        self._web_ready = True
         self._grid_ready = True
+        self._last_error = ""
+        self._hide_retry_ui()
         self._run_js(f"window.kargoSetLocked({str(self.mutation_locked).lower()});")
         if self._pending_theme:
             self._run_js(f"window.kargoApplyTheme({_json_dumps(self._pending_theme)});")
@@ -691,9 +832,34 @@ class InvoiceSheetContainer(QWidget):
         except (TypeError, ValueError, json.JSONDecodeError):
             return
 
+    def _hide_retry_ui(self):
+        if self._fallback_label is not None:
+            self._fallback_label.hide()
+        if self._retry_button is not None:
+            self._retry_button.hide()
+
     def _on_web_error(self, message):
         self._last_error = str(message or "Error tidak diketahui")[:2000]
         print(f"[INVOICE-UNIVER] {self._last_error}")
+        if self._grid_ready:
+            # A non-fatal runtime warning must not silently switch the app to
+            # the legacy one-sheet save path after a workbook is already live.
+            if self._fallback_label is None:
+                self._fallback_label = QLabel(self)
+                self._fallback_label.setWordWrap(True)
+                self._fallback_label.setStyleSheet(
+                    "QLabel { color: #b45309; background: #fff7ed; padding: 6px 8px; }"
+                )
+                self._layout.insertWidget(0, self._fallback_label)
+            self._fallback_label.setText(
+                "Peringatan Univer: " + self._last_error
+            )
+            self._fallback_label.show()
+            return
+
+        self._web_ready = False
+        self._grid_ready = False
+        self._grid_ready_timer.stop()
         if self._fallback_label is None:
             self._fallback_label = QLabel(self)
             self._fallback_label.setWordWrap(True)
@@ -702,8 +868,78 @@ class InvoiceSheetContainer(QWidget):
             )
             self._layout.insertWidget(0, self._fallback_label)
         self._fallback_label.setText(
-            "Editor Univer mengalami masalah. Detail: " + self._last_error
+            "Editor Univer belum siap. Detail: " + self._last_error
         )
+        self._fallback_label.show()
+
+        if self._view is not None:
+            if self._retry_button is None:
+                self._retry_button = QPushButton("Coba Muat Ulang Univer", self)
+                self._retry_button.setObjectName("btnRetryInvoiceUniver")
+                self._retry_button.clicked.connect(self.retry_univer_loading)
+                self._layout.insertWidget(1, self._retry_button)
+            self._retry_button.show()
+
+    def retry_univer_loading(self):
+        """Muat ulang halaman Univer tanpa membuat atau memindahkan WebView baru."""
+        if self._view is None or self._html_path is None or not self._html_path.is_file():
+            return False
+
+        # After a renderer crash, the Python model represents only the active
+        # sheet. A full multi-sheet recovery snapshot is available while an
+        # opened workbook is still pending restoration; otherwise warn before
+        # rebuilding the editor so unsaved changes on inactive sheets are not
+        # silently mistaken for recoverable data.
+        owner = self._owner
+        workbook_mode = bool(getattr(owner, "_workbook_mode_active", False))
+        has_pending_recovery = isinstance(self._pending_snapshot, dict) and bool(self._pending_snapshot)
+        if workbook_mode and not has_pending_recovery:
+            answer = QMessageBox.question(
+                owner or self,
+                "Muat Ulang Editor Univer",
+                "Renderer Univer perlu dimuat ulang, tetapi snapshot pemulihan "
+                "multi-sheet tidak tersedia. Sheet aktif dapat dibangun ulang "
+                "dari model Python, tetapi perubahan yang belum disimpan pada "
+                "sheet lain mungkin tidak dapat dipulihkan.\n\n"
+                "Pastikan workbook terakhir sudah tersimpan atau batalkan "
+                "dan buka kembali workbook dari Histori Invoice. Lanjutkan?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+
+        # Release any in-flight bridge capture before navigating the renderer.
+        self._complete_workbook_capture(
+            self._workbook_capture_generation, None
+        )
+        self._complete_live_capture(self._live_capture_generation, None)
+        if self._pending_pdf_callback is not None:
+            self._complete_pdf_callback(
+                None,
+                "Univer dimuat ulang ketika proses PDF masih berjalan.",
+                request_id=self._pending_pdf_request_id,
+            )
+        self._grid_ready_timer.stop()
+        self._web_ready = False
+        self._grid_ready = False
+        self._page_load_started = True
+        self._last_error = ""
+        self._hide_retry_ui()
+        self._grid_ready_timer.start(self._grid_ready_timeout_ms)
+        try:
+            # QWebEngineView.load() supersedes the current navigation. Calling
+            # stop() first can emit loadFinished(False) for the old navigation
+            # and briefly overwrite the retry state with a false error banner.
+            self._view.load(QUrl.fromLocalFile(str(self._html_path)))
+            return True
+        except Exception as exc:
+            self._grid_ready_timer.stop()
+            self._page_load_started = False
+            self._on_web_error(
+                f"Gagal memulai ulang Univer: {type(exc).__name__}: {exc}"
+            )
+            return False
 
     def _new_row_token(self):
         return uuid.uuid4().hex
@@ -1371,7 +1607,7 @@ class InvoiceSheetContainer(QWidget):
             return
         print(f"[INVOICE-UNIVER] PDF request timeout: {request_id}; last stage={self._last_pdf_progress_message}")
         detail = (
-            "Pembuatan PDF tidak mendapat balasan dari Univer selama 90 detik. "
+            "Pembuatan PDF tidak mendapat balasan dari Univer selama 150 detik. "
             f"Tahap terakhir: {self._last_pdf_progress_message or 'tidak ada progress yang diterima'}. "
             "Status proses sudah dilepas; periksa error JavaScript/Qt WebEngine, lalu coba Preview kembali."
         )

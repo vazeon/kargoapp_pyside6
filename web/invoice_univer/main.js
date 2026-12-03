@@ -99,21 +99,46 @@ function loadInvoicePdfExporter() {
     const script = document.createElement('script')
     script.async = true
     script.src = new URL('vendor/invoice_univer_pdf.js', window.location.href).href
+    let settled = false
+    let loadTimer = null
+
+    const finish = (error, exporter = null) => {
+      if (settled) return
+      settled = true
+      if (loadTimer !== null) window.clearTimeout(loadTimer)
+      script.onload = null
+      script.onerror = null
+      if (error) {
+        script.remove()
+        reject(error)
+      } else {
+        resolve(exporter)
+      }
+    }
+
+    // The outer PDF request watchdog is 150s. Release the cached promise
+    // before it fires so a later user retry can create a fresh script request.
+    loadTimer = window.setTimeout(() => {
+      finish(new Error('Modul ekspor PDFMake tidak selesai dimuat dalam 55 detik.'))
+    }, 55000)
+
     script.onload = () => {
       const exporter = window.KargoInvoicePdf
       if (typeof exporter?.buildInvoicePdfBlob === 'function') {
-        resolve(exporter)
+        finish(null, exporter)
       } else {
-        reject(new Error('Modul ekspor PDF termuat tetapi API KargoInvoicePdf tidak tersedia.'))
+        finish(new Error('Modul ekspor PDF termuat tetapi API KargoInvoicePdf tidak tersedia.'))
       }
     }
-    script.onerror = () => {
-      script.remove()
-      reject(new Error('Gagal memuat modul ekspor PDFMake.'))
+    script.onerror = () => finish(new Error('Gagal memuat modul ekspor PDFMake.'))
+
+    try {
+      document.head.appendChild(script)
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)))
     }
-    document.head.appendChild(script)
   }).catch((error) => {
-    // Allow retry after a transient local-file/load error.
+    // Allow retry after a transient local-file/load error or timeout.
     invoicePdfExporterPromise = null
     throw error
   })
@@ -685,7 +710,7 @@ function buildBridgePayload() {
   const previousProgrammaticState = programmaticChange
   programmaticChange = true
   try {
-  const sheetSnapshot = worksheet.getSheet().getSnapshot()
+  let sheetSnapshot = worksheet.getSheet().getSnapshot()
   const physicalRowCount = Math.max(1, Number(sheetSnapshot.rowCount || 1))
   const physicalColumnCount = Math.max(1, Number(sheetSnapshot.columnCount || 1))
   const hasCellContent = (cell) => {
@@ -757,6 +782,23 @@ function buildBridgePayload() {
   }
   lastColumnKeys = columns.map((item) => item.key)
 
+  // The NO column is an automatic display sequence, not a transaction value.
+  // Re-number it in the visible Univer sheet after insert/delete/sort so the
+  // spreadsheet and hidden Python model cannot disagree about row numbers.
+  const noColumnIndex = columns.findIndex((column) => column.key === 'no')
+  if (noColumnIndex >= 0 && lastActiveRow >= 1) {
+    let numberingChanged = false
+    for (let row = 1; row <= lastActiveRow; row += 1) {
+      const desiredNumber = String(row)
+      const currentValue = sheetSnapshot.cellData?.[row]?.[noColumnIndex]?.v
+      if (String(currentValue ?? '') !== desiredNumber) {
+        worksheet.getRange(`${columnName(noColumnIndex)}${row + 1}`).setValue(desiredNumber)
+        numberingChanged = true
+      }
+    }
+    if (numberingChanged) sheetSnapshot = worksheet.getSheet().getSnapshot()
+  }
+
   const rows = []
   const rowTokens = []
   const seenRows = new Set()
@@ -764,18 +806,23 @@ function buildBridgePayload() {
   const resiColumnIndex = columns.findIndex((column) => column.key === 'resi')
 
   // Capture row signatures before building the bridge payload. A stable Resi
-  // is preferred; manual rows without Resi use their complete visible content.
+  // is preferred; manual rows without Resi use visible transaction content.
+  // Exclude the automatic NO column: it is re-numbered after a native sort, so
+  // including it would make every moved row look like a different record and
+  // could detach source-Resi metadata from the sorted row.
   for (let row = 1; row < rowCount; row += 1) {
     const rowCells = []
     for (let column = 0; column < columnCount; column += 1) {
+      if (column === noColumnIndex) continue
       const cell = sheetSnapshot.cellData?.[row]?.[column]
       rowCells.push({
+        key: columns[column]?.key || String(column),
         value: cellDataValue(cell, columns[column].type),
         formula: String(cell?.f || ''),
       })
     }
     const resiValue = resiColumnIndex >= 0
-      ? String(rowCells[resiColumnIndex]?.value ?? '').trim().toUpperCase()
+      ? String(sheetSnapshot.cellData?.[row]?.[resiColumnIndex]?.v ?? '').trim().toUpperCase()
       : ''
     const signature = resiValue
       ? `resi:${resiValue}`
@@ -1092,9 +1139,61 @@ function syncWorkbookFromModel(payload) {
         }
       }
     })
+    // A fixed-size canvas often remains at 100 rows, so setRowCount() alone
+    // does not remove rows deleted by a Python-side reset/template operation.
+    // Clear stale values and Kargo row metadata explicitly; otherwise the next
+    // workbook capture can resurrect deleted invoice lines from the old canvas.
+    const lastExistingDataIndex = Math.min(oldRows, targetRows) - 2
+    for (let rowIndex = rows.length; rowIndex <= lastExistingDataIndex; rowIndex += 1) {
+      const physicalRowIndex = rowIndex + 1
+      for (let columnIndex = 0; columnIndex < columns.length; columnIndex += 1) {
+        const currentCell = oldData.cellData?.[physicalRowIndex]?.[columnIndex]
+        const hasCellValue = currentCell
+          && currentCell.v !== undefined
+          && currentCell.v !== null
+          && currentCell.v !== ''
+        const hasCellFormula = Boolean(String(currentCell?.f || '').trim())
+        if (hasCellValue || hasCellFormula) {
+          setCellValue(
+            worksheet,
+            physicalRowIndex,
+            columnIndex,
+            '',
+            columns[columnIndex]?.type || 'text',
+            '',
+          )
+        }
+      }
+      const currentMeta = worksheet.getRowCustomMetadata(physicalRowIndex) || {}
+      const hasKargoRowMetadata = Boolean(currentMeta.kargoRowId)
+        || Object.keys(currentMeta.kargoHiddenValues || {}).length > 0
+        || Boolean(currentMeta.kargoSourceResi)
+      if (hasKargoRowMetadata) {
+        worksheet.setRowCustomMetadata(physicalRowIndex, {
+          ...currentMeta,
+          kargoRowId: '',
+          kargoHiddenValues: {},
+          kargoSourceResi: null,
+        })
+      }
+    }
+
     rows.forEach((row, rowIndex) => {
       const current = worksheet.getRowCustomMetadata(rowIndex + 1) || {}
-      if (current.kargoRowId !== row.id) worksheet.setRowCustomMetadata(rowIndex + 1, { kargoRowId: row.id })
+      const desired = {
+        kargoRowId: String(row.id || ''),
+        kargoHiddenValues: cloneJson(row.hidden || {}),
+        kargoSourceResi: row.source && typeof row.source === 'object'
+          ? cloneJson(row.source) : null,
+      }
+      const metadataChanged = current.kargoRowId !== desired.kargoRowId
+        || JSON.stringify(current.kargoHiddenValues || {}) !== JSON.stringify(desired.kargoHiddenValues)
+        || JSON.stringify(current.kargoSourceResi || null) !== JSON.stringify(desired.kargoSourceResi)
+      if (metadataChanged) {
+        // setRowCustomMetadata replaces the row metadata object in some Univer
+        // builds; merge first so Kargo and third-party metadata are preserved.
+        worksheet.setRowCustomMetadata(rowIndex + 1, { ...current, ...desired })
+      }
     })
     lastModelPayload = cloneJson(payload)
     locked = Boolean(payload.locked)
