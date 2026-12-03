@@ -535,6 +535,7 @@ class MainWindow(QMainWindow):
         self._tab_prewarm_current_page = None
         self._tab_prewarm_stage = None
         self._tab_prewarm_work_seconds = 0.0
+        self._invoice_univer_prewarm_attempted = False
 
         app = QApplication.instance()
         if app is not None:
@@ -616,7 +617,14 @@ class MainWindow(QMainWindow):
             and timer.isActive()
             and event.type() in self._TAB_PREWARM_ACTIVITY_EVENTS
         ):
-            timer.start(self._TAB_PREWARM_IDLE_MS)
+            # Once normal tab warm-up is complete, give the user a longer idle
+            # window before starting the heavier hidden WebEngine initialization.
+            idle_delay = (
+                1500
+                if getattr(self, "_tab_prewarm_stage", None) == "invoice_univer"
+                else self._TAB_PREWARM_IDLE_MS
+            )
+            timer.start(idle_delay)
 
         if (
             self._tab_first_show_profile_enabled
@@ -670,6 +678,19 @@ class MainWindow(QMainWindow):
                 None,
             )
             if page is None:
+                # Invoice's Qt/WebEngine shell is already constructed before
+                # the dashboard is shown (V5), but its 15 MB Univer bundle is
+                # normally loaded only on the first visible tab. Once the
+                # other tab warm-ups are finished and the user has been idle,
+                # start that first load in the hidden, final-layout WebView.
+                # This moves the cold-start cost off the first Invoice click.
+                if not self._invoice_univer_prewarm_attempted:
+                    self._invoice_univer_prewarm_attempted = True
+                    self._tab_prewarm_current_page = self.tab_invoice
+                    self._tab_prewarm_stage = "invoice_univer"
+                    self._tab_prewarm_work_seconds = 0.0
+                    self._jadwalkan_pemanasan_tab_tunda(1500)
+                    return
                 self._hentikan_pemanasan_tab_tunda()
                 return
 
@@ -685,7 +706,18 @@ class MainWindow(QMainWindow):
         next_stage = None
         completed_page = False
         try:
-            if stage == "load":
+            if stage == "invoice_univer":
+                widget = page.loaded_widget
+                container = getattr(widget, "tabel_item_invoice", None) if widget is not None else None
+                preload = getattr(container, "preload_univer", None)
+                if callable(preload):
+                    with db_service.performance_timer(
+                        "UI.invoice_univer.preload_hidden", threshold=0.001
+                    ):
+                        preload()
+                completed_page = True
+
+            elif stage == "load":
                 with db_service.performance_timer(
                     "UI.tab_prewarm.ensure_loaded", threshold=0.001
                 ):

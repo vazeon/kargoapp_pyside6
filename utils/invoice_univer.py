@@ -10,7 +10,9 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 import sys
+import time
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -152,6 +154,10 @@ class InvoiceSheetContainer(QWidget):
         self._fallback_label = None
         self._html_path = None
         self._page_load_started = False
+        self._page_load_started_at = None
+        self._perf_log_enabled = os.environ.get("KARGO_PERF_LOG", "").strip() == "1"
+        self._perf_first_web_ready_reported = False
+        self._perf_first_grid_ready_reported = False
         self._native_surface_prepared = False
         self._pending_pdf_callback = None
         self._page_setup_dialog_open = False
@@ -254,23 +260,44 @@ class InvoiceSheetContainer(QWidget):
             )
             return False
 
+    def preload_univer(self):
+        """Mulai load Univer satu kali; aman dipanggil ketika tab masih tersembunyi.
+
+        V5 sudah membuat WebView langsung pada parent/layout final dan
+        menyiapkan native surface sebelum dashboard tampil. Karena itu halaman
+        dapat dipanaskan saat aplikasi idle tanpa reparenting atau perubahan
+        geometri widget.
+        """
+        if not self._using_univer or self._view is None or self._html_path is None:
+            return False
+        if self._page_load_started:
+            return True
+        self._page_load_started = True
+        QTimer.singleShot(0, self._load_univer_page_once)
+        return True
+
     def showEvent(self, event):
         super().showEvent(event)
         if self._using_univer and not self._page_load_started:
-            # Saat Invoice pertama kali dibuka, biarkan layout menyelesaikan
-            # geometri sebelum halaman HTML + bundle Univer dimuat.
-            self._page_load_started = True
-            QTimer.singleShot(0, self._load_univer_page_once)
+            # Fallback jika pengguna membuka Invoice sebelum idle prewarm.
+            self.preload_univer()
 
     def _load_univer_page_once(self):
         if self._view is None or self._html_path is None:
             return
         try:
+            self._page_load_started_at = time.perf_counter()
             self._view.load(QUrl.fromLocalFile(str(self._html_path)))
         except Exception as exc:
             self._on_web_error(
                 f"Gagal memuat halaman Univer: {type(exc).__name__}: {exc}"
             )
+
+    def _log_first_load_perf(self, stage):
+        if not self._perf_log_enabled or self._page_load_started_at is None:
+            return
+        elapsed = max(0.0, time.perf_counter() - self._page_load_started_at)
+        print(f"[INVOICE-PERF] {stage}: {elapsed:.3f}s sejak load HTML", flush=True)
 
     def __getattr__(self, name):
         model = self.__dict__.get("_model")
@@ -541,10 +568,14 @@ class InvoiceSheetContainer(QWidget):
         return self._last_error == previous_error
 
     def _on_page_loaded(self, ok):
+        self._log_first_load_perf(f"page_load_finished ok={bool(ok)}")
         if not ok:
             self._on_web_error("Halaman Univer gagal dimuat dari folder lokal.")
 
     def _on_web_ready(self):
+        if not self._perf_first_web_ready_reported:
+            self._perf_first_web_ready_reported = True
+            self._log_first_load_perf("web_ready / createUniver selesai")
         self._web_ready = True
         if self._pending_theme:
             self._run_js(f"window.kargoApplyTheme({_json_dumps(self._pending_theme)});")
@@ -563,6 +594,9 @@ class InvoiceSheetContainer(QWidget):
             self._emit_model_to_web()
 
     def _on_grid_ready(self):
+        if not self._perf_first_grid_ready_reported:
+            self._perf_first_grid_ready_reported = True
+            self._log_first_load_perf("grid_ready / model awal selesai")
         self._grid_ready = True
         self._run_js(f"window.kargoSetLocked({str(self.mutation_locked).lower()});")
         if self._pending_theme:

@@ -3,7 +3,7 @@
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets'
 import { CommandType, ICommandService, Inject, Injector, Plugin, UniverInstanceType } from '@univerjs/core'
 import { ContextMenuGroup, ContextMenuPosition, IMenuManagerService, MenuItemType } from '@univerjs/ui'
-import { buildInvoicePdfBlob, calculateInvoicePagePlan } from './pdfmake_export.js'
+import { calculateInvoicePagePlan } from './invoice_layout.js'
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core'
 import UniverPresetSheetsCoreEnUS from '@univerjs/preset-sheets-core/locales/en-US'
 import '@univerjs/preset-sheets-core/lib/index.css'
@@ -86,6 +86,40 @@ let pageBreakResizeObserver = null
 let pageBreakObservedCanvas = null
 let pageBreakListenersReady = false
 let kargoPageSetupMenuObserver = null
+let invoicePdfExporterPromise = null
+
+function loadInvoicePdfExporter() {
+  const existing = window.KargoInvoicePdf
+  if (typeof existing?.buildInvoicePdfBlob === 'function') {
+    return Promise.resolve(existing)
+  }
+  if (invoicePdfExporterPromise) return invoicePdfExporterPromise
+
+  invoicePdfExporterPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script')
+    script.async = true
+    script.src = new URL('vendor/invoice_univer_pdf.js', window.location.href).href
+    script.onload = () => {
+      const exporter = window.KargoInvoicePdf
+      if (typeof exporter?.buildInvoicePdfBlob === 'function') {
+        resolve(exporter)
+      } else {
+        reject(new Error('Modul ekspor PDF termuat tetapi API KargoInvoicePdf tidak tersedia.'))
+      }
+    }
+    script.onerror = () => {
+      script.remove()
+      reject(new Error('Gagal memuat modul ekspor PDFMake.'))
+    }
+    document.head.appendChild(script)
+  }).catch((error) => {
+    // Allow retry after a transient local-file/load error.
+    invoicePdfExporterPromise = null
+    throw error
+  })
+
+  return invoicePdfExporterPromise
+}
 
 const APP_VERSION = '1.6.1'
 
@@ -1801,9 +1835,18 @@ window.kargoGeneratePdf = async (pageSetup = {}, invoiceData = null, requestId =
       }
     }
 
+    sendPdfEvent('pdfProgress', {
+      stage: 'load_pdfmake',
+      message: 'Menyiapkan modul ekspor PDF (hanya dimuat saat diperlukan)...',
+    })
+    const pdfExporter = await withTimeout(
+      loadInvoicePdfExporter(),
+      60000,
+      'Modul ekspor PDFMake tidak selesai dimuat dalam 60 detik.'
+    )
     sendPdfEvent('pdfProgress', { stage: 'render', message: 'pdfmake sedang merender halaman PDF...' })
     const blob = await withTimeout(
-      buildInvoicePdfBlob(snapshot, pageSetup || {}, invoiceData || null),
+      pdfExporter.buildInvoicePdfBlob(snapshot, pageSetup || {}, invoiceData || null),
       45000,
       'pdfmake tidak menyelesaikan rendering dalam 45 detik.'
     )
