@@ -4786,6 +4786,116 @@ def _simpan_detail_invoice(cursor, no_invoice, items):
     )
 
 
+def _canonical_data_kolom_invoice(value):
+    """Bentuk pembanding stabil untuk data detail Invoice yang tersimpan sebagai JSON."""
+    if isinstance(value, dict):
+        data = dict(value)
+    else:
+        try:
+            data = json.loads(str(value or "{}"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return str(value or "")
+    if isinstance(data, dict):
+        # ID teknis row dapat dibuat ulang oleh editor dan bukan bagian dari isi tagihan.
+        data.pop("__row_id__", None)
+        return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _terminal_invoice_payload_unchanged_cursor(cursor, no_invoice, header, items):
+    """Cegah snapshot Workbook menyimpang dari detail Invoice LUNAS/BATAL.
+
+    Workbook tetap boleh disimpan untuk perubahan pada sheet lain atau urutan
+    sheet. Namun isi bisnis sheet terminal harus identik dengan database.
+    """
+    existing = cursor.execute(
+        """SELECT tanggal, client, tipe_invoice, jenis_pajak, subtotal,
+                  total_akhir, metadata_json
+           FROM invoice_header WHERE no_invoice = ? LIMIT 1""",
+        (no_invoice,),
+    ).fetchone()
+    if not existing:
+        return False
+
+    def _text(value):
+        return " ".join(str(value or "").strip().upper().split())
+
+    def _amount(value):
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return None
+
+    incoming_header = (
+        str(header.get("tanggal") or "").strip(),
+        _text(header.get("client")),
+        _text(header.get("tipe_invoice")),
+        _text(header.get("jenis_pajak")),
+        _amount(header.get("subtotal")),
+        _amount(header.get("total_akhir")),
+    )
+    persisted_header = (
+        str(existing[0] or "").strip(),
+        _text(existing[1]),
+        _text(existing[2]),
+        _text(existing[3]),
+        _amount(existing[4]),
+        _amount(existing[5]),
+    )
+    if incoming_header != persisted_header:
+        return False
+
+    try:
+        incoming_meta = json.loads(str(header.get("metadata_json") or "{}"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        incoming_meta = {}
+    try:
+        persisted_meta = json.loads(str(existing[6] or "{}"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        persisted_meta = {}
+    if not isinstance(incoming_meta, dict):
+        incoming_meta = {}
+    if not isinstance(persisted_meta, dict):
+        persisted_meta = {}
+    for key in ("ship_to", "payment_info"):
+        # Sebagian Invoice lama menyimpan nilai metadata kosong, sementara
+        # versi aplikasi baru dapat mengisi default otomatis. Bandingkan hanya
+        # snapshot lama yang memang memiliki nilai eksplisit.
+        if str(persisted_meta.get(key) or "").strip():
+            if _text(incoming_meta.get(key)) != _text(persisted_meta.get(key)):
+                return False
+
+    def _canonical_rows(rows, persisted=False):
+        result = []
+        for item in rows or []:
+            if not isinstance(item, dict):
+                return None
+            raw_order = item.get("nomor_urut")
+            try:
+                row_order = int(raw_order)
+                nominal = int(item.get("nominal_subtotal" if persisted else "nominal") or 0)
+            except (TypeError, ValueError):
+                return None
+            raw_data = item.get("data_kolom")
+            result.append((row_order, _canonical_data_kolom_invoice(raw_data), nominal))
+        return sorted(result, key=lambda row: row[0])
+
+    persisted_rows = cursor.execute(
+        """SELECT nomor_urut, data_kolom, nominal_subtotal
+           FROM invoice_detail WHERE no_invoice = ? ORDER BY nomor_urut ASC""",
+        (no_invoice,),
+    ).fetchall()
+    stored_items = [
+        {
+            "nomor_urut": row[0],
+            "data_kolom": row[1],
+            "nominal_subtotal": row[2],
+        }
+        for row in persisted_rows
+    ]
+    return _canonical_rows(items, persisted=False) == _canonical_rows(stored_items, persisted=True)
+
+
 def _snapshot_metadata_invoice(metadata_json):
     try:
         metadata = json.loads(str(metadata_json or "{}"))
@@ -5045,9 +5155,20 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
             ).fetchone() if is_update else None
             terminal_status = str(terminal_row[0] or "").strip().upper() if terminal_row else ""
             if is_update and terminal_status in {"LUNAS", "BATAL"}:
-                # Isi, total, dan status invoice terminal tetap immutable.
-                # Bill To diambil dari metadata sheet ini; perubahan default
-                # Workbook tidak menimpa client pada Invoice yang sudah tersimpan.
+                # Isi Invoice terminal immutable. Workbook masih boleh disimpan
+                # karena sheet lain/urutan berubah, tetapi payload sheet ini harus
+                # identik dengan record database agar snapshot tidak menyimpan
+                # detail baru yang tidak pernah masuk ke invoice_detail.
+                if not _terminal_invoice_payload_unchanged_cursor(
+                    cursor, no_invoice, header, items
+                ):
+                    conn.rollback()
+                    return False, (
+                        f"Invoice {no_invoice} sudah berstatus {terminal_status} di database. "
+                        "Isi sheet ini berubah sejak Workbook dibuka, sehingga penyimpanan "
+                        "dibatalkan agar snapshot dan detail Invoice tidak berbeda. "
+                        "Tutup lalu buka kembali Workbook sebelum melanjutkan."
+                    )
                 header["status"] = terminal_status
                 actor_id, actor_username, actor_name = _audit_actor_values()
                 cursor.execute(
@@ -5508,26 +5629,17 @@ def simpan_atau_update_invoice(header, items, is_update=False):
         _close(conn)
 
 def ambil_histori_invoice(limit=300, keyword=""):
-    """Ambil satu baris histori per Workbook, bukan per invoice-sheet."""
+    """Ambil satu baris histori per Workbook tanpa agregasi status Workbook."""
     keyword = str(keyword or "").strip().casefold()
     query = """
         SELECT w.workbook_id, w.no_workbook, w.tanggal, w.client,
                COUNT(h.no_invoice) AS jumlah_sheet,
-               COALESCE(SUM(CASE WHEN UPPER(COALESCE(h.status, '')) = 'BATAL' THEN 0 ELSE h.total_akhir END), 0) AS total_tagihan,
+               COALESCE(SUM(COALESCE(h.total_akhir, 0)), 0) AS total_tagihan,
                COALESCE(SUM(CASE
-                   WHEN UPPER(COALESCE(h.status, '')) = 'BATAL' THEN 0
-                   WHEN UPPER(COALESCE(h.status, '')) = 'LUNAS' THEN h.total_akhir
+                   WHEN UPPER(COALESCE(h.status, '')) = 'LUNAS'
+                       THEN COALESCE(h.total_akhir, 0)
                    ELSE COALESCE(p.total_bayar, 0)
                END), 0) AS total_dibayar,
-               CASE
-                   WHEN COUNT(h.no_invoice) = 0 THEN 'KOSONG'
-                   WHEN SUM(CASE WHEN UPPER(COALESCE(h.status, '')) <> 'BATAL' THEN 1 ELSE 0 END) = 0 THEN 'BATAL'
-                   WHEN SUM(CASE WHEN UPPER(COALESCE(h.status, '')) = 'LUNAS' THEN 1 ELSE 0 END)
-                        = SUM(CASE WHEN UPPER(COALESCE(h.status, '')) <> 'BATAL' THEN 1 ELSE 0 END) THEN 'LUNAS'
-                   WHEN SUM(CASE WHEN UPPER(COALESCE(h.status, '')) IN ('LUNAS', 'CICILAN') OR COALESCE(p.total_bayar, 0) > 0 THEN 1 ELSE 0 END) > 0 THEN 'SEBAGIAN LUNAS'
-                   WHEN SUM(CASE WHEN UPPER(COALESCE(h.status, '')) = 'MACET' THEN 1 ELSE 0 END) > 0 THEN 'MACET'
-                   ELSE 'BELUM LUNAS'
-               END AS status_workbook,
                w.sheet_order_json
         FROM invoice_workbook w
         LEFT JOIN invoice_header h ON h.workbook_id = w.workbook_id
@@ -5539,33 +5651,44 @@ def ambil_histori_invoice(limit=300, keyword=""):
     params = []
     if keyword:
         pola = f"%{keyword}%"
-        query += " WHERE LOWER(COALESCE(w.no_workbook, '')) LIKE ? OR LOWER(COALESCE(w.client, '')) LIKE ? OR LOWER(COALESCE(w.tanggal, '')) LIKE ? OR LOWER(COALESCE(h.no_invoice, '')) LIKE ? OR LOWER(COALESCE(h.sheet_name, '')) LIKE ? OR LOWER(COALESCE(h.status, '')) LIKE ?"
-        params.extend((pola, pola, pola, pola, pola, pola))
+        query += (
+            " WHERE LOWER(COALESCE(w.no_workbook, '')) LIKE ?"
+            " OR LOWER(COALESCE(w.client, '')) LIKE ?"
+            " OR LOWER(COALESCE(w.tanggal, '')) LIKE ?"
+            " OR LOWER(COALESCE(h.no_invoice, '')) LIKE ?"
+            " OR LOWER(COALESCE(h.sheet_name, '')) LIKE ?"
+        )
+        params.extend((pola, pola, pola, pola, pola))
     query += " GROUP BY w.workbook_id ORDER BY w.updated_at DESC, w.created_at DESC"
     if not keyword:
         query += " LIMIT ?"
         params.append(max(1, int(limit)))
+
     rows = _fetchall(query, tuple(params)) or []
     hasil = []
     for row in rows:
-        workbook_id, no_workbook, tanggal, client, jumlah, total, paid, status, order_json = row
+        workbook_id, no_workbook, tanggal, client, jumlah, total, paid, order_json = row
         try:
             ordered_sheet_ids = json.loads(order_json or "[]")
-            jumlah_sheet = len(ordered_sheet_ids) if isinstance(ordered_sheet_ids, list) else int(jumlah or 0)
+            jumlah_sheet = (
+                len(ordered_sheet_ids)
+                if isinstance(ordered_sheet_ids, list)
+                else int(jumlah or 0)
+            )
         except (TypeError, ValueError, json.JSONDecodeError):
             jumlah_sheet = int(jumlah or 0)
-        if jumlah_sheet > int(jumlah or 0):
-            status = "DRAFT" if int(jumlah or 0) == 0 else "ADA DRAFT"
+
+        total_tagihan = int(total or 0)
+        total_dibayar = int(paid or 0)
         hasil.append((
             workbook_id,
             no_workbook,
             tanggal,
             client,
             int(jumlah_sheet or 0),
-            int(total or 0),
-            int(paid or 0),
-            max(0, int(total or 0) - int(paid or 0)),
-            status,
+            total_tagihan,
+            total_dibayar,
+            max(0, total_tagihan - total_dibayar),
         ))
     return hasil
 
