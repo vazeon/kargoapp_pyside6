@@ -495,7 +495,15 @@ function registerEvents() {
   const syncEvents = ['SheetValueChanged', 'SheetSkeletonChanged', 'CommandExecuted', 'SheetZoomChanged']
   for (const name of syncEvents) {
     if (events[name]) {
-      eventDisposables.push(univerAPI.addEvent(events[name], () => {
+      eventDisposables.push(univerAPI.addEvent(events[name], (params) => {
+        // Changing the selected tab is navigation, not an invoice edit. Univer
+        // also emits ActiveSheetChanged for this command, which has its own
+        // bridge callback; scheduling a second generic snapshot here can make
+        // a clean workbook appear modified.
+        if (
+          name === 'CommandExecuted'
+          && String(params?.id || '').toLowerCase() === 'sheet.command.set-worksheet-activate'
+        ) return
         scheduleSnapshot()
         if (name === 'SheetZoomChanged') schedulePageBreakDraw()
       }))
@@ -999,7 +1007,7 @@ function populateWorksheetFromModel(targetSheet, payload) {
         return parseNumber(cell.value, column.type)
       }))
     }
-    targetSheet.getRange(`A1:${columnName(modelColumnCount - 1)}${modelRowCount}`).setValues(matrix)
+    targetSheet.getRange(`A1:${columnName(modelColumnCount - 1)}${matrix.length}`).setValues(matrix)
     registerColumnMetadata(targetSheet, columns)
     registerRowMetadata(targetSheet, rows)
     targetSheet.setFrozenRows(1)

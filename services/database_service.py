@@ -4472,20 +4472,20 @@ def _resolve_resi_aktif_cursor(cursor, nomor_resi, kode_cabang=None):
 
 
 def _sinkronkan_invoice_resi_cursor(cursor, no_invoice, items, source_resi=None):
-    """Sinkronkan relasi operasional Invoice-Resi dalam transaksi yang sama.
+    """Sinkronkan relasi Invoice-Resi secara diferensial.
 
-    Metadata sumber dipakai untuk Invoice dari Billing Queue. Jika tidak ada,
-    nomor Resi pada kolom detail dipakai untuk Invoice yang dibuat manual.
-    Template tanpa kolom Resi mempertahankan relasi yang sudah ada.
+    Hanya relasi yang benar-benar ditambah, dihapus, atau berubah cabang yang
+    ditulis. Menghapus lalu memasukkan ulang seluruh relasi setiap kali Workbook
+    disimpan akan membuat outbox menghasilkan DELETE+INSERT untuk semua Resi,
+    termasuk pada sheet yang tidak diedit, dan memicu konflik sync yang tidak perlu.
     """
     sumber = source_resi if isinstance(source_resi, (list, tuple, set)) else []
     if not sumber and _item_invoice_memiliki_kolom_resi(items):
         sumber = _sumber_resi_dari_item_invoice(items)
     if not sumber and not _item_invoice_memiliki_kolom_resi(items):
-        return
+        return False
 
-    cursor.execute("DELETE FROM invoice_resi WHERE no_invoice = ?", (no_invoice,))
-    relasi = set()
+    desired = {}
     for item in sumber:
         if isinstance(item, dict):
             nomor_snapshot = str(
@@ -4501,19 +4501,65 @@ def _sinkronkan_invoice_resi_cursor(cursor, no_invoice, items, source_resi=None)
             cursor, nomor_snapshot, kode_cabang_snapshot
         )
         if resolved:
-            relasi.add(resolved)
+            resolved_no = str(resolved[0] or "").strip().upper()
+            if resolved_no:
+                desired[resolved_no] = (
+                    resolved_no,
+                    str(resolved[1] or "").strip().upper() or None,
+                )
 
-    if relasi:
-        cursor.executemany(
-            """
-            INSERT INTO invoice_resi (no_invoice, no_resi, kode_cabang)
-            VALUES (?, ?, ?)
-            """,
-            [
-                (no_invoice, no_resi, kode_cabang)
-                for no_resi, kode_cabang in sorted(relasi)
-            ],
+    rows = cursor.execute(
+        "SELECT no_resi, kode_cabang FROM invoice_resi WHERE no_invoice = ?",
+        (no_invoice,),
+    ).fetchall()
+    existing = {
+        str(row[0] or "").strip().upper(): (
+            str(row[0] or "").strip().upper(),
+            str(row[1] or "").strip().upper() or None,
         )
+        for row in rows
+        if str(row[0] or "").strip()
+    }
+
+    changed = False
+    # Hapus hanya relasi yang memang sudah tidak ada pada data invoice terbaru.
+    for no_resi in sorted(set(existing) - set(desired)):
+        cursor.execute(
+            "DELETE FROM invoice_resi WHERE no_invoice = ? AND UPPER(no_resi) = ?",
+            (no_invoice, no_resi),
+        )
+        changed = changed or cursor.rowcount > 0
+
+    for no_resi in sorted(desired):
+        desired_row = desired[no_resi]
+        current_row = existing.get(no_resi)
+        if current_row is None:
+            cursor.execute(
+                """
+                INSERT INTO invoice_resi (no_invoice, no_resi, kode_cabang)
+                VALUES (?, ?, ?)
+                """,
+                (
+                    no_invoice, desired_row[0], desired_row[1],
+                ),
+            )
+            changed = changed or cursor.rowcount > 0
+            continue
+
+        if current_row[1] != desired_row[1]:
+            cursor.execute(
+                """
+                UPDATE invoice_resi
+                SET kode_cabang = ?
+                WHERE no_invoice = ? AND UPPER(no_resi) = ?
+                """,
+                (
+                    desired_row[1], no_invoice, no_resi,
+                ),
+            )
+            changed = changed or cursor.rowcount > 0
+
+    return changed
 
 
 def dapatkan_sequence_invoice_baru(prefix=None):
@@ -4617,6 +4663,7 @@ def _validasi_source_resi_invoice_cursor(cursor, source_resi, no_invoice=None):
 
 
 def _upsert_invoice_workbook_cursor(cursor, workbook_data, now):
+    """Upsert Workbook hanya jika payload atau metadata memang berubah."""
     workbook_id = str(workbook_data.get("workbook_id") or "").strip()
     no_workbook = str(workbook_data.get("no_workbook") or "").strip().upper()
     if not workbook_id:
@@ -4626,37 +4673,81 @@ def _upsert_invoice_workbook_cursor(cursor, workbook_data, now):
         no_workbook = "WB-" + uuid.uuid4().hex[:10].upper()
         workbook_data["no_workbook"] = no_workbook
 
+    desired = {
+        "no_workbook": no_workbook,
+        "client": str(workbook_data.get("client") or "").strip().upper(),
+        "tanggal": str(workbook_data.get("tanggal") or "").strip(),
+        "snapshot_json": str(workbook_data.get("snapshot_json") or ""),
+        "sheet_order_json": str(workbook_data.get("sheet_order_json") or "[]"),
+        "metadata_json": str(workbook_data.get("metadata_json") or "{}"),
+    }
+
+    existing = cursor.execute(
+        """SELECT no_workbook, client, tanggal, snapshot_json,
+                  sheet_order_json, metadata_json
+           FROM invoice_workbook WHERE workbook_id = ? LIMIT 1""",
+        (workbook_id,),
+    ).fetchone()
+
+    def _canonical_json_text(value):
+        text = str(value or "")
+        try:
+            parsed = json.loads(text) if text else {}
+            return json.dumps(
+                parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+            )
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return text
+
+    if existing:
+        current = {
+            "no_workbook": str(existing[0] or "").strip().upper(),
+            "client": str(existing[1] or "").strip().upper(),
+            "tanggal": str(existing[2] or "").strip(),
+            "snapshot_json": str(existing[3] or ""),
+            "sheet_order_json": str(existing[4] or "[]"),
+            "metadata_json": str(existing[5] or "{}"),
+        }
+        if (
+            current["no_workbook"] == desired["no_workbook"]
+            and current["client"] == desired["client"]
+            and current["tanggal"] == desired["tanggal"]
+            and _canonical_json_text(current["snapshot_json"]) == _canonical_json_text(desired["snapshot_json"])
+            and _canonical_json_text(current["sheet_order_json"]) == _canonical_json_text(desired["sheet_order_json"])
+            and _canonical_json_text(current["metadata_json"]) == _canonical_json_text(desired["metadata_json"])
+        ):
+            # Hindari UPDATE timestamp/audit yang memicu outbox baru ketika
+            # admin menyimpan Workbook tanpa perubahan isi yang persisten.
+            return workbook_id
+
+        actor_id, actor_username, actor_name = _audit_actor_values()
+        cursor.execute(
+            """UPDATE invoice_workbook
+               SET no_workbook = ?, client = ?, tanggal = ?, snapshot_json = ?,
+                   sheet_order_json = ?, metadata_json = ?, updated_at = ?,
+                   updated_by_user_id = ?, updated_by_username = ?, updated_by_name = ?
+               WHERE workbook_id = ?""",
+            (
+                desired["no_workbook"], desired["client"], desired["tanggal"],
+                desired["snapshot_json"], desired["sheet_order_json"],
+                desired["metadata_json"], now,
+                actor_id, actor_username, actor_name, workbook_id,
+            ),
+        )
+        return workbook_id
+
     actor_id, actor_username, actor_name = _audit_actor_values()
     cursor.execute(
-        """
-        INSERT INTO invoice_workbook (
-            workbook_id, no_workbook, client, tanggal, snapshot_json,
-            sheet_order_json, metadata_json, updated_at,
-            created_by_user_id, created_by_username, created_by_name,
-            updated_by_user_id, updated_by_username, updated_by_name
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(workbook_id) DO UPDATE SET
-            no_workbook = excluded.no_workbook,
-            client = excluded.client,
-            tanggal = excluded.tanggal,
-            snapshot_json = excluded.snapshot_json,
-            sheet_order_json = excluded.sheet_order_json,
-            metadata_json = excluded.metadata_json,
-            updated_at = excluded.updated_at,
-            updated_by_user_id = excluded.updated_by_user_id,
-            updated_by_username = excluded.updated_by_username,
-            updated_by_name = excluded.updated_by_name
-        """,
+        """INSERT INTO invoice_workbook (
+               workbook_id, no_workbook, client, tanggal, snapshot_json,
+               sheet_order_json, metadata_json, updated_at,
+               created_by_user_id, created_by_username, created_by_name,
+               updated_by_user_id, updated_by_username, updated_by_name
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
-            workbook_id,
-            no_workbook,
-            str(workbook_data.get("client") or "").strip().upper(),
-            str(workbook_data.get("tanggal") or "").strip(),
-            str(workbook_data.get("snapshot_json") or ""),
-            str(workbook_data.get("sheet_order_json") or "[]"),
-            str(workbook_data.get("metadata_json") or "{}"),
-            now,
-            actor_id, actor_username, actor_name,
+            workbook_id, desired["no_workbook"], desired["client"], desired["tanggal"],
+            desired["snapshot_json"], desired["sheet_order_json"], desired["metadata_json"],
+            now, actor_id, actor_username, actor_name,
             actor_id, actor_username, actor_name,
         ),
     )
@@ -4704,6 +4795,31 @@ def _label_sheet_invoice(no_invoice, fallback_order=0):
     return str(fallback).zfill(4)
 
 
+
+def _status_invoice_berdasarkan_pembayaran(total_tagihan, total_dibayar, status_sebelumnya=""):
+    """Turunkan status invoice dari total dan transaksi pembayaran yang nyata.
+
+    Status LUNAS hanya sah bila total tagihan positif dan pembayaran tersimpan
+    telah mencapai total tersebut. BATAL/MACET legacy tetap dipertahankan; fungsi
+    ini tidak membuat status BATAL baru.
+    """
+    status_lama = str(status_sebelumnya or "").strip().upper()
+    if status_lama in {"BATAL", "MACET"}:
+        return status_lama
+    try:
+        total = max(0, int(total_tagihan or 0))
+    except (TypeError, ValueError):
+        total = 0
+    try:
+        dibayar = max(0, int(total_dibayar or 0))
+    except (TypeError, ValueError):
+        dibayar = 0
+    if total > 0 and dibayar >= total:
+        return "LUNAS"
+    if dibayar > 0:
+        return "CICILAN"
+    return "BELUM LUNAS"
+
 def _simpan_header_invoice(cursor, header, no_invoice, now, is_update):
     workbook_id = str(header.get("workbook_id") or "").strip()
     sheet_id = str(header.get("sheet_id") or "").strip()
@@ -4718,14 +4834,73 @@ def _simpan_header_invoice(cursor, header, no_invoice, now, is_update):
 
     if is_update:
         existing = cursor.execute(
-            "SELECT status FROM invoice_header WHERE no_invoice = ? LIMIT 1",
+            """SELECT status, total_akhir, tanggal, client, tipe_invoice,
+                      jenis_pajak, subtotal, metadata_json, template_version,
+                      workbook_id, sheet_id, sheet_name, sheet_order
+               FROM invoice_header WHERE no_invoice = ? LIMIT 1""",
             (no_invoice,),
         ).fetchone()
-        status_existing = str(existing[0] or "").strip().upper() if existing else ""
-        if status_existing == "LUNAS":
-            return "Invoice berstatus LUNAS tidak dapat diubah."
+        if not existing:
+            return "Invoice yang akan diperbarui tidak ditemukan."
+
+        status_existing = str(existing[0] or "").strip().upper()
+        total_existing = max(0, int(existing[1] or 0))
+        paid_row = cursor.execute(
+            "SELECT COALESCE(SUM(nominal), 0) FROM invoice_payment WHERE no_invoice = ?",
+            (no_invoice,),
+        ).fetchone()
+        paid_existing = max(0, int(paid_row[0] or 0)) if paid_row else 0
         if status_existing == "BATAL":
             return "Invoice berstatus BATAL merupakan arsip dan tidak dapat diubah."
+        effective_status = _status_invoice_berdasarkan_pembayaran(
+            total_existing, paid_existing, status_existing
+        )
+        if status_existing == "LUNAS" and effective_status == "LUNAS":
+            return "Invoice berstatus LUNAS tidak dapat diubah."
+        # Status header lama tidak boleh mengunci invoice bila tidak ada
+        # transaksi pembayaran yang benar-benar melunasi totalnya. Ini juga
+        # memulihkan false-LUNAS pada invoice bertotal positif maupun Rp0.
+        if status_existing in {"LUNAS", "CICILAN", "BELUM LUNAS", "DRAFT", ""}:
+            header["status"] = effective_status
+
+        desired = (
+            str(header.get("tanggal") or "").strip(),
+            str(header.get("client") or "").strip().upper(),
+            str(header.get("tipe_invoice") or "").strip(),
+            str(header.get("jenis_pajak") or "").strip().upper(),
+            max(0, int(header.get("subtotal") or 0)),
+            max(0, int(header.get("total_akhir") or 0)),
+            str(header.get("status") or "BELUM LUNAS").strip().upper(),
+            str(header.get("metadata_json") or "{}"),
+            max(1, int(header.get("template_version") or 1)),
+            workbook_id,
+            sheet_id,
+            sheet_name,
+            sheet_order,
+        )
+        current = (
+            str(existing[2] or "").strip(),
+            str(existing[3] or "").strip().upper(),
+            str(existing[4] or "").strip(),
+            str(existing[5] or "").strip().upper(),
+            max(0, int(existing[6] or 0)),
+            max(0, int(existing[1] or 0)),
+            status_existing,
+            str(existing[7] or "{}"),
+            max(1, int(existing[8] or 1)),
+            str(existing[9] or "").strip(),
+            str(existing[10] or "").strip(),
+            str(existing[11] or "").strip(),
+            max(0, int(existing[12] or 0)),
+        )
+        desired_compare = desired[:7] + (_canonical_data_kolom_invoice(desired[7]),) + desired[8:]
+        current_compare = current[:7] + (_canonical_data_kolom_invoice(current[7]),) + current[8:]
+        if desired_compare == current_compare:
+            # Jangan ubah updated_at untuk sheet yang tidak diedit. Timestamp
+            # header menjadi version fence bagi invoice_detail/invoice_resi
+            # pada proses sync multi-perangkat.
+            return None
+
         cursor.execute(
             """
             UPDATE invoice_header
@@ -4735,17 +4910,10 @@ def _simpan_header_invoice(cursor, header, no_invoice, now, is_update):
                 sheet_name = ?, sheet_order = ?, updated_at = ?
             WHERE no_invoice = ?
             """,
-            (
-                header["tanggal"], header["client"], header["tipe_invoice"],
-                header["jenis_pajak"], header["subtotal"], header["total_akhir"],
-                header["status"], header["metadata_json"],
-                header["template_version"], workbook_id, sheet_id,
-                sheet_name, sheet_order, now, no_invoice,
-            ),
+            desired + (now, no_invoice),
         )
         if cursor.rowcount == 0:
             return "Invoice yang akan diperbarui tidak ditemukan."
-        cursor.execute("DELETE FROM invoice_detail WHERE no_invoice = ?", (no_invoice,))
         return None
 
     if cursor.execute(
@@ -4766,24 +4934,86 @@ def _simpan_header_invoice(cursor, header, no_invoice, now, is_update):
             no_invoice, header["tanggal"], header["client"], header["tipe_invoice"],
             header["jenis_pajak"], header["subtotal"], header["total_akhir"],
             header["status"], now, header["metadata_json"],
-            header["template_version"], now,
-            workbook_id, sheet_id, sheet_name, sheet_order,
+            header["template_version"], now, workbook_id, sheet_id,
+            sheet_name, sheet_order,
         ),
     )
     return None
 
 def _simpan_detail_invoice(cursor, no_invoice, items):
-    cursor.executemany(
-        """
-        INSERT INTO invoice_detail (
-            no_invoice, nomor_urut, data_kolom, nominal_subtotal
-        ) VALUES (?, ?, ?, ?)
-        """,
-        [
-            (no_invoice, item["nomor_urut"], item["data_kolom"], item["nominal"])
-            for item in items
-        ],
-    )
+    """Rekonsiliasi detail berdasarkan nomor_urut, hanya menulis delta.
+
+    nomor_urut adalah kunci bisnis yang juga dipakai sync_outbox. Row yang
+    identik dibiarkan utuh agar penyimpanan satu sheet tidak membuat konflik
+    outbox untuk seluruh detail dari semua sheet lain di Workbook.
+    """
+    incoming = {}
+    for item in items or []:
+        try:
+            nomor_urut = int(item.get("nomor_urut"))
+            nominal = max(0, int(item.get("nominal") or 0))
+        except (TypeError, ValueError):
+            raise ValueError("Nomor urut atau nominal detail Invoice tidak valid.")
+        if nomor_urut <= 0:
+            raise ValueError("Nomor urut detail Invoice harus lebih besar dari nol.")
+        if nomor_urut in incoming:
+            raise ValueError(f"Nomor urut detail Invoice duplikat: {nomor_urut}.")
+        incoming[nomor_urut] = (
+            str(item.get("data_kolom") or "{}"),
+            nominal,
+        )
+
+    existing_rows = cursor.execute(
+        """SELECT nomor_urut, data_kolom, nominal_subtotal
+           FROM invoice_detail WHERE no_invoice = ?""",
+        (no_invoice,),
+    ).fetchall()
+    existing = {
+        int(row[0]): (str(row[1] or "{}"), max(0, int(row[2] or 0)))
+        for row in existing_rows
+    }
+
+    changed = False
+    # Hapus hanya baris yang memang sudah dihapus oleh admin.
+    for nomor_urut in sorted(set(existing) - set(incoming)):
+        cursor.execute(
+            "DELETE FROM invoice_detail WHERE no_invoice = ? AND nomor_urut = ?",
+            (no_invoice, nomor_urut),
+        )
+        changed = changed or cursor.rowcount > 0
+
+    actor_id, actor_username, actor_name = _audit_actor_values()
+    for nomor_urut in sorted(incoming):
+        data_kolom, nominal = incoming[nomor_urut]
+        old = existing.get(nomor_urut)
+        if old is None:
+            cursor.execute(
+                """INSERT INTO invoice_detail (
+                       no_invoice, nomor_urut, data_kolom, nominal_subtotal
+                   ) VALUES (?, ?, ?, ?)""",
+                (no_invoice, nomor_urut, data_kolom, nominal),
+            )
+            changed = changed or cursor.rowcount > 0
+            continue
+
+        old_data, old_nominal = old
+        same_data = _canonical_data_kolom_invoice(old_data) == _canonical_data_kolom_invoice(data_kolom)
+        if same_data and old_nominal == nominal:
+            continue
+
+        cursor.execute(
+            """UPDATE invoice_detail
+               SET data_kolom = ?, nominal_subtotal = ?,
+                   updated_by_user_id = ?, updated_by_username = ?, updated_by_name = ?
+               WHERE no_invoice = ? AND nomor_urut = ?""",
+            (
+                data_kolom, nominal, actor_id, actor_username, actor_name,
+                no_invoice, nomor_urut,
+            ),
+        )
+        changed = changed or cursor.rowcount > 0
+
+    return changed
 
 
 def _canonical_data_kolom_invoice(value):
@@ -4800,6 +5030,25 @@ def _canonical_data_kolom_invoice(value):
         data.pop("__row_id__", None)
         return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _touch_invoice_header_after_child_change(cursor, no_invoice, now):
+    """Advance the parent version fence when invoice_detail/invoice_resi changed.
+
+    Sync conflict detection compares child rows against their parent invoice_header
+    timestamp. A detail-only edit must therefore advance the header timestamp once,
+    otherwise the remote parent may look newer and the changed child is treated as
+    a concurrent edit from another device.
+    """
+    actor_id, actor_username, actor_name = _audit_actor_values()
+    cursor.execute(
+        """UPDATE invoice_header
+           SET updated_at = ?, updated_by_user_id = ?,
+               updated_by_username = ?, updated_by_name = ?
+           WHERE no_invoice = ? AND COALESCE(updated_at, '') <> ?""",
+        (now, actor_id, actor_username, actor_name, no_invoice, now),
+    )
+    return cursor.rowcount > 0
 
 
 def _terminal_invoice_payload_unchanged_cursor(cursor, no_invoice, header, items):
@@ -4971,7 +5220,7 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
         from datetime import datetime
         from copy import deepcopy
 
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
@@ -5108,6 +5357,7 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                     "client": header["client"],
                     "status": "DRAFT",
                     "total_akhir": 0,
+                    "paid_total": 0,
                     "created": False,
                 })
                 continue
@@ -5150,10 +5400,28 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                 return False, f"Rincian {no_invoice} tidak boleh dikosongkan. Tambahkan rincian kembali sebelum menyimpan."
 
             terminal_row = cursor.execute(
-                "SELECT status FROM invoice_header WHERE no_invoice = ? LIMIT 1",
+                "SELECT status, total_akhir FROM invoice_header WHERE no_invoice = ? LIMIT 1",
                 (no_invoice,),
             ).fetchone() if is_update else None
             terminal_status = str(terminal_row[0] or "").strip().upper() if terminal_row else ""
+            persisted_total = max(0, int(terminal_row[1] or 0)) if terminal_row else 0
+            persisted_paid = 0
+            if is_update:
+                persisted_paid_row = cursor.execute(
+                    "SELECT COALESCE(SUM(nominal), 0) FROM invoice_payment WHERE no_invoice = ?",
+                    (no_invoice,),
+                ).fetchone()
+                persisted_paid = max(0, int(persisted_paid_row[0] or 0)) if persisted_paid_row else 0
+            if is_update and terminal_status == "LUNAS":
+                effective_terminal_status = _status_invoice_berdasarkan_pembayaran(
+                    persisted_total, persisted_paid, terminal_status
+                )
+                if effective_terminal_status != "LUNAS":
+                    # Header status lama menyebut LUNAS, tetapi belum ada
+                    # pembayaran yang mencapai total. Perlakukan sebagai invoice
+                    # terbuka dan pulihkan status dari invoice_payment.
+                    terminal_status = ""
+                    header["status"] = effective_terminal_status
             if is_update and terminal_status in {"LUNAS", "BATAL"}:
                 # Isi Invoice terminal immutable. Workbook masih boleh disimpan
                 # karena sheet lain/urutan berubah, tetapi payload sheet ini harus
@@ -5170,18 +5438,30 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                         "Tutup lalu buka kembali Workbook sebelum melanjutkan."
                     )
                 header["status"] = terminal_status
+                header["paid_total"] = persisted_paid
                 actor_id, actor_username, actor_name = _audit_actor_values()
-                cursor.execute(
-                    """UPDATE invoice_header
-                       SET sheet_name = ?, sheet_order = ?, updated_at = ?,
-                           updated_by_user_id = ?, updated_by_username = ?, updated_by_name = ?
-                       WHERE no_invoice = ? AND workbook_id = ? AND sheet_id = ?""",
-                    (
-                        header["sheet_name"], order_index, now,
-                        actor_id, actor_username, actor_name,
-                        no_invoice, workbook_id, sheet_id,
-                    ),
-                )
+                current_position = cursor.execute(
+                    "SELECT sheet_name, sheet_order FROM invoice_header WHERE no_invoice = ? LIMIT 1",
+                    (no_invoice,),
+                ).fetchone()
+                current_sheet_name = str(current_position[0] or "") if current_position else ""
+                current_sheet_order = int(current_position[1] or 0) if current_position else 0
+                if (
+                    current_position
+                    and (current_sheet_name != str(header["sheet_name"] or "")
+                         or current_sheet_order != int(order_index))
+                ):
+                    cursor.execute(
+                        """UPDATE invoice_header
+                           SET sheet_name = ?, sheet_order = ?, updated_at = ?,
+                               updated_by_user_id = ?, updated_by_username = ?, updated_by_name = ?
+                           WHERE no_invoice = ? AND workbook_id = ? AND sheet_id = ?""",
+                        (
+                            header["sheet_name"], order_index, now,
+                            actor_id, actor_username, actor_name,
+                            no_invoice, workbook_id, sheet_id,
+                        ),
+                    )
             else:
                 source_resi = header.get("source_resi") or _sumber_resi_dari_header_items(items)
                 pesan = _validasi_source_resi_invoice_cursor(cursor, source_resi, no_invoice)
@@ -5193,6 +5473,7 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                     (no_invoice,),
                 ).fetchone() if is_update else (0,)
                 paid_total = int(paid_row[0] or 0) if paid_row else 0
+                header["paid_total"] = paid_total
                 invoice_total = max(0, int(header.get("total_akhir") or 0))
                 if paid_total > invoice_total:
                     conn.rollback()
@@ -5200,8 +5481,9 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                         f"Total invoice {no_invoice} tidak boleh lebih kecil dari pembayaran "
                         f"yang sudah dicatat (Rp {paid_total:,})."
                     )
-                if paid_total > 0:
-                    header["status"] = "LUNAS" if paid_total == invoice_total else "CICILAN"
+                header["status"] = _status_invoice_berdasarkan_pembayaran(
+                    invoice_total, paid_total, header.get("status")
+                )
 
                 if is_new_invoice:
                     no_invoice = _alokasikan_nomor_invoice_otomatis_cursor(cursor, header)
@@ -5235,10 +5517,12 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                 if pesan:
                     conn.rollback()
                     return False, pesan
-                _simpan_detail_invoice(cursor, no_invoice, items)
-                _sinkronkan_invoice_resi_cursor(
+                detail_changed = _simpan_detail_invoice(cursor, no_invoice, items)
+                relation_changed = _sinkronkan_invoice_resi_cursor(
                     cursor, no_invoice, items, source_resi
                 )
+                if is_update and (detail_changed or relation_changed):
+                    _touch_invoice_header_after_child_change(cursor, no_invoice, now)
 
             order.append(header["sheet_id"])
             hasil_sheet.append({
@@ -5248,6 +5532,7 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                 "client": header["client"],
                 "status": header["status"],
                 "total_akhir": int(header.get("total_akhir") or 0),
+                "paid_total": int(header.get("paid_total", paid_total) or 0),
                 "created": is_new_invoice,
             })
 
@@ -5288,6 +5573,7 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                     "status": str(result_sheet.get("status") or "DRAFT"),
                     "sheet_name": str(result_sheet.get("sheet_name") or "Sheet"),
                     "total_akhir": int(result_sheet.get("total_akhir") or 0),
+                    "paid_total": int(result_sheet.get("paid_total") or 0),
                 })
                 sheet_meta.pop("is_new_sheet", None)
                 snapshot_meta[result_id] = sheet_meta
@@ -5373,11 +5659,15 @@ def ambil_workbook_invoice(workbook_id):
                 "SELECT COALESCE(SUM(nominal), 0) FROM invoice_payment WHERE no_invoice = ?",
                 (sheet["no_invoice"],),
             ).fetchone()
-            sheet["paid_total"] = (
-                max(0, int(sheet.get("total_akhir") or 0))
-                if str(sheet.get("status") or "").strip().upper() == "LUNAS"
-                else (int(paid[0] or 0) if paid else 0)
+            paid_total_db = max(0, int(paid[0] or 0)) if paid else 0
+            total_sheet = max(0, int(sheet.get("total_akhir") or 0))
+            status_sheet = _status_invoice_berdasarkan_pembayaran(
+                total_sheet, paid_total_db, sheet.get("status")
             )
+            sheet["status"] = status_sheet
+            # paid_total selalu berasal dari invoice_payment; jangan membuat
+            # pembayaran sintetis hanya karena header lama berstatus LUNAS.
+            sheet["paid_total"] = paid_total_db
             sheet["payments"] = conn.execute(
                 "SELECT payment_id, tanggal, nominal, metode, referensi, catatan, created_at "
                 "FROM invoice_payment WHERE no_invoice = ? ORDER BY tanggal, rowid",
@@ -5389,14 +5679,18 @@ def ambil_workbook_invoice(workbook_id):
         _close(conn)
 
 
-def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", referensi="", catatan=""):
-    """Catat pembayaran pada satu invoice-sheet dan hitung ulang statusnya."""
+def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", referensi="", catatan="", lunasi_sisa=False):
+    """Catat pembayaran satu invoice; opsi lunasi_sisa menghitung saldo atomik di DB."""
     invoice = str(no_invoice or "").strip().upper()
-    try:
-        amount = int(nominal)
-    except (TypeError, ValueError):
-        return False, "Nominal pembayaran tidak valid."
-    if not invoice or amount <= 0:
+    lunasi_sisa = bool(lunasi_sisa)
+    if lunasi_sisa:
+        amount = None
+    else:
+        try:
+            amount = int(nominal)
+        except (TypeError, ValueError):
+            return False, "Nominal pembayaran tidak valid."
+    if not invoice or (not lunasi_sisa and (amount is None or amount <= 0)):
         return False, "Nomor invoice dan nominal pembayaran harus valid."
     try:
         _pastikan_boleh_tulis_cabang(str(numbering_service.CENTRAL_INVOICE_BRANCH).strip().upper())
@@ -5419,17 +5713,45 @@ def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", re
         total = max(0, int(row[0] or 0))
         status_now = str(row[1] or "").strip().upper()
         tanggal_invoice = str(row[2] or "").strip()
-        if status_now in {"LUNAS", "BATAL"}:
-            conn.rollback()
-            return False, f"Invoice {invoice} berstatus {status_now} dan tidak menerima pembayaran baru."
         paid_row = cursor.execute(
             "SELECT COALESCE(SUM(nominal), 0) FROM invoice_payment WHERE no_invoice = ?",
             (invoice,),
         ).fetchone()
         paid_before = int(paid_row[0] or 0) if paid_row else 0
-        if paid_before + amount > total:
+        if status_now == "BATAL":
             conn.rollback()
-            sisa_saat_ini = max(0, total - paid_before)
+            return False, f"Invoice {invoice} berstatus BATAL dan tidak menerima pembayaran baru."
+        effective_status = _status_invoice_berdasarkan_pembayaran(
+            total, paid_before, status_now
+        )
+        if effective_status == "LUNAS":
+            # Perbaiki status header yang tertinggal bila transaksi pembayaran
+            # sebenarnya sudah melunasi invoice, lalu tolak pembayaran tambahan.
+            if status_now != "LUNAS":
+                cursor.execute(
+                    "UPDATE invoice_header SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE no_invoice = ?",
+                    (effective_status, invoice),
+                )
+                conn.commit()
+            else:
+                conn.rollback()
+            return False, f"Invoice {invoice} sudah LUNAS dan tidak menerima pembayaran baru."
+        if total <= 0:
+            conn.rollback()
+            return False, (
+                f"Invoice {invoice} belum dapat menerima pembayaran karena total tagihannya Rp0. "
+                "Isi nominal pada sheet Invoice dan simpan Workbook terlebih dahulu."
+            )
+        sisa_saat_ini = max(0, total - paid_before)
+        if lunasi_sisa:
+            # Hitung saldo di dalam BEGIN IMMEDIATE agar opsi pelunasan tetap
+            # tepat meskipun pembayaran lain masuk setelah dialog dibuka.
+            amount = sisa_saat_ini
+            if amount <= 0:
+                conn.rollback()
+                return False, f"Invoice {invoice} sudah tidak memiliki sisa tagihan."
+        elif paid_before + amount > total:
+            conn.rollback()
             return False, (
                 f"Pembayaran melebihi sisa tagihan. Sisa saat ini Rp {sisa_saat_ini:,} "
                 f"(nominal invoice Rp {total:,})."
@@ -5449,16 +5771,55 @@ def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", re
              actor_id, actor_username, actor_name),
         )
         paid_after = paid_before + amount
-        status_new = "LUNAS" if paid_after >= total else "CICILAN"
+        status_new = "LUNAS" if total > 0 and paid_after >= total else "CICILAN"
         cursor.execute(
             "UPDATE invoice_header SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE no_invoice = ?",
             (status_new, invoice),
         )
-        cursor.execute(
-            """UPDATE invoice_workbook SET updated_at = CURRENT_TIMESTAMP
-               WHERE workbook_id = (SELECT workbook_id FROM invoice_header WHERE no_invoice = ?)""",
+        # Sinkronkan status dan total pembayaran aktual ke metadata sheet pada
+        # snapshot Workbook. Jangan menulis paid_total sintetis ke snapshot.
+        invoice_row = cursor.execute(
+            "SELECT workbook_id, sheet_id FROM invoice_header WHERE no_invoice = ? LIMIT 1",
             (invoice,),
-        )
+        ).fetchone()
+        if invoice_row and invoice_row[0]:
+            wb_row = cursor.execute(
+                "SELECT snapshot_json FROM invoice_workbook WHERE workbook_id = ? LIMIT 1",
+                (invoice_row[0],),
+            ).fetchone()
+            snapshot_raw = str(wb_row[0] or "") if wb_row else ""
+            try:
+                snapshot_data = json.loads(snapshot_raw) if snapshot_raw else {}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                snapshot_data = {}
+            if isinstance(snapshot_data, dict) and snapshot_data:
+                custom = snapshot_data.setdefault("custom", {})
+                if not isinstance(custom, dict):
+                    custom = {}
+                    snapshot_data["custom"] = custom
+                all_meta = custom.setdefault("kargoInvoiceSheets", {})
+                if not isinstance(all_meta, dict):
+                    all_meta = {}
+                    custom["kargoInvoiceSheets"] = all_meta
+                sheet_meta = all_meta.setdefault(str(invoice_row[1] or ""), {})
+                if not isinstance(sheet_meta, dict):
+                    sheet_meta = {}
+                    all_meta[str(invoice_row[1] or "")] = sheet_meta
+                sheet_meta.update({
+                    "no_invoice": invoice,
+                    "status": status_new,
+                    "paid_total": paid_after,
+                    "total_akhir": total,
+                })
+                cursor.execute(
+                    "UPDATE invoice_workbook SET snapshot_json = ?, updated_at = CURRENT_TIMESTAMP WHERE workbook_id = ?",
+                    (json.dumps(snapshot_data, ensure_ascii=False), invoice_row[0]),
+                )
+            else:
+                cursor.execute(
+                    "UPDATE invoice_workbook SET updated_at = CURRENT_TIMESTAMP WHERE workbook_id = ?",
+                    (invoice_row[0],),
+                )
 
         if status_new == "LUNAS":
             snapshot_resi = _nomor_resi_snapshot_invoice_cursor(cursor, invoice)
@@ -5492,6 +5853,8 @@ def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", re
         return True, {
             "payment_id": payment_id,
             "no_invoice": invoice,
+            "nominal": amount,
+            "total_tagihan": total,
             "paid_total": paid_after,
             "remaining": max(0, total - paid_after),
             "status": status_new,
@@ -5502,6 +5865,46 @@ def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", re
         return False, str(exc)
     finally:
         _close(conn)
+
+
+def ambil_ringkasan_pembayaran_invoice(no_invoice):
+    """Ambil total invoice dan saldo pembayaran terkini dari database.
+
+    Ringkasan ini dipakai dialog Catat Pembayaran untuk menawarkan pengisian
+    nominal pelunasan tanpa mengandalkan total/status yang mungkin masih cache
+    pada editor Workbook.
+    """
+    invoice = str(no_invoice or "").strip().upper()
+    if not invoice:
+        return None
+    row = _fetchone(
+        """
+        SELECT
+            COALESCE(h.total_akhir, 0) AS total_tagihan,
+            UPPER(COALESCE(h.status, '')) AS status,
+            COALESCE(SUM(p.nominal), 0) AS total_dibayar
+        FROM invoice_header AS h
+        LEFT JOIN invoice_payment AS p ON p.no_invoice = h.no_invoice
+        WHERE UPPER(h.no_invoice) = ?
+        GROUP BY h.no_invoice, h.total_akhir, h.status
+        LIMIT 1
+        """,
+        (invoice,),
+    )
+    if not row:
+        return None
+    total_tagihan = max(0, int(row[0] or 0))
+    total_dibayar = max(0, int(row[2] or 0))
+    status = _status_invoice_berdasarkan_pembayaran(
+        total_tagihan, total_dibayar, row[1]
+    )
+    return {
+        "no_invoice": invoice,
+        "total_tagihan": total_tagihan,
+        "total_dibayar": total_dibayar,
+        "sisa_tagihan": max(0, total_tagihan - total_dibayar),
+        "status": status,
+    }
 
 
 def ambil_pembayaran_invoice(no_invoice):
@@ -5554,7 +5957,7 @@ def simpan_atau_update_invoice(header, items, is_update=False):
                 metadata_obj["signer"] = creator_name.upper()
                 header["metadata_json"] = json.dumps(metadata_obj, ensure_ascii=False)
 
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
@@ -5609,10 +6012,12 @@ def simpan_atau_update_invoice(header, items, is_update=False):
             conn.rollback()
             return False, pesan
 
-        _simpan_detail_invoice(cursor, no_invoice, items)
-        _sinkronkan_invoice_resi_cursor(
+        detail_changed = _simpan_detail_invoice(cursor, no_invoice, items)
+        relation_changed = _sinkronkan_invoice_resi_cursor(
             cursor, no_invoice, items, source_resi
         )
+        if is_update and (detail_changed or relation_changed):
+            _touch_invoice_header_after_child_change(cursor, no_invoice, now)
         conn.commit()
         return True, "Sukses"
     except sqlite3.IntegrityError as exc:

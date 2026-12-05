@@ -2874,6 +2874,136 @@ def _has_pending(conn, table_name: str, record_key: str) -> bool:
     return row is not None
 
 
+
+_INVOICE_SYNC_TABLES = {
+    "invoice_workbook", "invoice_header", "invoice_detail",
+    "invoice_payment", "invoice_resi",
+}
+
+def _invoice_local_row_for_conflict(conn, table_name: str, record_key: str) -> Optional[Dict[str, Any]]:
+    """Baca row lokal untuk dibandingkan dengan payload PULL terbaru."""
+    if table_name not in _INVOICE_SYNC_TABLES:
+        return None
+    key = str(record_key or "").strip()
+    if not key:
+        return None
+    if table_name == "invoice_workbook":
+        where, params = "workbook_id = ?", (key,)
+    elif table_name == "invoice_header":
+        where, params = "UPPER(no_invoice) = UPPER(?)", (key,)
+    elif table_name == "invoice_detail":
+        if ":" not in key:
+            return None
+        no_invoice, sequence = key.rsplit(":", 1)
+        try:
+            sequence_number = int(sequence)
+        except (TypeError, ValueError):
+            return None
+        where, params = "UPPER(no_invoice) = UPPER(?) AND nomor_urut = ?", (no_invoice, sequence_number)
+    elif table_name == "invoice_payment":
+        where, params = "payment_id = ?", (key,)
+    else:  # invoice_resi
+        if ":" not in key:
+            return None
+        no_invoice, no_resi = key.rsplit(":", 1)
+        where, params = "UPPER(no_invoice) = UPPER(?) AND UPPER(no_resi) = UPPER(?)", (no_invoice, no_resi)
+
+    fields = sorted(SYNC_COLUMNS[table_name])
+    columns = ", ".join('"' + field.replace('"', '""') + '"' for field in fields)
+    row = conn.execute(
+        f"SELECT {columns} FROM {table_name} WHERE {where} LIMIT 1", params
+    ).fetchone()
+    if row is None:
+        return None
+    return dict(zip(fields, row))
+
+def _resolve_matching_invoice_pull_conflicts(
+    conn, table_name: str, record_key: str, remote_payload: Dict[str, Any]
+) -> int:
+    """Tutup hanya konflik PULL usang bila data bisnis lokal sama dengan PULL terbaru.
+
+    Histori sync_conflicts tetap dipertahankan. Konflik PUSH, antrean PENDING,
+    dan outbox CONFLICT tidak pernah diselesaikan oleh helper ini.
+    """
+    if table_name not in _INVOICE_SYNC_TABLES or not isinstance(remote_payload, dict):
+        return 0
+    has_pull_conflict = conn.execute(
+        """SELECT 1 FROM sync_conflicts
+           WHERE table_name = ? AND record_key = ? AND status = 'OPEN'
+             AND COALESCE(event_key, '') NOT LIKE 'PUSH-CONFLICT:%'
+           LIMIT 1""",
+        (table_name, record_key),
+    ).fetchone()
+    if not has_pull_conflict:
+        return 0
+    outstanding = conn.execute(
+        """SELECT 1 FROM sync_outbox
+           WHERE table_name = ? AND record_key = ?
+             AND status IN ('PENDING', 'CONFLICT') LIMIT 1""",
+        (table_name, record_key),
+    ).fetchone()
+    if outstanding:
+        return 0
+    local = _invoice_local_row_for_conflict(conn, table_name, record_key)
+    if not isinstance(local, dict):
+        return 0
+    compare_fields = set(SYNC_COLUMNS[table_name]) - {
+        "created_at", "updated_at", "created_by_user_id", "created_by_username",
+        "created_by_name", "updated_by_user_id", "updated_by_username", "updated_by_name",
+    }
+    if any(field not in remote_payload for field in compare_fields):
+        return 0
+    if not _same_invoice_business_state(table_name, local, remote_payload):
+        return 0
+    cur = conn.execute(
+        """UPDATE sync_conflicts SET status = 'RESOLVED'
+           WHERE table_name = ? AND record_key = ? AND status = 'OPEN'
+             AND COALESCE(event_key, '') NOT LIKE 'PUSH-CONFLICT:%'""",
+        (table_name, record_key),
+    )
+    return int(cur.rowcount or 0)
+
+
+def _resolve_reconciled_invoice_pull_conflicts_from_history() -> int:
+    """Rekonsiliasi OPEN konflik PULL Invoice dari snapshot server terakhir tersimpan.
+
+    Hanya konflik yang tidak memiliki outbox PENDING/CONFLICT dan data bisnis
+    lokalnya identik dengan remote_payload terbaru yang ditutup. Histori tetap ada.
+    """
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """SELECT c.table_name, c.record_key,
+                      (SELECT c2.remote_payload FROM sync_conflicts c2
+                       WHERE c2.table_name=c.table_name AND c2.record_key=c.record_key
+                         AND c2.status='OPEN'
+                       ORDER BY c2.id DESC LIMIT 1) AS latest_remote_payload
+                 FROM sync_conflicts c
+                WHERE c.status='OPEN'
+                  AND c.table_name IN ('invoice_workbook','invoice_header','invoice_detail','invoice_payment','invoice_resi')
+                  AND COALESCE(c.event_key,'') NOT LIKE 'PUSH-CONFLICT:%'
+                GROUP BY c.table_name, c.record_key
+                ORDER BY c.table_name, c.record_key"""
+        ).fetchall()
+        resolved = 0
+        for table_name, record_key, raw_payload in rows:
+            if not raw_payload:
+                continue
+            try:
+                remote_payload = json.loads(raw_payload)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            resolved += _resolve_matching_invoice_pull_conflicts(
+                conn, str(table_name), str(record_key), remote_payload
+            )
+        conn.commit()
+        return resolved
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
 def _has_unresolved_conflict(conn, table_name: str, record_key: str) -> bool:
     row = conn.execute(
         """
@@ -4475,6 +4605,27 @@ def pull_server_changes(limit: int = BATCH_SIZE) -> int:
                 _manifest_local_key_by_id(conn, payload)
                 if table_name == "manifest" else ""
             )
+            # Konflik PULL Invoice lama bersifat self-locking: setiap event baru
+            # akan kembali ditolak selama record OPEN masih ada. Tutup hanya
+            # konflik PULL lama ketika tidak ada outbox lokal tertunda dan row
+            # bisnis lokal identik dengan payload server terbaru. Konflik PUSH
+            # tetap dibiarkan untuk rekonsiliasi manual.
+            if table_name in _INVOICE_SYNC_TABLES and operation != "DELETE" and not payload.get("deleted_at"):
+                try:
+                    resolved_invoice_conflicts = _resolve_matching_invoice_pull_conflicts(
+                        conn, table_name, record_key, payload
+                    )
+                    if resolved_invoice_conflicts:
+                        logger.info(
+                            "[SYNC] Menutup %s konflik PULL Invoice lama untuk %s/%s; "
+                            "data bisnis lokal sama dengan snapshot server terbaru.",
+                            resolved_invoice_conflicts, table_name, record_key,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "[SYNC] Rekonsiliasi konflik PULL Invoice %s/%s ditunda: %s",
+                        table_name, record_key, exc,
+                    )
             # numbering_counters tidak memakai strategi konflik umum. Sequence
             # digabung secara monotonic (MAX), jadi snapshot server tetap aman
             # diterapkan walau ada event counter lokal yang masih pending.
@@ -5993,6 +6144,18 @@ def sync_once(cancel_event=None) -> Dict[str, int]:
             raise RuntimeError(
                 f"legacy_outbox_preflight: {type(exc).__name__}: {exc}"
             ) from exc
+
+        _check_sync_cancelled(cancel_event)
+        try:
+            reconciled_invoice_conflicts = _resolve_reconciled_invoice_pull_conflicts_from_history()
+            if reconciled_invoice_conflicts:
+                logger.info(
+                    "[SYNC] Menutup %s konflik PULL Invoice lama setelah data bisnis lokal cocok dengan remote_payload terbaru.",
+                    reconciled_invoice_conflicts,
+                )
+        except Exception as exc:
+            # Rekonsiliasi hanya pemulihan tambahan; bila gagal, lanjutkan siklus sync.
+            logger.warning("[SYNC] Rekonsiliasi konflik PULL Invoice ditunda: %s", exc)
 
         _check_sync_cancelled(cancel_event)
         bootstrap = initial_sync()

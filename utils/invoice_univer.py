@@ -1114,12 +1114,6 @@ class InvoiceSheetContainer(QWidget):
         active_sheet_changed = bool(data.get("activeSheetChanged"))
         activation_notified = False
 
-        # A native '+' sheet can first arrive as a one-column placeholder.
-        # Do not discard that event entirely: doing so leaves the Python form
-        # pointing at the previous saved invoice (e.g. 0004) while Univer is
-        # already showing the new blank sheet. That stale state then makes
-        # Ambil Resi treat the new sheet as the old invoice and can trigger the
-        # amount-column protection against the placeholder schema.
         if self._is_transient_blank_sheet_payload(data):
             sheet_id = str(data.get("sheetId") or "")
             sheet_name = str(data.get("sheetName") or "Sheet")
@@ -1139,19 +1133,12 @@ class InvoiceSheetContainer(QWidget):
             callback = getattr(self._owner, "_on_workbook_sheet_activated", None)
             if callable(callback):
                 try:
-                    # Empty columns tells the owner to retain the currently
-                    # selected template instead of adopting Univer's temporary
-                    # custom_* / KOLOM 1 placeholder as a real schema.
                     callback(sheet_id, sheet_name, sheet_meta, [])
                     activation_notified = True
                 except Exception as exc:
                     self._on_web_error(f"Gagal mengganti invoice sheet aktif: {exc}")
                     return
 
-            # Apply an empty row set using the real active template. This clears
-            # stale rows from the previously selected invoice in the hidden Qt
-            # model and ensures subsequent Ambil Resi fills this new sheet
-            # instead of creating another sheet based on stale invoice state.
             template = getattr(self._owner, "active_template", {})
             template_columns = template.get("columns") if isinstance(template, dict) else None
             amount_key = str(template.get("amount_key") or "amount") if isinstance(template, dict) else "amount"
@@ -1374,7 +1361,26 @@ class InvoiceSheetContainer(QWidget):
             self._suppress_model_refresh = False
             self._applying_web_snapshot = False
 
-        if not active_sheet_changed:
+        owner_dirty_checker = getattr(
+            self._owner, "_univer_snapshot_should_mark_dirty", None
+        )
+        should_mark_dirty = True
+        if callable(owner_dirty_checker):
+            try:
+                should_mark_dirty = bool(
+                    owner_dirty_checker(data, active_sheet_changed=active_sheet_changed)
+                )
+            except Exception as exc:
+                print(
+                    "[INVOICE-UNIVER] Snapshot dirty check failed; "
+                    f"falling back to dirty: {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+                should_mark_dirty = True
+
+        active_sheet_meta = data.get("sheetMeta") if isinstance(data.get("sheetMeta"), dict) else {}
+        is_new_sheet_activation = bool(active_sheet_changed and active_sheet_meta.get("is_new_sheet"))
+        if should_mark_dirty and not is_new_sheet_activation:
             self._model.sheetEdited.emit()
         if inserted_blank_row:
             self.refresh_univer()
