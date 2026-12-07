@@ -169,6 +169,10 @@ def _parse_invoice_number(value, data_type):
     text = str(value or "").strip()
     if text in {"", "-"}:
         return Decimal(0)
+    # A trailing decimal separator with no digits is a transient zero-style
+    # placeholder (for example "0,") in legacy Koli/measurement cells.
+    if data_type == "decimal" and re.fullmatch(r"[+-]?0+[,.]0*", text):
+        return Decimal(0)
     if data_type == "currency":
         text = re.sub(r"^Rp\s*", "", text, flags=re.IGNORECASE)
     if data_type in {"currency", "integer"}:
@@ -207,10 +211,18 @@ def _subtotal_resi_untuk_invoice(data):
 
 
 def _format_nilai_desimal_invoice(value):
-    """Format nilai numerik Resi dengan konvensi angka Indonesia."""
-    text = str(value if value is not None else "0").strip() or "0"
+    """Format ukuran Resi; nilai kosong/nol placeholder tetap ditampilkan kosong."""
+    text = str(value if value is not None else "").strip()
+    if text in {"", "-"} or re.fullmatch(r"[+-]?0+[,.]0*", text):
+        return ""
     try:
-        return format_decimal_indonesia(_parse_invoice_number(text, "decimal"))
+        number = _parse_invoice_number(text, "decimal")
+        # Data Resi lama memakai COALESCE(..., 0) sehingga kolom yang belum
+        # diisi dapat tiba sebagai angka nol. Untuk Koli/Berat/Kubik, nol ini
+        # adalah placeholder kosong, bukan nilai yang perlu dicetak.
+        if number == 0:
+            return ""
+        return format_decimal_indonesia(number)
     except (TypeError, ValueError):
         # Jangan membuat seluruh Billing Queue gagal dimuat karena satu nilai
         # historis yang tidak valid; tampilkan nilai aslinya untuk pemeriksaan.
@@ -220,10 +232,17 @@ def _format_nilai_desimal_invoice(value):
 def _normalisasi_nilai_invoice(value, column):
     text = str(value if value is not None else "").strip()
     data_type = column.get("type", "text")
+    measurement_key = str(column.get("key", "")).strip().lower() in {
+        "package", "quantity", "weight", "volume",
+    }
+    if measurement_key and re.fullmatch(r"[+-]?0+(?:[,.]0*)?", text):
+        return ""
     if data_type in {"integer", "decimal", "currency"}:
         number = _parse_invoice_number(text, data_type)
         if text in {"", "-"}:
             return text
+        if measurement_key and number == 0:
+            return ""
         if data_type == "currency":
             return format_ke_rupiah(int(number))
         if data_type == "integer":
@@ -249,6 +268,75 @@ class InvoiceCellValidator(QValidator):
             pattern = r"(?:[Rr](?:[Pp])?\s*)?[0-9.,\- ]*"
         state = self.State.Acceptable if re.fullmatch(pattern, text) else self.State.Invalid
         return state, text, pos
+
+
+class InvoiceHistoryAccountingDelegate(QStyledItemDelegate):
+    """Render Rp at the left and the amount at the right in history cells.
+
+    The underlying QTableWidgetItem text remains unchanged ("Rp 1.250.000")
+    so existing search/filter behavior continues to work.
+    """
+
+    def paint(self, painter, option, index):
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
+        if not text.upper().startswith("RP"):
+            super().paint(painter, option, index)
+            return
+
+        amount_text = text[2:].strip()
+        style_option = QStyleOptionViewItem(option)
+        self.initStyleOption(style_option, index)
+        style_option.text = ""
+
+        style = (
+            style_option.widget.style()
+            if style_option.widget is not None
+            else QApplication.style()
+        )
+
+        painter.save()
+        try:
+            # Keep the native table background, alternating color, selection,
+            # focus frame, and hover rendering supplied by the active Qt style.
+            style.drawControl(
+                QStyle.ControlElement.CE_ItemViewItem,
+                style_option,
+                painter,
+                style_option.widget,
+            )
+
+            selected = bool(
+                style_option.state & QStyle.StateFlag.State_Selected
+            )
+            text_role = (
+                QPalette.ColorRole.HighlightedText
+                if selected
+                else QPalette.ColorRole.Text
+            )
+            painter.setPen(style_option.palette.color(text_role))
+            painter.setFont(style_option.font)
+
+            content_rect = option.rect.adjusted(8, 0, -8, 0)
+            currency_width = max(
+                20,
+                painter.fontMetrics().horizontalAdvance("Rp") + 3,
+            )
+            painter.drawText(
+                content_rect.left(),
+                content_rect.top(),
+                currency_width,
+                content_rect.height(),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                "Rp",
+            )
+            amount_rect = content_rect.adjusted(currency_width + 5, 0, 0, 0)
+            painter.drawText(
+                amount_rect,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                amount_text,
+            )
+        finally:
+            painter.restore()
 
 
 class InvoiceItemDelegate(QStyledItemDelegate):
@@ -1290,6 +1378,17 @@ class TabInvoice(QWidget):
             self._tampilkan_context_menu_histori_invoice,
         )
         self.tabel_histori_invoice.setAlternatingRowColors(True)
+        self._history_accounting_delegate = InvoiceHistoryAccountingDelegate(
+            self.tabel_histori_invoice,
+        )
+        self.tabel_histori_invoice.setItemDelegateForColumn(
+            self.KOL_HISTORI_TOTAL,
+            self._history_accounting_delegate,
+        )
+        self.tabel_histori_invoice.setItemDelegateForColumn(
+            self.KOL_HISTORI_SISA,
+            self._history_accounting_delegate,
+        )
         header = self.tabel_histori_invoice.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setStretchLastSection(True)
@@ -2588,7 +2687,9 @@ class TabInvoice(QWidget):
     @staticmethod
     def _row_invoice_dari_resi(nomor, data):
         subtotal = _subtotal_resi_untuk_invoice(data)
-        koli = str(data.get("koli", "0")).strip()
+        koli = _format_nilai_desimal_invoice(data.get("koli"))
+        berat = _format_nilai_desimal_invoice(data.get("berat"))
+        kubik = _format_nilai_desimal_invoice(data.get("kubik"))
         return {
             "no": str(nomor),
             "resi": str(data.get("no_resi", "")).strip().upper(),
@@ -2596,8 +2697,8 @@ class TabInvoice(QWidget):
             "description": str(data.get("nama_barang", "")).strip().upper(),
             "package": koli,
             "quantity": koli,
-            "weight": str(data.get("berat", "0")).strip(),
-            "volume": str(data.get("kubik", "0")).strip(),
+            "weight": berat,
+            "volume": kubik,
             # Nominal yang sudah tercatat dibawa ke Invoice; bila kosong, input dilakukan di Invoice.
             "amount": "" if subtotal is None else str(subtotal),
             "__source_resi__": {
@@ -3443,7 +3544,15 @@ class TabInvoice(QWidget):
             return None
         return no_invoice, header_data, items
 
-    def _validasi_data_invoice(self, untuk_simpan=False):
+    def _validasi_data_invoice(self, untuk_simpan=False, *, normalisasi=None):
+        """Validasi invoice; preview/cetak bersifat read-only terhadap isi tabel.
+
+        Saat menyimpan, normalisasi tetap dijalankan seperti alur lama. Saat
+        preview/cetak, nilai hanya diperiksa sehingga membuka Print Preview
+        tidak bisa mengubah format sel dan menandai Workbook sebagai dirty.
+        """
+        if normalisasi is None:
+            normalisasi = bool(untuk_simpan)
         if self._invoice_lunas_locked and untuk_simpan:
             QMessageBox.warning(
                 self,
@@ -3454,7 +3563,13 @@ class TabInvoice(QWidget):
         tabel = self.tabel_item_invoice
         editor = QApplication.focusWidget()
         if isinstance(editor, QLineEdit) and tabel.isAncestorOf(editor):
-            tabel.commitData(editor)
+            # Printing an untouched active cell is read-only. Commit only when
+            # the editor actually differs from the current item; otherwise some
+            # delegates can emit itemChanged for a no-op commit and mark the
+            # workbook dirty merely because Print was clicked.
+            current_item = tabel.currentItem()
+            if current_item is None or editor.text() != current_item.text():
+                tabel.commitData(editor)
 
         if untuk_simpan and not self.txt_client.text().strip():
             QMessageBox.warning(self, "Peringatan", "Nama client / Bill To tidak boleh kosong.")
@@ -3487,14 +3602,15 @@ class TabInvoice(QWidget):
                     return False
                 pending.append((item, value))
 
-        changed = False
-        with blokir_signal_sementara(tabel):
-            for item, value in pending:
-                if item.text() != value:
-                    item.setText(value)
-                    changed = True
-        if changed:
-            self._mark_dirty()
+        if normalisasi:
+            changed = False
+            with blokir_signal_sementara(tabel):
+                for item, value in pending:
+                    if item.text() != value:
+                        item.setText(value)
+                        changed = True
+            if changed:
+                self._mark_dirty()
         self.hitung_ulang_total_tagihan()
         return True
 
@@ -4714,6 +4830,10 @@ class TabInvoice(QWidget):
             item = buat_tabel_item(text=str(value), editable=False)
             item.setFont(tabel.font())
             item.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+            if column in (self.KOL_HISTORI_TOTAL, self.KOL_HISTORI_SISA):
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                )
             if column == self.KOL_HISTORI_NO_WORKBOOK:
                 item.setData(Qt.ItemDataRole.UserRole, workbook_id)
             tabel.setItem(row, column, item)
@@ -5537,6 +5657,10 @@ class TabInvoice(QWidget):
                 key = column["key"]
                 value = row_data.get(key, "")
                 data_type = column.get("type", "text")
+                is_accounting_column = (
+                    data_type == "currency"
+                    and bool(re.match(r"^(ONGKIR|TARIF)\b", str(column.get("title", "")).strip(), re.IGNORECASE))
+                )
                 if data_type == "currency":
                     cls = "num"
                 elif data_type in {"integer", "decimal"} or key in center_keys:
@@ -5546,7 +5670,16 @@ class TabInvoice(QWidget):
                 if data_type == "currency" and value:
                     parsed = int(_parse_invoice_number(value, "currency"))
                     value = format_ke_rupiah(parsed) if parsed else value
-                cells.append(f'<td class="{cls}">{self._esc(value)}</td>')
+                if is_accounting_column and value:
+                    amount_text = re.sub(r"^Rp\s*", "", str(value).strip(), flags=re.IGNORECASE)
+                    cells.append(
+                        '<td class="accounting"><div class="accounting-cell">'
+                        f'<span class="accounting-currency">Rp</span>'
+                        f'<span class="accounting-amount">{self._esc(amount_text)}</span>'
+                        '</div></td>'
+                    )
+                else:
+                    cells.append(f'<td class="{cls}">{self._esc(value)}</td>')
             body_lines.append("<tr>" + "".join(cells) + "</tr>")
 
         if not body_lines:
@@ -5606,6 +5739,10 @@ class TabInvoice(QWidget):
         .items th {{ border: 1px solid #000; background: transparent; padding: 2px 3px; text-align: center; vertical-align: middle; font-size: 7.5pt; line-height: 1.1; font-weight: bold; }}
         .items td {{ border: 1px solid #000; padding: 2px 3px; vertical-align: top; font-size: 8pt; line-height: 1.15; font-weight: normal; word-wrap: break-word; }}
         .items .num {{ text-align: right; white-space: nowrap; }}
+        .items .accounting {{ text-align: initial; white-space: nowrap; }}
+        .items .accounting-cell {{ display: flex; align-items: center; justify-content: space-between; gap: 3px; white-space: nowrap; }}
+        .items .accounting-currency {{ text-align: left; }}
+        .items .accounting-amount {{ text-align: right; margin-left: auto; }}
         .items .center {{ text-align: center; white-space: nowrap; }}
         .items .empty {{ text-align: center; color: #777; padding: 10px; }}
 
@@ -5637,6 +5774,17 @@ class TabInvoice(QWidget):
         payment = context["payment"]
         payment_html = self._esc(payment).replace("\n", "<br>") if payment else "-"
         style_html = self._style_html_invoice(self._font_family_css())
+        if self._kelas_pajak_invoice(tax_name) == "NONPAJAK":
+            totals_rows_html = (
+                '<tr><td class="label grand">TOTAL</td>'
+                f'<td class="value grand">Rp {format_ke_rupiah(self.total_invoice_aktif)}</td></tr>'
+            )
+        else:
+            totals_rows_html = (
+                f'<tr><td class="label">SUB TOTAL</td><td class="value">Rp {format_ke_rupiah(subtotal)}</td></tr>'
+                f'<tr><td class="label">{self._esc(tax_name)}</td><td class="value">Rp {format_ke_rupiah(tax_value)}</td></tr>'
+                f'<tr><td class="label grand">TOTAL</td><td class="value grand">Rp {format_ke_rupiah(self.total_invoice_aktif)}</td></tr>'
+            )
         return f"""
     <!DOCTYPE html>
     <html>
@@ -5652,9 +5800,7 @@ class TabInvoice(QWidget):
     <table class="bottom"><tr>
     <td class="payment"><b>PAYMENT INFO</b><br>{payment_html}</td>
     <td class="total-container"><table class="totals">
-    <tr><td class="label">SUB TOTAL</td><td class="value">Rp {format_ke_rupiah(subtotal)}</td></tr>
-    <tr><td class="label">{self._esc(tax_name)}</td><td class="value">Rp {format_ke_rupiah(tax_value)}</td></tr>
-    <tr><td class="label grand">TOTAL</td><td class="value grand">Rp {format_ke_rupiah(self.total_invoice_aktif)}</td></tr>
+    {totals_rows_html}
     </table></td>
     </tr></table>
     <div class="signature">{context["tempat_tanggal"]}<div class="space"></div><div class="name">{self._esc(context["signer"])}</div></div>

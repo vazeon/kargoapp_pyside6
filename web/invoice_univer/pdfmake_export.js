@@ -83,19 +83,52 @@ function displayCellValue(cell, style) {
   const formatter = new Intl.NumberFormat('id-ID', {
     maximumFractionDigits: /0\.0+/.test(pattern) ? 2 : 0,
   })
+  if (isAccountingNumberPattern(pattern)) return `Rp ${formatAccountingAmount(value, pattern)}`
   if (/\bRp\b|\\"Rp\\"/i.test(pattern)) return `Rp ${formatter.format(value)}`
   if (pattern.includes('%')) return `${formatter.format(value * 100)}%`
   if (pattern.includes('#,##0') || pattern.includes('0')) return formatter.format(value)
   return String(value)
 }
 
+function isAccountingNumberPattern(pattern) {
+  const format = String(pattern || '')
+  return /\[Red\]/i.test(format) && /_\)/.test(format) && /\bRp\b/i.test(format)
+}
+
+function formatAccountingAmount(value, pattern) {
+  const formatter = new Intl.NumberFormat('id-ID', {
+    maximumFractionDigits: /0\.0+/.test(pattern) ? 2 : 0,
+  })
+  const amount = formatter.format(Math.abs(value))
+  return value < 0 ? `(${amount})` : amount
+}
+
+function makeAccountingAmountColumns(amountText) {
+  return {
+    columns: [
+      { text: 'Rp', width: 'auto', alignment: 'left', noWrap: true },
+      { text: String(amountText ?? '0'), width: '*', alignment: 'right', noWrap: true },
+    ],
+    columnGap: 2,
+  }
+}
+
 function convertCell(cell, styles, gridlines, scaleFactor, rowHeightPx) {
   const style = resolveStyle(cell?.s, styles)
   const text = displayCellValue(cell, style)
+  const accountingPattern = String(style?.n?.pattern || '')
+  const accountingCurrency = typeof cell?.v === 'number'
+    && Number.isFinite(cell.v)
+    && isAccountingNumberPattern(accountingPattern)
+  const accountingAmount = accountingCurrency
+    ? formatAccountingAmount(cell.v, String(style?.n?.pattern || ''))
+    : ''
   const fontSize = Math.max(4, asNumber(style.fs, DEFAULT_FONT_SIZE) * scaleFactor)
   const verticalPadding = Math.max(1, ((asNumber(rowHeightPx, 22) * PT_PER_PX) - fontSize * 1.35) / 2)
   const output = {
-    text: text || ' ',
+    ...(accountingCurrency
+      ? makeAccountingAmountColumns(accountingAmount)
+      : { text: text || ' ' }),
     font: 'Roboto',
     fontSize,
     margin: [2 * scaleFactor, verticalPadding * scaleFactor, 2 * scaleFactor, verticalPadding * scaleFactor],
@@ -107,7 +140,7 @@ function convertCell(cell, styles, gridlines, scaleFactor, rowHeightPx) {
   if (style.ul?.s) output.decoration = 'underline'
   if (style.st?.s) output.decoration = 'lineThrough'
 
-  const color = getColor(style.cl)
+  const color = accountingCurrency && cell.v < 0 ? '#FF0000' : getColor(style.cl)
   const fill = getColor(style.bg)
   if (color) output.color = color
   if (fill) output.fillColor = fill
@@ -397,6 +430,23 @@ function makeInvoiceFooterContent(invoiceData) {
     })
   }
 
+  const isNonTax = String(invoiceData.tax_name || '').trim().toUpperCase() === 'NONPAJAK'
+  const totalRow = [
+    { text: 'TOTAL', bold: true, alignment: 'right', fontSize: 9.5, margin: [3, 3, 3, 3] },
+    { text: String(invoiceData.total_text || 'Rp 0'), bold: true, alignment: 'right', fontSize: 9.5, margin: [3, 3, 3, 3] },
+  ]
+  const totalsBody = isNonTax ? [totalRow] : [
+    [
+      { text: 'SUB TOTAL', bold: true, alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
+      { text: String(invoiceData.subtotal_text || 'Rp 0'), alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
+    ],
+    [
+      { text: String(invoiceData.tax_name || 'PAJAK'), bold: true, alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
+      { text: String(invoiceData.tax_text || 'Rp 0'), alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
+    ],
+    totalRow,
+  ]
+
   return [
     {
       columns: [
@@ -405,20 +455,7 @@ function makeInvoiceFooterContent(invoiceData) {
           width: '35%',
           table: {
             widths: ['*', 'auto'],
-            body: [
-              [
-                { text: 'SUB TOTAL', bold: true, alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
-                { text: String(invoiceData.subtotal_text || 'Rp 0'), alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
-              ],
-              [
-                { text: String(invoiceData.tax_name || 'PAJAK'), bold: true, alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
-                { text: String(invoiceData.tax_text || 'Rp 0'), alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
-              ],
-              [
-                { text: 'TOTAL', bold: true, alignment: 'right', fontSize: 9.5, margin: [3, 3, 3, 3] },
-                { text: String(invoiceData.total_text || 'Rp 0'), bold: true, alignment: 'right', fontSize: 9.5, margin: [3, 3, 3, 3] },
-              ],
-            ],
+            body: totalsBody,
           },
           layout: {
             hLineWidth: () => 0.6,
@@ -685,7 +722,13 @@ function buildInvoiceLayout(workbookSnapshot, pageSetup = {}, invoiceData = null
       const cell = sheet.cellData?.[sourceRow]?.[sourceColumn] || null
       const effectiveStyle = composeCellStyle(workbookSnapshot, sheet, sourceRow, sourceColumn, cell)
       const heightPx = (rowHeights[outputRow] || 17) / PT_PER_PX
-      const converted = convertCell(cell ? { ...cell, s: effectiveStyle } : { s: effectiveStyle }, styles, gridlines, scaleFactor, heightPx)
+      const converted = convertCell(
+        cell ? { ...cell, s: effectiveStyle } : { s: effectiveStyle },
+        styles,
+        gridlines,
+        scaleFactor,
+        heightPx,
+      )
       const merge = mergeLookup.starts.get(position)
       if (merge) {
         if (merge.colSpan > 1) converted.colSpan = merge.colSpan

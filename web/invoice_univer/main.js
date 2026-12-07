@@ -60,6 +60,7 @@ let previousActiveSheetId = ''
 let bridge = null
 let locked = false
 let programmaticChange = false
+let applyingMeasurementVisibility = false
 let snapshotTimer = null
 let eventDisposables = []
 let lastColumnKeys = []
@@ -468,18 +469,263 @@ function cellDataValue(cell, type) {
   return value
 }
 
+const ACCOUNTING_CURRENCY_FORMAT = '"Rp"#,##0_);[Red]("Rp"#,##0)'
+const STANDARD_CURRENCY_FORMAT = '"Rp" #,##0'
+
+function isAccountingCurrencyColumn(column) {
+  if (String(column?.type ?? column?.kargoType ?? '').toLowerCase() !== 'currency') {
+    return false
+  }
+  const title = String(column?.title ?? column?.kargoTitle ?? '').trim()
+  return /^(ONGKIR|TARIF)\b/i.test(title)
+}
+
+function getInvoiceCurrencyFormat(column) {
+  return isAccountingCurrencyColumn(column)
+    ? ACCOUNTING_CURRENCY_FORMAT
+    : STANDARD_CURRENCY_FORMAT
+}
+
+function applyAccountingFormatToSheet(sheet) {
+  if (!sheet) return
+  const snapshot = sheet.getSheet?.().getSnapshot?.() || {}
+  const rowCount = Math.max(2, Number(snapshot.rowCount || MIN_SHEET_ROWS))
+  const columnCount = Math.max(0, Number(snapshot.columnCount || 0))
+
+  for (let column = 0; column < columnCount; column += 1) {
+    const metadata = sheet.getColumnCustomMetadata?.(column) || {}
+    const header = snapshot.cellData?.[0]?.[column]?.v
+    const descriptor = {
+      type: metadata.kargoType,
+      title: header ?? metadata.kargoTitle,
+    }
+    const accounting = isAccountingCurrencyColumn(descriptor)
+    if (metadata.kargoAccounting !== accounting) {
+      sheet.setColumnCustomMetadata?.(column, {
+        ...metadata,
+        kargoAccounting: accounting,
+      })
+    }
+    if (!accounting) continue
+    sheet.getRange(
+      `${columnName(column)}2:${columnName(column)}${rowCount}`,
+    ).setNumberFormat(ACCOUNTING_CURRENCY_FORMAT)
+  }
+}
+
+const MEASUREMENT_COLUMN_KEYS = new Set(['package', 'quantity', 'weight', 'volume'])
+const MEASUREMENT_ZERO_HIDDEN_INTEGER_FORMAT = '#,##0;-#,##0;;@'
+const MEASUREMENT_ZERO_HIDDEN_DECIMAL_FORMAT = '#,##0.##;-#,##0.##;;@'
+
+function isMeasurementColumnKey(value) {
+  return MEASUREMENT_COLUMN_KEYS.has(String(value || '').trim().toLowerCase())
+}
+
+function measurementNumberFormat(key, type) {
+  if (!isMeasurementColumnKey(key)) return ''
+  if (type === 'integer') return MEASUREMENT_ZERO_HIDDEN_INTEGER_FORMAT
+  // Some templates intentionally keep BERAT/QTY as text. Applying a numeric
+  // zero section still protects numeric/formula values without altering text.
+  return MEASUREMENT_ZERO_HIDDEN_DECIMAL_FORMAT
+}
+
+function applyMeasurementNumberFormatsToSheet(sheet) {
+  if (!sheet) return
+  const snapshot = sheet.getSheet?.().getSnapshot?.() || {}
+  const rowCount = Math.max(2, Number(snapshot.rowCount || MIN_SHEET_ROWS))
+  const columnCount = Math.max(0, Number(snapshot.columnCount || 0))
+  for (let column = 0; column < columnCount; column += 1) {
+    const metadata = sheet.getColumnCustomMetadata?.(column) || {}
+    const pattern = measurementNumberFormat(metadata.kargoKey, metadata.kargoType)
+    if (!pattern) continue
+    sheet.getRange(`${columnName(column)}2:${columnName(column)}${rowCount}`).setNumberFormat(pattern)
+  }
+}
+
+function isZeroMeasurementPlaceholder(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return false
+  if (typeof value === 'number') return Number.isFinite(value) && Math.abs(value) <= 1e-9
+  const parsed = parseNumber(value, 'decimal')
+  return typeof parsed === 'number' && Number.isFinite(parsed) && Math.abs(parsed) <= 1e-9
+}
+
+function normalizeMeasurementZeroPlaceholders(workbookSnapshot) {
+  const sheets = workbookSnapshot?.sheets
+  if (!sheets || typeof sheets !== 'object') return workbookSnapshot
+
+  for (const sheet of Object.values(sheets)) {
+    const measurementColumns = Object.entries(sheet?.columnData || {})
+      .filter(([, info]) => isMeasurementColumnKey(info?.custom?.kargoKey))
+      .map(([column]) => Number(column))
+      .filter((column) => Number.isInteger(column) && column >= 0)
+    if (!measurementColumns.length) continue
+
+    for (const rowCells of Object.values(sheet.cellData || {})) {
+      for (const column of measurementColumns) {
+        const cell = rowCells?.[column]
+        if (!cell || String(cell.f || '').trim() || cell.p) continue
+        if (isZeroMeasurementPlaceholder(cell.v)) cell.v = ''
+      }
+    }
+  }
+  return workbookSnapshot
+}
+
+function applyMeasurementColumnVisibilityToSnapshot(workbookSnapshot, sheetId = '') {
+  const activeSheetId = String(
+    sheetId
+      || workbookSnapshot?.custom?.kargoActiveSheetId
+      || workbookSnapshot?.sheetOrder?.[0]
+      || '',
+  )
+  const sheet = workbookSnapshot?.sheets?.[activeSheetId]
+  if (!sheet) return false
+
+  const columnEntries = Object.entries(sheet.columnData || {})
+  let weightColumn = -1
+  let volumeColumn = -1
+  for (const [columnKey, info] of columnEntries) {
+    const column = Number(columnKey)
+    const key = String(info?.custom?.kargoKey || '').trim().toLowerCase()
+    if (key === 'weight') weightColumn = column
+    else if (key === 'volume') volumeColumn = column
+  }
+  if (weightColumn < 0 || volumeColumn < 0) return false
+
+  let hasWeight = false
+  let hasVolume = false
+  const rowCount = Math.max(1, Number(sheet.rowCount || 1))
+  for (let row = 1; row < rowCount && !(hasWeight && hasVolume); row += 1) {
+    const cells = sheet.cellData?.[row] || {}
+    if (!hasWeight) hasWeight = hasMeasurementValue(cells[weightColumn]?.v)
+    if (!hasVolume) hasVolume = hasMeasurementValue(cells[volumeColumn]?.v)
+  }
+
+  // Mirror the editor's established rule without mutating the live workbook:
+  // hide only the unused counterpart; keep both columns visible for a blank draft.
+  const hideWeight = hasVolume && !hasWeight
+  const hideVolume = hasWeight && !hasVolume
+  for (const [column, shouldHide] of [[weightColumn, hideWeight], [volumeColumn, hideVolume]]) {
+    const info = sheet.columnData[column] || {}
+    if (shouldHide) info.hd = 1
+    else if (Number(info.hd) === 1) delete info.hd
+    sheet.columnData[column] = info
+  }
+  return true
+}
+
+function applyMeasurementColumnVisibilityToAllSnapshots(workbookSnapshot) {
+  const sheets = workbookSnapshot?.sheets
+  if (!sheets || typeof sheets !== 'object') return workbookSnapshot
+  for (const sheetId of Object.keys(sheets)) {
+    applyMeasurementColumnVisibilityToSnapshot(workbookSnapshot, sheetId)
+  }
+  return workbookSnapshot
+}
+
+function hasMeasurementValue(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return false
+  if (typeof value === 'number') return Number.isFinite(value) && Math.abs(value) > 1e-9
+  const parsed = parseNumber(value, 'decimal')
+  if (typeof parsed === 'number') return Number.isFinite(parsed) && Math.abs(parsed) > 1e-9
+  const text = String(value).trim()
+  return !['-', '—', '–'].includes(text)
+}
+
+function applyMeasurementColumnVisibility(sheet = worksheet) {
+  if (!sheet || typeof sheet.getSheet !== 'function') return false
+  try {
+    const snapshot = sheet.getSheet()?.getSnapshot?.() || {}
+    const columnCount = Math.max(0, Number(snapshot.columnCount || 0))
+    let weightColumn = -1
+    let volumeColumn = -1
+
+    for (let column = 0; column < columnCount; column += 1) {
+      const metadata = sheet.getColumnCustomMetadata?.(column) || {}
+      const key = String(metadata.kargoKey || '').trim().toLowerCase()
+      if (key === 'weight') weightColumn = column
+      else if (key === 'volume') volumeColumn = column
+    }
+    // Only the Standard-style templates containing both measurements need
+    // this automatic one-column presentation rule.
+    if (weightColumn < 0 || volumeColumn < 0) return false
+
+    let hasWeight = false
+    let hasVolume = false
+    const rowCount = Math.max(1, Number(snapshot.rowCount || 1))
+    for (let row = 1; row < rowCount && !(hasWeight && hasVolume); row += 1) {
+      const cells = snapshot.cellData?.[row] || {}
+      if (!hasWeight) hasWeight = hasMeasurementValue(cells[weightColumn]?.v)
+      if (!hasVolume) hasVolume = hasMeasurementValue(cells[volumeColumn]?.v)
+    }
+
+    // Hide only a completely unused measurement column. If both columns have
+    // values, keep both visible rather than concealing entered information.
+    // An empty draft keeps both columns visible so the user can start either way.
+    const hideWeight = hasVolume && !hasWeight
+    const hideVolume = hasWeight && !hasVolume
+    const isHidden = (column) => Number(snapshot.columnData?.[column]?.hd) === 1
+    const previousProgrammaticState = programmaticChange
+    const previousLockedState = locked
+    const previousApplyingState = applyingMeasurementVisibility
+    programmaticChange = true
+    applyingMeasurementVisibility = true
+    if (previousLockedState) {
+      locked = false
+      document.body.classList.remove('kargo-locked')
+    }
+    try {
+      if (hideWeight && !isHidden(weightColumn)) sheet.hideColumns(weightColumn, 1)
+      else if (!hideWeight && isHidden(weightColumn)) sheet.showColumns(weightColumn, 1)
+
+      if (hideVolume && !isHidden(volumeColumn)) sheet.hideColumns(volumeColumn, 1)
+      else if (!hideVolume && isHidden(volumeColumn)) sheet.showColumns(volumeColumn, 1)
+    } finally {
+      programmaticChange = previousProgrammaticState
+      applyingMeasurementVisibility = previousApplyingState
+      locked = previousLockedState
+      document.body.classList.toggle('kargo-locked', locked)
+    }
+    return true
+  } catch (error) {
+    console.warn('[Kargo] Could not auto-adjust Weight/Volume columns:', error)
+    return false
+  }
+}
+
+let measurementVisibilityFrame = 0
+function scheduleMeasurementColumnVisibility(sheet = worksheet) {
+  if (measurementVisibilityFrame) window.cancelAnimationFrame(measurementVisibilityFrame)
+  measurementVisibilityFrame = window.requestAnimationFrame(() => {
+    measurementVisibilityFrame = 0
+    applyMeasurementColumnVisibility(sheet)
+  })
+}
+
 function setCellValue(sheet, row, column, value, type, formula = '') {
   const address = `${columnName(column)}${row + 1}`
   const range = sheet.getRange(address)
   if (formula) {
     range.setFormula(formula)
   } else {
-    const parsed = parseNumber(value, type)
+    const metadata = sheet.getColumnCustomMetadata?.(column) || {}
+    const normalizedValue = isMeasurementColumnKey(metadata.kargoKey)
+      && isZeroMeasurementPlaceholder(value) ? '' : value
+    const parsed = parseNumber(normalizedValue, type)
     range.setValue(parsed)
   }
-  if (type === 'currency') range.setNumberFormat('"Rp" #,##0')
-  else if (type === 'decimal') range.setNumberFormat('#,##0.##')
-  else if (type === 'integer') range.setNumberFormat('#,##0')
+  if (type === 'currency') {
+    const metadata = sheet.getColumnCustomMetadata?.(column) || {}
+    const accounting = metadata.kargoAccounting === true
+      || isAccountingCurrencyColumn({ type, title: metadata.kargoTitle })
+    range.setNumberFormat(accounting ? ACCOUNTING_CURRENCY_FORMAT : STANDARD_CURRENCY_FORMAT)
+  } else {
+    const metadata = sheet.getColumnCustomMetadata?.(column) || {}
+    const measurementFormat = measurementNumberFormat(metadata.kargoKey, type)
+    if (measurementFormat) range.setNumberFormat(measurementFormat)
+    else if (type === 'decimal') range.setNumberFormat('#,##0.##')
+    else if (type === 'integer') range.setNumberFormat('#,##0')
+  }
 }
 
 function clearEvents() {
@@ -504,7 +750,10 @@ function registerEvents() {
           name === 'CommandExecuted'
           && String(params?.id || '').toLowerCase() === 'sheet.command.set-worksheet-activate'
         ) return
-        scheduleSnapshot()
+        if (!applyingMeasurementVisibility) scheduleSnapshot()
+        if (name === 'SheetValueChanged' && !programmaticChange) {
+          scheduleMeasurementColumnVisibility(worksheet)
+        }
         if (name === 'SheetZoomChanged') schedulePageBreakDraw()
       }))
     }
@@ -538,6 +787,7 @@ function registerEvents() {
       if (currentId && currentId !== nextId) previousActiveSheetId = currentId
       worksheet = nextSheet
       lastBridgeRows = []
+      scheduleMeasurementColumnVisibility(worksheet)
       const meta = sheetMetaFor(worksheet)
       locked = ['LUNAS', 'BATAL'].includes(String(meta.status || '').toUpperCase())
       document.body.classList.toggle('kargo-locked', locked)
@@ -784,8 +1034,21 @@ function buildBridgePayload() {
     const type = ['text', 'integer', 'decimal', 'currency', 'date'].includes(meta.kargoType) ? meta.kargoType : 'text'
     const width = Number(worksheet.getColumnWidth(column) || meta.kargoWidth || 110)
     columns.push({ key, title, type, width, stretch: Boolean(meta.kargoStretch) })
-    if (meta.kargoTitle !== title || meta.kargoType !== type || meta.kargoWidth !== width) {
-      worksheet.setColumnCustomMetadata(column, { ...meta, kargoKey: key, kargoTitle: title, kargoType: type, kargoWidth: width })
+    const accounting = isAccountingCurrencyColumn({ type, title })
+    if (
+      meta.kargoTitle !== title
+      || meta.kargoType !== type
+      || meta.kargoWidth !== width
+      || meta.kargoAccounting !== accounting
+    ) {
+      worksheet.setColumnCustomMetadata(column, {
+        ...meta,
+        kargoKey: key,
+        kargoTitle: title,
+        kargoType: type,
+        kargoWidth: width,
+        kargoAccounting: accounting,
+      })
     }
   }
   lastColumnKeys = columns.map((item) => item.key)
@@ -969,6 +1232,7 @@ function registerColumnMetadata(sheet, columns) {
       kargoType: String(column.type || 'text'),
       kargoWidth: Number(column.width || 110),
       kargoStretch: Boolean(column.stretch),
+      kargoAccounting: isAccountingCurrencyColumn(column),
     }
   })
   sheet.setColumnCustom(metadata)
@@ -1004,7 +1268,9 @@ function populateWorksheetFromModel(targetSheet, payload) {
     for (const row of rows) {
       matrix.push(columns.map((column) => {
         const cell = row.cells?.[column.key] || {}
-        return parseNumber(cell.value, column.type)
+        const value = isMeasurementColumnKey(column.key)
+          && isZeroMeasurementPlaceholder(cell.value) ? '' : cell.value
+        return parseNumber(value, column.type)
       }))
     }
     targetSheet.getRange(`A1:${columnName(modelColumnCount - 1)}${matrix.length}`).setValues(matrix)
@@ -1013,8 +1279,12 @@ function populateWorksheetFromModel(targetSheet, payload) {
     targetSheet.setFrozenRows(1)
     columns.forEach((column, index) => {
       targetSheet.setColumnWidth(index, Number(column.width || 110))
-      if (column.type === 'currency') {
-        targetSheet.getRange(`${columnName(index)}2:${columnName(index)}${rowCount}`).setNumberFormat('"Rp" #,##0')
+      const measurementFormat = measurementNumberFormat(column.key, column.type)
+      if (measurementFormat) {
+        targetSheet.getRange(`${columnName(index)}2:${columnName(index)}${rowCount}`).setNumberFormat(measurementFormat)
+      } else if (column.type === 'currency') {
+        const format = getInvoiceCurrencyFormat(column)
+        targetSheet.getRange(`${columnName(index)}2:${columnName(index)}${rowCount}`).setNumberFormat(format)
       } else if (column.type === 'decimal') {
         targetSheet.getRange(`${columnName(index)}2:${columnName(index)}${rowCount}`).setNumberFormat('#,##0.##')
       } else if (column.type === 'integer') {
@@ -1031,6 +1301,7 @@ function populateWorksheetFromModel(targetSheet, payload) {
         if (formula) targetSheet.getRange(`${columnName(columnIndex)}${rowIndex + 2}`).setFormula(formula)
       })
     })
+    applyMeasurementColumnVisibility(targetSheet)
     return true
   } catch (error) {
     console.error('[Kargo] Populate worksheet failed', error)
@@ -1203,6 +1474,7 @@ function syncWorkbookFromModel(payload) {
         worksheet.setRowCustomMetadata(rowIndex + 1, { ...current, ...desired })
       }
     })
+    applyMeasurementColumnVisibility(worksheet)
     lastModelPayload = cloneJson(payload)
     locked = Boolean(payload.locked)
     if (locked) document.body.classList.add('kargo-locked')
@@ -1259,6 +1531,10 @@ function getRestoredSheetRowCount(sheetSnapshot) {
 
 function restoreWorkbook(snapshot, sheetsMetadata = []) {
   if (!snapshot || typeof snapshot !== 'object') return
+  normalizeMeasurementZeroPlaceholders(snapshot)
+  // Prepare hidden-column flags on the detached snapshot before Univer is
+  // created. This avoids emitting live hide/show commands during clean restore.
+  applyMeasurementColumnVisibilityToAllSnapshots(snapshot)
   programmaticChange = true
   lastBridgeRows = []
   try {
@@ -1309,6 +1585,12 @@ function restoreWorkbook(snapshot, sheetsMetadata = []) {
             ? cloneJson(rowData.source) : null,
         })
       })
+    }
+    // Migrate legacy saved Invoice sheets to the native Univer Accounting
+    // number format, but only for the dedicated ONGKIR and TARIF columns.
+    for (const restoredSheet of restoredSheets) {
+      applyAccountingFormatToSheet(restoredSheet)
+      applyMeasurementNumberFormatsToSheet(restoredSheet)
     }
     const requestedActiveId = String(snapshotCustom.kargoActiveSheetId || '')
     const requestedActive = requestedActiveId ? workbook.getSheetBySheetId(requestedActiveId) : null
@@ -1651,6 +1933,7 @@ function setModelCell(row, key, value, formula) {
   try {
     const columnMeta = worksheet.getColumnCustomMetadata(columnIndex) || {}
     setCellValue(worksheet, Number(row) + 1, columnIndex, value, columnMeta.kargoType || 'text', formula)
+    applyMeasurementColumnVisibility(worksheet)
     const snapshotPayload = buildBridgePayload()
     if (snapshotPayload) {
       safeCall('snapshotAvailable', JSON.stringify(snapshotPayload))
@@ -1917,13 +2200,17 @@ window.kargoGeneratePdf = async (pageSetup = {}, invoiceData = null, requestId =
 
     const snapshot = currentSnapshot()
     if (!snapshot) throw new Error('Gagal mengambil snapshot workbook Univer.')
-    sendPdfEvent('pdfProgress', { stage: 'layout', message: 'Menghitung layout halaman...' })
-    refreshPageBreakPlan(snapshot)
+    // Normalize zero placeholders and apply measurement visibility to the PDF
+    // snapshot only. Printing/preview must never issue hide/show commands to
+    // the live Univer sheet, because those commands can generate dirty events.
+    normalizeMeasurementZeroPlaceholders(snapshot)
     snapshot.custom = {
       ...(snapshot.custom || {}),
       kargoActiveSheetId: worksheet.getSheetId(),
     }
-
+    applyMeasurementColumnVisibilityToSnapshot(snapshot, worksheet.getSheetId())
+    sendPdfEvent('pdfProgress', { stage: 'layout', message: 'Menghitung layout halaman...' })
+    refreshPageBreakPlan(snapshot)
     // Some formula cells store the source expression separately from the
     // displayed result. Resolve their current calculated values before handing
     // the snapshot to pdfmake, so printed values match the visible worksheet.
@@ -1941,6 +2228,10 @@ window.kargoGeneratePdf = async (pageSetup = {}, invoiceData = null, requestId =
         } catch (_) { /* Preserve the cached value if formula lookup fails. */ }
       }
     }
+    // Formula cells can resolve to numeric zero even though the user-facing
+    // measurement is effectively empty. Blank those values on the PDF copy,
+    // never on the live workbook, after formula values have been refreshed.
+    normalizeMeasurementZeroPlaceholders(snapshot, true)
 
     sendPdfEvent('pdfProgress', {
       stage: 'load_pdfmake',
