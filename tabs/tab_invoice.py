@@ -148,19 +148,6 @@ INVOICE_TEMPLATES = {
             {"key": "amount", "title": "AMOUNT", "type": "currency", "width": 145},
         ],
     },
-    "Custom / Bebas": {
-        "version": 2,
-        "layout": "bill_ship",
-        "amount_key": "amount",
-        "columns": [
-            {"key": "resi", "title": "RESI", "type": "text", "width": 110},
-            {"key": "description", "title": "DESCRIPTION", "type": "text", "width": 360, "stretch": True},
-            {"key": "quantity", "title": "QTY", "type": "text", "width": 80},
-            {"key": "weight", "title": "BERAT", "type": "text", "width": 90},
-            {"key": "tariff", "title": "TARIF", "type": "currency", "width": 110},
-            {"key": "amount", "title": "AMOUNT", "type": "currency", "width": 140},
-        ],
-    },
 }
 
 # SPREADSHEET EDITOR
@@ -1228,6 +1215,65 @@ class BillingQueueDialog(QDialog):
         return [dict(item) for item in self._selected_data]
 
 
+class DialogSimpanTemplateInvoice(QDialog):
+    """Dialog untuk menyimpan struktur kolom aktif sebagai template lokal."""
+
+    def __init__(self, parent=None, default_customer=""):
+        super().__init__(parent)
+        terapkan_style_input_global(self)
+        self.setWindowTitle("Simpan Template Invoice")
+        self.setMinimumWidth(440)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "Simpan susunan kolom Invoice saat ini agar dapat digunakan kembali."
+        ))
+
+        layout.addWidget(QLabel("Nama Template"))
+        self.txt_nama = QLineEdit()
+        self.txt_nama.setPlaceholderText("Contoh: LOGISTIK PROJECT")
+        self.txt_nama.setValidator(UppercaseValidator(self))
+        layout.addWidget(self.txt_nama)
+
+        layout.addWidget(QLabel("Khusus Customer (opsional)"))
+        self.txt_customer = QLineEdit()
+        self.txt_customer.setPlaceholderText("Contoh: PT MAHKOTA CUSTOMER")
+        self.txt_customer.setValidator(UppercaseValidator(self))
+        self.txt_customer.setText(str(default_customer or "").strip().upper())
+        layout.addWidget(self.txt_customer)
+
+        info = QLabel(
+            "Template disimpan pada komputer ini dan hanya dapat dibuat oleh Admin. "
+            "Data baris invoice tidak ikut disimpan ke template."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.btn_batal = QPushButton("Batal")
+        self.btn_simpan = QPushButton("Simpan Template")
+        buttons.addWidget(self.btn_batal)
+        buttons.addWidget(self.btn_simpan)
+        layout.addLayout(buttons)
+
+        self.btn_batal.clicked.connect(self.reject)
+        self.btn_simpan.clicked.connect(self._validasi)
+
+    def _validasi(self):
+        if not self.txt_nama.text().strip():
+            QMessageBox.warning(self, "Nama Template", "Nama template wajib diisi.")
+            self.txt_nama.setFocus()
+            return
+        self.accept()
+
+    def hasil(self):
+        return {
+            "name": " ".join(self.txt_nama.text().strip().upper().split()),
+            "customer": " ".join(self.txt_customer.text().strip().upper().split()),
+        }
+
+
 class TabInvoice(QWidget):
     KOL_HISTORI_NO_WORKBOOK = 0
     KOL_HISTORI_TANGGAL = 1
@@ -1238,7 +1284,11 @@ class TabInvoice(QWidget):
 
     SETTINGS_ORGANIZATION = "AplikasiEkspedisi"
     SETTINGS_APPLICATION_HISTORI = "TabInvoiceHistori"
+    SETTINGS_APPLICATION_TEMPLATE = "TabInvoiceTemplates"
     SETTINGS_KEY_LEBAR_HISTORI = "lebar_kolom"
+    SETTINGS_KEY_TEMPLATE_KUSTOM = "templates_json"
+    TEMPLATE_ACTION_NEW = "＋ Template Baru"
+    TEMPLATE_REMOVED_LEGACY_NAME = "Custom / Bebas"
     MIN_LEBAR_KOLOM = 20
     MAX_LEBAR_KOLOM = 1500
 
@@ -1311,6 +1361,8 @@ class TabInvoice(QWidget):
         self._preview_no_invoice_started = False
 
         self.template_configs = deepcopy(INVOICE_TEMPLATES)
+        self._saved_invoice_templates = self._muat_template_invoice_kustom()
+        self.template_configs.update(deepcopy(self._saved_invoice_templates))
         self.current_template_override = None
         self.active_template = deepcopy(self.template_configs["Standar"])
         self.active_columns = deepcopy(self.active_template["columns"])
@@ -1469,7 +1521,7 @@ class TabInvoice(QWidget):
         self.date_invoice.setDisplayFormat("dd/MM/yyyy")
 
         self.cmb_tipe_invoice = QComboBox()
-        self.cmb_tipe_invoice.addItems(list(self.template_configs.keys()))
+        self.cmb_tipe_invoice.addItems(self._opsi_combo_template_invoice())
         self.cmb_pajak = QComboBox()
         self.cmb_pajak.addItems(["NONPAJAK", "PPN 1,1%"])
 
@@ -1607,6 +1659,285 @@ class TabInvoice(QWidget):
             self._preview_no_invoice_started = True
             self._jadwalkan_preview_no_invoice()
 
+    def _settings_template_invoice(self):
+        return QSettings(
+            self.SETTINGS_ORGANIZATION,
+            self.SETTINGS_APPLICATION_TEMPLATE,
+        )
+
+    @staticmethod
+    def _boleh_kelola_template_invoice():
+        role = str(CURRENT_SESSION.get("role") or "").strip().upper()
+        return role in {"ADMIN", "SUPER_ADMIN"} or bool(
+            CURRENT_SESSION.get("is_developer")
+        )
+
+    def _opsi_combo_template_invoice(self):
+        """Daftar template bawaan/kustom yang tersedia dan aksi membuat template baru."""
+        names = [str(name) for name in self.template_configs]
+        if self._boleh_kelola_template_invoice():
+            names.append(self.TEMPLATE_ACTION_NEW)
+        return names
+
+    def _insert_template_combo_item(self, template_name):
+        """Masukkan template sebelum item aksi agar aksi selalu berada paling bawah."""
+        name = " ".join(str(template_name or "").strip().split())
+        if not name or name == self.TEMPLATE_ACTION_NEW:
+            return
+        combo = getattr(self, "cmb_tipe_invoice", None)
+        if combo is None or combo.findText(name) >= 0:
+            return
+        action_index = combo.findText(self.TEMPLATE_ACTION_NEW)
+        insert_at = action_index if action_index >= 0 else combo.count()
+        combo.insertItem(insert_at, name)
+
+    def _set_current_template_option(self, template_name):
+        """Pilih template yang benar-benar terdaftar; tidak membuat fallback diam-diam."""
+        name = " ".join(str(template_name or "Standar").strip().split()) or "Standar"
+        if name == self.TEMPLATE_ACTION_NEW:
+            name = self._last_applied_template_name or "Standar"
+        if name not in self.template_configs:
+            raise ValueError(
+                f"Template invoice '{name}' belum terdaftar. "
+                "Pilih template yang tersedia atau buat template baru."
+            )
+        if self.cmb_tipe_invoice.findText(name) < 0:
+            self._insert_template_combo_item(name)
+        self.cmb_tipe_invoice.setCurrentText(name)
+
+    @classmethod
+    def _validasi_template_invoice_kustom(cls, display_name, template):
+        name = " ".join(str(display_name or "").strip().split())
+        if not name:
+            raise ValueError("Nama template tidak boleh kosong.")
+        if name.casefold() == cls.TEMPLATE_ACTION_NEW.casefold():
+            raise ValueError("Nama tersebut dicadangkan untuk aksi Template Baru.")
+        if name.casefold() == cls.TEMPLATE_REMOVED_LEGACY_NAME.casefold():
+            raise ValueError("Nama Custom / Bebas sudah dihapus. Silakan gunakan nama template baru.")
+        if not isinstance(template, dict):
+            raise ValueError("Konfigurasi template tidak valid.")
+
+        allowed_types = {"text", "integer", "decimal", "currency", "date"}
+        columns = template.get("columns")
+        if not isinstance(columns, list) or not columns:
+            raise ValueError("Template harus memiliki minimal satu kolom.")
+
+        normalized_columns = []
+        seen_keys = set()
+        seen_titles = set()
+        for index, source in enumerate(columns):
+            if not isinstance(source, dict):
+                continue
+            key = str(source.get("key") or "").strip()
+            title = " ".join(str(source.get("title") or key).strip().split())
+            data_type = str(source.get("type") or "text").strip().lower()
+            if not key or key in seen_keys:
+                raise ValueError("Key kolom kosong atau duplikat. Periksa struktur kolom.")
+            if not title:
+                raise ValueError(f"Judul kolom ke-{index + 1} tidak boleh kosong.")
+            if data_type not in allowed_types:
+                data_type = "text"
+            try:
+                width = min(900, max(35, int(source.get("width") or 110)))
+            except (TypeError, ValueError):
+                width = 110
+            normalized_columns.append({
+                "key": key,
+                "title": title,
+                "type": data_type,
+                "width": width,
+                "stretch": bool(source.get("stretch")),
+            })
+            seen_keys.add(key)
+            seen_titles.add(title.casefold())
+
+        if not normalized_columns:
+            raise ValueError("Template tidak memiliki kolom yang dapat digunakan.")
+
+        amount_key = str(template.get("amount_key") or "amount").strip()
+        amount_column = next(
+            (column for column in normalized_columns if column["key"] == amount_key),
+            None,
+        )
+        if amount_column is None:
+            raise ValueError(
+                "Kolom nominal/subtotal yang menjadi dasar perhitungan tidak ditemukan. "
+                "Pertahankan kolom amount atau kolom nominal aktif sebelum menyimpan template."
+            )
+        if amount_column.get("type") != "currency":
+            raise ValueError("Kolom nominal utama harus bertipe currency.")
+
+        result = deepcopy(template)
+        result["columns"] = normalized_columns
+        result["amount_key"] = amount_key
+        result["version"] = max(1, int(result.get("version", 1) or 1))
+        result["custom_template"] = True
+        # Mark the template configuration as self-contained so a saved workbook
+        # can restore its custom columns even on a computer without this local template entry.
+        result["customized"] = True
+
+        formula = result.get("formula")
+        if isinstance(formula, dict):
+            required = list(formula.get("sources") or []) + [formula.get("target")]
+            if any(key and key not in seen_keys for key in required):
+                result.pop("formula", None)
+        return result
+
+    def _muat_template_invoice_kustom(self):
+        settings = self._settings_template_invoice()
+        raw = settings.value(self.SETTINGS_KEY_TEMPLATE_KUSTOM, "{}")
+        try:
+            if isinstance(raw, dict):
+                payload = raw
+            else:
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                payload = json.loads(str(raw or "{}"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            return {}
+
+        result = {}
+        built_in_names = {str(name).casefold() for name in INVOICE_TEMPLATES}
+        built_in_names.update({
+            self.TEMPLATE_ACTION_NEW.casefold(),
+            self.TEMPLATE_REMOVED_LEGACY_NAME.casefold(),
+        })
+        for display_name, template in payload.items():
+            normalized_name = " ".join(str(display_name or "").strip().split())
+            if not normalized_name or normalized_name.casefold() in built_in_names:
+                continue
+            try:
+                result[normalized_name] = self._validasi_template_invoice_kustom(
+                    normalized_name, template
+                )
+            except (TypeError, ValueError):
+                continue
+        return result
+
+    def simpan_template_invoice_aktif(self):
+        """Simpan skema kolom aktif sebagai template lokal tanpa mengubah workbook."""
+        if not self._boleh_kelola_template_invoice():
+            QMessageBox.warning(
+                self, "Akses Template", "Hanya Admin yang dapat membuat template Invoice."
+            )
+            return
+        if self._invoice_lunas_locked or self._template_switch_pending:
+            QMessageBox.information(
+                self, "Template Invoice", "Template tidak dapat dibuat saat sheet sedang terkunci atau berganti template."
+            )
+            return
+        if self._editor_univer_belum_siap("menyimpan template"):
+            return
+
+        dialog = DialogSimpanTemplateInvoice(
+            self,
+            default_customer=self.txt_client.text().strip(),
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        data_dialog = dialog.hasil()
+        display_name = (
+            f"{data_dialog['customer']} — {data_dialog['name']}"
+            if data_dialog["customer"] else data_dialog["name"]
+        )
+        display_name = " ".join(display_name.split())
+        if display_name.casefold() == self.TEMPLATE_ACTION_NEW.casefold() or display_name.casefold() in {str(name).casefold() for name in INVOICE_TEMPLATES}:
+            QMessageBox.warning(
+                self, "Nama Template", "Nama tersebut merupakan template bawaan dan tidak dapat ditimpa."
+            )
+            return
+        existing_template_name = next(
+            (
+                name for name in self._saved_invoice_templates
+                if str(name).casefold() == display_name.casefold()
+            ),
+            None,
+        )
+        if existing_template_name is not None:
+            pilihan = QMessageBox.question(
+                self,
+                "Timpa Template?",
+                f"Template '{existing_template_name}' sudah ada. Timpa definisi template tersebut?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if pilihan != QMessageBox.StandardButton.Yes:
+                return
+            if existing_template_name != display_name:
+                self._saved_invoice_templates.pop(existing_template_name, None)
+
+        container = self.tabel_item_invoice
+        capture_live_model = getattr(container, "capture_live_model", None)
+        combo = getattr(self, "cmb_tipe_invoice", None)
+        if combo is not None:
+            combo.setEnabled(False)
+
+        def _selesai_simpan_template(raw_payload):
+            try:
+                if isinstance(raw_payload, str):
+                    try:
+                        payload = json.loads(raw_payload)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        payload = None
+                else:
+                    payload = raw_payload
+                if not isinstance(payload, dict) or not isinstance(payload.get("columns"), list):
+                    QMessageBox.warning(
+                        self,
+                        "Simpan Template",
+                        "Struktur kolom terbaru dari Univer belum berhasil dibaca. Template tidak disimpan.",
+                    )
+                    return
+
+                template = deepcopy(self.active_template or {})
+                template["columns"] = deepcopy(payload["columns"])
+                template["custom_template"] = True
+                template["customer_name"] = data_dialog["customer"]
+                template["template_label"] = display_name
+                # Template menyimpan struktur/formula saja, bukan baris transaksi.
+                normalized = self._validasi_template_invoice_kustom(display_name, template)
+                self._saved_invoice_templates[display_name] = deepcopy(normalized)
+
+                settings = self._settings_template_invoice()
+                settings.setValue(
+                    self.SETTINGS_KEY_TEMPLATE_KUSTOM,
+                    json.dumps(self._saved_invoice_templates, ensure_ascii=False),
+                )
+                settings.sync()
+                if settings.status() != QSettings.Status.NoError:
+                    raise OSError("Pengaturan template tidak berhasil ditulis ke komputer ini.")
+
+                self.template_configs[display_name] = deepcopy(normalized)
+                self._insert_template_combo_item(display_name)
+                QMessageBox.information(
+                    self,
+                    "Template Tersimpan",
+                    f"Template '{display_name}' berhasil disimpan.\n\n"
+                    "Template sudah tersedia pada daftar Template untuk workbook berikutnya.",
+                )
+            except Exception as exc:
+                QMessageBox.warning(
+                    self, "Gagal Menyimpan Template", f"Template tidak berhasil disimpan:\n{exc}"
+                )
+            finally:
+                if combo is not None:
+                    combo.setEnabled(not self._invoice_lunas_locked)
+
+        if callable(capture_live_model) and bool(getattr(container, "using_univer", False)):
+            if not capture_live_model(_selesai_simpan_template):
+                if combo is not None:
+                    combo.setEnabled(not self._invoice_lunas_locked)
+                QMessageBox.warning(
+                    self,
+                    "Simpan Template",
+                    "Editor Univer sedang sibuk atau belum dapat menangkap struktur workbook. Coba lagi.",
+                )
+            return
+
+        _selesai_simpan_template({"columns": deepcopy(self.active_columns)})
+
     def _settings_histori(self):
         return QSettings(
             self.SETTINGS_ORGANIZATION,
@@ -1692,9 +2023,9 @@ class TabInvoice(QWidget):
         if self.current_template_override:
             return deepcopy(self.current_template_override)
         name = self.cmb_tipe_invoice.currentText() or "Standar"
-        return deepcopy(
-            self.template_configs.get(name, self.template_configs["Standar"]),
-        )
+        if name not in self.template_configs:
+            raise ValueError(f"Template invoice '{name}' tidak ditemukan.")
+        return deepcopy(self.template_configs[name])
 
     def _capture_rows_by_key(self):
         rows = []
@@ -1836,8 +2167,7 @@ class TabInvoice(QWidget):
         combo = self.cmb_tipe_invoice
         previous = combo.blockSignals(True)
         try:
-            if template_name and combo.findText(template_name) >= 0:
-                combo.setCurrentText(template_name)
+            self._set_current_template_option(template_name or "Standar")
         finally:
             combo.blockSignals(previous)
 
@@ -1860,6 +2190,15 @@ class TabInvoice(QWidget):
         return True
 
     def _on_template_changed(self, *_):
+        selected_template = str(self.cmb_tipe_invoice.currentText() or "").strip()
+        if selected_template == self.TEMPLATE_ACTION_NEW:
+            previous_template = self._last_applied_template_name or "Standar"
+            self._restore_template_selection(previous_template)
+            if self._loading_invoice or self._template_switch_pending:
+                return
+            self.simpan_template_invoice_aktif()
+            return
+
         if self._loading_invoice or self._invoice_lunas_locked:
             return
         if self._template_switch_pending:
@@ -3815,10 +4154,43 @@ class TabInvoice(QWidget):
         meta.setdefault("status", "DRAFT")
         meta.setdefault("template_name", self.cmb_tipe_invoice.currentText() or "Standar")
         if meta.get("is_new_sheet"):
-            # Native Univer '+' creates an unsaved draft sheet. Carry the
-            # currently selected template/config instead of defaulting to Standar.
-            meta["template_name"] = str(self.cmb_tipe_invoice.currentText() or meta.get("template_name") or "Standar")
-            meta["template_config"] = deepcopy(self.active_template)
+            # Sheet baru harus mewarisi template dari sheet sumber yang membuatnya.
+            # Event native Univer dan jalur Ambil Resi sudah membawa template_name /
+            # template_config pada metadata sheet baru. Jangan menimpanya dengan
+            # active_template dari form Python karena callback aktivasi bisa datang
+            # sebelum/ sesudah event SheetCreated dan form masih memegang state lama.
+            inherited_template_name = str(meta.get("template_name") or "").strip()
+            inherited_template_config = meta.get("template_config")
+            if isinstance(inherited_template_config, dict):
+                inherited_template_config = deepcopy(inherited_template_config)
+                if not inherited_template_name:
+                    inherited_template_name = str(
+                        inherited_template_config.get("template_label") or ""
+                    ).strip()
+            else:
+                inherited_template_config = self.template_configs.get(
+                    inherited_template_name
+                )
+                if not isinstance(inherited_template_config, dict):
+                    current_template_name = str(
+                        self.cmb_tipe_invoice.currentText() or "Standar"
+                    ).strip()
+                    # Use the live active config only when metadata does not identify
+                    # another template. Otherwise retain strict no-fallback behavior.
+                    if not inherited_template_name or inherited_template_name == current_template_name:
+                        inherited_template_name = current_template_name
+                        inherited_template_config = deepcopy(self.active_template)
+
+            if not inherited_template_name:
+                inherited_template_name = str(
+                    self.cmb_tipe_invoice.currentText() or "Standar"
+                ).strip()
+            meta["template_name"] = inherited_template_name
+            if isinstance(inherited_template_config, dict):
+                if isinstance(columns, list) and columns:
+                    inherited_template_config["columns"] = deepcopy(columns)
+                meta["template_config"] = deepcopy(inherited_template_config)
+
             meta.setdefault("client", self.txt_client.text().strip().upper())
             meta.setdefault("tanggal", self.date_invoice.date().toString("yyyy-MM-dd"))
             meta.setdefault("jenis_pajak", self.cmb_pajak.currentText().strip().upper())
@@ -3842,14 +4214,24 @@ class TabInvoice(QWidget):
         meta["sheet_name"] = str(sheet_name or meta.get("sheet_name") or "Sheet")
         template_name = str(meta.get("template_name") or "Standar")
         template_config = meta.get("template_config")
-        if not isinstance(template_config, dict):
-            template_config = deepcopy(
-                self.template_configs.get(template_name, self.template_configs["Custom / Bebas"])
-            )
+        if isinstance(template_config, dict):
+            template_config = deepcopy(template_config)
+            if template_name not in self.template_configs:
+                self.template_configs[template_name] = deepcopy(template_config)
+                self._insert_template_combo_item(template_name)
         else:
+            template_config = self.template_configs.get(template_name)
+            if not isinstance(template_config, dict):
+                raise ValueError(
+                    f"Konfigurasi template '{template_name}' tidak tersedia pada sheet ini."
+                )
             template_config = deepcopy(template_config)
         if isinstance(columns, list) and columns:
             template_config["columns"] = deepcopy(columns)
+        # Keep the inherited template config on this sheet's own metadata.
+        # Each workbook sheet can legitimately use a different customer template.
+        meta["template_name"] = template_name
+        meta["template_config"] = deepcopy(template_config)
         self.active_template = template_config
         self.active_columns = deepcopy(template_config.get("columns") or [])
         self.headers_aktif = [str(col.get("title") or col.get("key") or "") for col in self.active_columns]
@@ -3881,7 +4263,7 @@ class TabInvoice(QWidget):
             )
             self.txt_ship_to.setText(str(meta.get("ship_to") or "").strip().upper())
             self._payment_info_snapshot = str(meta.get("payment_info") or self._payment_info_otomatis(meta.get("jenis_pajak"))).strip().upper()
-            self.cmb_tipe_invoice.setCurrentText(template_name)
+            self._set_current_template_option(template_name)
             self.cmb_pajak.setCurrentText(str(meta.get("jenis_pajak") or "NONPAJAK").strip().upper())
             self._source_resi = [dict(item) for item in (meta.get("source_resi") or []) if isinstance(item, dict)]
             self._invoice_dari_resi = bool(self._source_resi)
@@ -3936,9 +4318,14 @@ class TabInvoice(QWidget):
                 meta = self._meta_sheet_aktif_dari_form(meta)
             template_name = str(meta.get("template_name") or "Standar")
             template_config = meta.get("template_config")
-            if not isinstance(template_config, dict):
-                template_config = deepcopy(self.template_configs.get(template_name, self.template_configs["Custom / Bebas"]))
+            if isinstance(template_config, dict):
+                template_config = deepcopy(template_config)
             else:
+                template_config = self.template_configs.get(template_name)
+                if not isinstance(template_config, dict):
+                    raise ValueError(
+                        f"Konfigurasi template '{template_name}' tidak tersedia saat menyimpan {sheet_name}."
+                    )
                 template_config = deepcopy(template_config)
             columns = raw_sheet.get("columns") or template_config.get("columns") or []
             if not isinstance(columns, list) or not columns:
@@ -4349,6 +4736,19 @@ class TabInvoice(QWidget):
                     "is_new_sheet": True,
                 })
                 new_columns = deepcopy(active_sheet.get("columns") or self.active_columns)
+                # Ambil Resi creates a blank sheet from the currently active
+                # sheet's template. Persist the exact current column schema in
+                # the cloned config as well, not only in the bridge columns list.
+                inherited_config = new_meta.get("template_config")
+                if isinstance(inherited_config, dict):
+                    inherited_config = deepcopy(inherited_config)
+                    inherited_config["columns"] = deepcopy(new_columns)
+                    new_meta["template_config"] = inherited_config
+                new_meta["template_name"] = str(
+                    new_meta.get("template_name")
+                    or self.cmb_tipe_invoice.currentText()
+                    or "Standar"
+                )
                 def _sheet_inserted(new_sheet_id=None):
                     if not new_sheet_id:
                         QMessageBox.warning(
@@ -4991,14 +5391,21 @@ class TabInvoice(QWidget):
                     invoice_meta = self._parse_meta_json(sheet.get("metadata_json"))
                     template_name = str(sheet.get("tipe_invoice") or "Standar")
                     template_config = invoice_meta.get("template_config")
+                    snapshot_meta = dict(snapshot_sheet_meta.get(sheet_id) or {})
                     if not isinstance(template_config, dict):
-                        template_config = deepcopy(
-                            self.template_configs.get(template_name, self.template_configs["Custom / Bebas"])
+                        template_config = snapshot_meta.get("template_config")
+                    if not isinstance(template_config, dict):
+                        template_config = self.template_configs.get(template_name)
+                    if not isinstance(template_config, dict):
+                        raise ValueError(
+                            f"Template '{template_name}' untuk sheet '{sheet_id}' tidak tersedia. "
+                            "Tidak ada template fallback otomatis."
                         )
+                    template_config = deepcopy(template_config)
                     source_resi = invoice_meta.get("source_resi")
                     if not isinstance(source_resi, list):
                         source_resi = []
-                    meta = dict(snapshot_sheet_meta.get(sheet_id) or {})
+                    meta = snapshot_meta
                     meta.pop("notes", None)
                     # Sheet ini sudah menjadi bagian dari snapshot tersimpan.
                     # Penanda is_new_sheet tidak berlaku setelah proses restore.
@@ -5039,9 +5446,13 @@ class TabInvoice(QWidget):
                     template_name = str(meta.get("template_name") or "Standar")
                     template_config = meta.get("template_config")
                     if not isinstance(template_config, dict):
-                        template_config = deepcopy(
-                            self.template_configs.get(template_name, self.template_configs["Custom / Bebas"])
+                        template_config = self.template_configs.get(template_name)
+                    if not isinstance(template_config, dict):
+                        raise ValueError(
+                            f"Template '{template_name}' untuk draft '{sheet_id}' tidak tersedia. "
+                            "Tidak ada template fallback otomatis."
                         )
+                    template_config = deepcopy(template_config)
                     meta.update({
                         "no_invoice": "",
                         "status": "DRAFT",
@@ -5303,15 +5714,13 @@ class TabInvoice(QWidget):
         self.date_invoice.setDate(
             parsed_date if parsed_date.isValid() else QDate.currentDate(),
         )
-        if template_name not in self.template_configs:
-            self.cmb_tipe_invoice.addItem(template_name)
-            self.template_configs[template_name] = deepcopy(
-                self.template_configs["Custom / Bebas"],
-            )
-        self.cmb_tipe_invoice.setCurrentText(template_name)
-        self.cmb_pajak.setCurrentText(tax_name or "NONPAJAK")
         override = metadata.get("template_config")
-        self.current_template_override = override if isinstance(override, dict) else None
+        if isinstance(override, dict) and template_name not in self.template_configs:
+            self.template_configs[template_name] = deepcopy(override)
+            self._insert_template_combo_item(template_name)
+        self._set_current_template_option(template_name)
+        self.cmb_pajak.setCurrentText(tax_name or "NONPAJAK")
+        self.current_template_override = deepcopy(override) if isinstance(override, dict) else None
         self.apply_template(preserve_rows=False)
 
     def _muat_detail_invoice(self, details):
@@ -5943,11 +6352,29 @@ class TabInvoice(QWidget):
                         ready_callback(None, str(exc))
                         return True
 
-                can_output = bool(
-                    getattr(self, "no_invoice_aktif", None)
-                    and not bool(getattr(self, "_dirty", False))
-                    and not bool(getattr(self, "_invoice_dibatalkan", False))
+                # Aksi output hanya tersedia setelah nomor invoice resmi diterbitkan
+                # (invoice pernah disimpan minimal sekali). Status dirty tidak boleh
+                # mematikan Cetak/Simpan PDF/Share WA untuk invoice yang sudah terbit:
+                # PDF tetap memakai snapshot worksheet aktif, termasuk perubahan lokal.
+                # Nomor preview pada txt_no_invoice tidak dihitung sebagai nomor resmi.
+                invoice_number_issued = bool(
+                    str(getattr(self, "no_invoice_aktif", "") or "").strip()
                 )
+                invoice_cancelled = bool(
+                    getattr(self, "_invoice_dibatalkan", False)
+                )
+                can_output = invoice_number_issued and not invoice_cancelled
+                if invoice_cancelled:
+                    actions_disabled_reason = (
+                        "Invoice BATAL tidak dapat dicetak, disimpan sebagai PDF, atau dibagikan."
+                    )
+                elif not invoice_number_issued:
+                    actions_disabled_reason = (
+                        "Nomor invoice resmi belum diterbitkan. Simpan invoice terlebih dahulu "
+                        "untuk mengaktifkan Cetak, Simpan PDF, dan Share WA."
+                    )
+                else:
+                    actions_disabled_reason = ""
                 dialog = InvoicePdfPreviewDialog(
                     pdf_bytes,
                     safe_name,
@@ -5955,11 +6382,7 @@ class TabInvoice(QWidget):
                     parent=self,
                     regenerate_callback=_regenerate_preview,
                     actions_enabled=can_output,
-                    actions_disabled_reason=(
-                        "Simpan Invoice terlebih dahulu dan pastikan tidak ada perubahan yang belum disimpan "
-                        "untuk mengaktifkan Cetak, Simpan PDF, dan Share."
-                        if not can_output else ""
-                    ),
+                    actions_disabled_reason=actions_disabled_reason,
                 )
                 dialog.exec()
             elif action == "save":

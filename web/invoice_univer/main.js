@@ -64,6 +64,8 @@ let applyingMeasurementVisibility = false
 let snapshotTimer = null
 let eventDisposables = []
 let lastColumnKeys = []
+// Avoid issuing redundant border-format commands on every workbook snapshot.
+const invoiceTableBorderSignatures = new Map()
 // Preserve Kargo row identity when native Univer sorting moves spreadsheet rows.
 let lastBridgeRows = []
 let sheetMetaById = {}
@@ -1165,6 +1167,9 @@ function buildBridgePayload() {
     nextBridgeRows.push({ id, signature: record.signature })
   }
   lastBridgeRows = nextBridgeRows
+  // Reapply the native ALL/THIN border only when the used table dimensions change.
+  // This follows template switches and row/column insertions without formatting the whole blank canvas.
+  applyInvoiceTableBorders(worksheet, columns, rows.length)
   let saved = currentSnapshot()
   const activeMeta = sheetMetaFor(worksheet)
   return {
@@ -1252,6 +1257,108 @@ function registerRowMetadata(sheet, rows) {
   sheet.setRowCustomMetadata(0, { ...headerMeta, kargoHeader: true })
 }
 
+function applyInvoiceTableBorders(sheet, columns, dataRowCount = 0, force = false) {
+  if (!sheet || !Array.isArray(columns) || !columns.length) return false
+  const borderType = univerAPI?.Enum?.BorderType?.ALL
+  const borderStyle = univerAPI?.Enum?.BorderStyleTypes?.THIN
+  const noBorderStyle = univerAPI?.Enum?.BorderStyleTypes?.NONE
+  if (borderType === undefined || borderStyle === undefined || noBorderStyle === undefined) return false
+
+  const sheetId = String(sheet.getSheetId?.() || '')
+  const lastRow = Math.max(1, Math.trunc(Number(dataRowCount) || 0) + 1)
+  const signature = `${columns.length}|${lastRow}`
+  const previous = invoiceTableBorderSignatures.get(sheetId)
+  if (!force && previous?.signature === signature) return false
+
+  try {
+    // Remove stale border strips when users delete the last row/column.
+    if (previous && previous.rowCount > lastRow) {
+      const staleRowStart = lastRow + 1
+      sheet.getRange(
+        `A${staleRowStart}:${columnName(previous.columnCount - 1)}${previous.rowCount}`,
+      ).setBorder(borderType, noBorderStyle)
+    }
+    if (previous && previous.columnCount > columns.length) {
+      const staleColumnStart = columnName(columns.length)
+      sheet.getRange(
+        `${staleColumnStart}1:${columnName(previous.columnCount - 1)}${Math.max(previous.rowCount, lastRow)}`,
+      ).setBorder(borderType, noBorderStyle)
+    }
+    const address = `A1:${columnName(columns.length - 1)}${lastRow}`
+    sheet.getRange(address).setBorder(borderType, borderStyle, '#000000')
+    invoiceTableBorderSignatures.set(sheetId, {
+      signature,
+      columnCount: columns.length,
+      rowCount: lastRow,
+    })
+    return true
+  } catch (error) {
+    console.warn('[Kargo] Unable to apply automatic invoice table borders:', error)
+    return false
+  }
+}
+
+function applyInvoiceTableBordersFromSheet(sheet, force = false) {
+  if (!sheet || typeof sheet.getSheet !== 'function') return false
+  try {
+    const snapshot = sheet.getSheet()?.getSnapshot?.() || {}
+    const physicalRows = Math.max(1, Number(snapshot.rowCount || 1))
+    const physicalColumns = Math.max(1, Number(snapshot.columnCount || 1))
+    const hasCellContent = (cell) => {
+      if (!cell) return false
+      if (String(cell.f || '').trim()) return true
+      return cell.v !== undefined && cell.v !== null && String(cell.v).trim() !== ''
+    }
+
+    let lastColumn = -1
+    for (let column = 0; column < physicalColumns; column += 1) {
+      const metadata = sheet.getColumnCustomMetadata?.(column) || {}
+      let active = Boolean(metadata.kargoKey)
+        || hasCellContent(snapshot.cellData?.[0]?.[column])
+      if (!active) {
+        for (let row = 1; row < physicalRows; row += 1) {
+          if (hasCellContent(snapshot.cellData?.[row]?.[column])) {
+            active = true
+            break
+          }
+        }
+      }
+      if (active) lastColumn = column
+    }
+    if (lastColumn < 0) return false
+
+    const columns = []
+    for (let column = 0; column <= lastColumn; column += 1) {
+      const metadata = sheet.getColumnCustomMetadata?.(column) || {}
+      const title = snapshot.cellData?.[0]?.[column]?.v ?? metadata.kargoTitle ?? `KOLOM ${column + 1}`
+      columns.push({
+        key: String(metadata.kargoKey || `legacy_column_${column}`),
+        title: String(title),
+      })
+    }
+
+    let lastDataRow = 0
+    for (let row = 1; row < physicalRows; row += 1) {
+      const rowMetadata = sheet.getRowCustomMetadata?.(row) || {}
+      let active = Boolean(rowMetadata.kargoRowId)
+      if (!active) {
+        for (let column = 0; column <= lastColumn; column += 1) {
+          if (hasCellContent(snapshot.cellData?.[row]?.[column])) {
+            active = true
+            break
+          }
+        }
+      }
+      if (active) lastDataRow = row
+    }
+
+    return applyInvoiceTableBorders(sheet, columns, lastDataRow, force)
+  } catch (error) {
+    console.warn('[Kargo] Unable to inspect invoice table for automatic borders:', error)
+    return false
+  }
+}
+
 function populateWorksheetFromModel(targetSheet, payload) {
   if (!targetSheet) return false
   const columns = Array.isArray(payload?.columns) ? payload.columns : []
@@ -1302,6 +1409,7 @@ function populateWorksheetFromModel(targetSheet, payload) {
       })
     })
     applyMeasurementColumnVisibility(targetSheet)
+    applyInvoiceTableBorders(targetSheet, columns, rows.length, true)
     return true
   } catch (error) {
     console.error('[Kargo] Populate worksheet failed', error)
@@ -1591,6 +1699,7 @@ function restoreWorkbook(snapshot, sheetsMetadata = []) {
     for (const restoredSheet of restoredSheets) {
       applyAccountingFormatToSheet(restoredSheet)
       applyMeasurementNumberFormatsToSheet(restoredSheet)
+      applyInvoiceTableBordersFromSheet(restoredSheet, true)
     }
     const requestedActiveId = String(snapshotCustom.kargoActiveSheetId || '')
     const requestedActive = requestedActiveId ? workbook.getSheetBySheetId(requestedActiveId) : null

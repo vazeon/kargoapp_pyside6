@@ -113,6 +113,63 @@ function makeAccountingAmountColumns(amountText) {
   }
 }
 
+function makeTotalsAmountCell(value, bold = false, fontSize = 8) {
+  const raw = String(value ?? 'Rp 0').trim()
+  const amount = raw.replace(/^Rp\s*/i, '').trim() || '0'
+  return {
+    columns: [
+      { text: 'Rp', width: 'auto', alignment: 'left', noWrap: true, bold, fontSize },
+      { text: amount, width: '*', alignment: 'right', noWrap: true, bold, fontSize },
+    ],
+    columnGap: 4,
+    margin: [5, 4, 6, 4],
+  }
+}
+
+// Kargo print alignment: keep only the explicitly requested columns centered.
+// This is applied in the PDF renderer only; workbook cell styles and data remain
+// untouched. Other columns continue to honor their saved Univer alignment.
+const PRINT_CENTER_COLUMN_KEYS = new Set([
+  'no',
+  'resi',
+  'package',
+  'quantity',
+  'weight',
+  'volume',
+])
+
+const PRINT_CENTER_COLUMN_HEADERS = new Set([
+  'NO',
+  'RESI',
+  'KOLI',
+  'QTY',
+  'BERAT',
+  'BERATKG',
+  'KUBIK',
+  'KUBIKM3',
+])
+
+function normalizePrintHeader(value) {
+  return String(value ?? '')
+    .normalize('NFKC')
+    .toUpperCase()
+    .replace(/[.\s()]/g, '')
+    .replace(/³/g, '3')
+    .trim()
+}
+
+function shouldCenterPrintColumn(sheet, sourceColumn) {
+  const metadata = sheet?.columnData?.[sourceColumn]?.custom || {}
+  const key = String(metadata.kargoKey || '').trim().toLowerCase()
+  if (PRINT_CENTER_COLUMN_KEYS.has(key)) return true
+
+  const headerCell = sheet?.cellData?.[0]?.[sourceColumn]
+  const header = normalizePrintHeader(
+    cellText(headerCell) || metadata.kargoTitle || '',
+  )
+  return PRINT_CENTER_COLUMN_HEADERS.has(header)
+}
+
 function convertCell(cell, styles, gridlines, scaleFactor, rowHeightPx) {
   const style = resolveStyle(cell?.s, styles)
   const text = displayCellValue(cell, style)
@@ -431,18 +488,26 @@ function makeInvoiceFooterContent(invoiceData) {
   }
 
   const isNonTax = String(invoiceData.tax_name || '').trim().toUpperCase() === 'NONPAJAK'
+  const totalsLabelCell = (text, bold = false, fontSize = 8) => ({
+    text,
+    bold,
+    alignment: 'left',
+    fontSize,
+    noWrap: true,
+    margin: [7, 4, 2, 4],
+  })
   const totalRow = [
-    { text: 'TOTAL', bold: true, alignment: 'right', fontSize: 9.5, margin: [3, 3, 3, 3] },
-    { text: String(invoiceData.total_text || 'Rp 0'), bold: true, alignment: 'right', fontSize: 9.5, margin: [3, 3, 3, 3] },
+    totalsLabelCell('TOTAL', true, 9.5),
+    makeTotalsAmountCell(invoiceData.total_text || 'Rp 0', true, 9.5),
   ]
   const totalsBody = isNonTax ? [totalRow] : [
     [
-      { text: 'SUB TOTAL', bold: true, alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
-      { text: String(invoiceData.subtotal_text || 'Rp 0'), alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
+      totalsLabelCell('SUB TOTAL', true, 8),
+      makeTotalsAmountCell(invoiceData.subtotal_text || 'Rp 0', false, 8),
     ],
     [
-      { text: String(invoiceData.tax_name || 'PAJAK'), bold: true, alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
-      { text: String(invoiceData.tax_text || 'Rp 0'), alignment: 'right', fontSize: 8, margin: [3, 3, 3, 3] },
+      totalsLabelCell(invoiceData.tax_name || 'PAJAK', true, 8),
+      makeTotalsAmountCell(invoiceData.tax_text || 'Rp 0', false, 8),
     ],
     totalRow,
   ]
@@ -458,10 +523,14 @@ function makeInvoiceFooterContent(invoiceData) {
             body: totalsBody,
           },
           layout: {
-            hLineWidth: () => 0.6,
-            vLineWidth: () => 0.6,
-            hLineColor: () => '#202124',
-            vLineColor: () => '#202124',
+            hLineWidth: () => 0.55,
+            vLineWidth: () => 0.55,
+            hLineColor: () => '#6B7280',
+            vLineColor: () => '#6B7280',
+            paddingLeft: () => 2,
+            paddingRight: () => 2,
+            paddingTop: () => 0,
+            paddingBottom: () => 0,
           },
         },
       ],
@@ -729,6 +798,9 @@ function buildInvoiceLayout(workbookSnapshot, pageSetup = {}, invoiceData = null
         scaleFactor,
         heightPx,
       )
+      if (shouldCenterPrintColumn(sheet, sourceColumn)) {
+        converted.alignment = 'center'
+      }
       const merge = mergeLookup.starts.get(position)
       if (merge) {
         if (merge.colSpan > 1) converted.colSpan = merge.colSpan
