@@ -854,6 +854,8 @@ class DialogPilihClientBilling(QDialog):
             )
         kandidat = []
         sudah = set()
+        if self._default_client and self._default_label in {"PENGIRIM", "PENERIMA"}:
+            sudah.add((self._default_label, self._default_client))
         for label, key in (("PENGIRIM", "pengirim"), ("PENERIMA", "penerima")):
             for data in self._list_resi:
                 nama = str(data.get(key, "") or "").strip().upper()
@@ -918,6 +920,82 @@ class DialogPilihClientBilling(QDialog):
         if data is not None:
             return str(data or "").strip().upper()
         return self.txt_manual.text().strip().upper()
+
+
+class DialogPilihWorkbookCustomer(QDialog):
+    """Pilih Workbook customer yang sudah pernah menyimpan Invoice atau buat baru."""
+
+    def __init__(self, nama_customer, daftar_workbook, parent=None):
+        super().__init__(parent)
+        terapkan_style_input_global(self)
+        self.setWindowTitle("Workbook Customer Ditemukan")
+        self.setMinimumWidth(560)
+        self._pilihan = "batal"
+        self._workbook_id = ""
+
+        layout = QVBoxLayout(self)
+        judul = QLabel(
+            f"Customer <b>{html.escape(str(nama_customer or ''))}</b> "
+            "sudah memiliki Invoice yang tersimpan."
+        )
+        judul.setWordWrap(True)
+        layout.addWidget(judul)
+        layout.addWidget(QLabel(
+            "Pilih Workbook yang akan digunakan. Sistem akan membuat sheet Invoice baru "
+            "di dalam Workbook tersebut; Invoice lama tidak diubah."
+        ))
+
+        self.cmb_workbook = QComboBox()
+        for item in daftar_workbook or []:
+            if not isinstance(item, dict) or not item.get("workbook_id"):
+                continue
+            label_wb = str(item.get("no_workbook") or item.get("workbook_id") or "").strip()
+            jumlah = int(item.get("invoice_count") or 0)
+            updated = str(item.get("updated_at") or "").strip()
+            detail = f"{label_wb} · {jumlah} Invoice tersimpan"
+            if updated:
+                detail += f" · Diperbarui {updated[:10]}"
+            self.cmb_workbook.addItem(detail, str(item.get("workbook_id")))
+        layout.addWidget(self.cmb_workbook)
+
+        info = QLabel(
+            "Buat Workbook Baru akan memisahkan Invoice ini dari Workbook customer sebelumnya."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        tombol = QHBoxLayout()
+        tombol.addStretch()
+        self.btn_batal = QPushButton("Batal")
+        self.btn_baru = QPushButton("Buat Workbook Baru")
+        self.btn_gunakan = QPushButton("Gunakan Workbook Terpilih")
+        self.btn_gunakan.setDefault(True)
+        tombol.addWidget(self.btn_batal)
+        tombol.addWidget(self.btn_baru)
+        tombol.addWidget(self.btn_gunakan)
+        layout.addLayout(tombol)
+
+        self.btn_batal.clicked.connect(self.reject)
+        self.btn_baru.clicked.connect(self._pilih_baru)
+        self.btn_gunakan.clicked.connect(self._pilih_workbook)
+        self.btn_gunakan.setEnabled(self.cmb_workbook.count() > 0)
+
+    def _pilih_baru(self):
+        self._pilihan = "baru"
+        self._workbook_id = ""
+        self.accept()
+
+    def _pilih_workbook(self):
+        workbook_id = str(self.cmb_workbook.currentData() or "").strip()
+        if not workbook_id:
+            QMessageBox.warning(self, "Workbook Tidak Valid", "Pilih Workbook yang tersedia.")
+            return
+        self._pilihan = "sama"
+        self._workbook_id = workbook_id
+        self.accept()
+
+    def hasil(self):
+        return self._pilihan, self._workbook_id
 
 
 class BillingQueueDialog(QDialog):
@@ -2874,6 +2952,201 @@ class TabInvoice(QWidget):
             return "baru"
         return None
 
+    def buat_invoice_dari_manifest(self, data_resi):
+        """Buat Invoice dari satu Resi Manifest dan pakai Workbook customer bila dipilih."""
+        if (
+            self._sedang_menyimpan_invoice
+            or self._pending_workbook_capture
+            or self._pending_workbook_rename
+        ):
+            QMessageBox.information(
+                self, "Penyimpanan Berlangsung",
+                "Tunggu proses Simpan Workbook selesai sebelum membuat Invoice dari Manifest.",
+            )
+            return False
+
+        data = dict(data_resi or {})
+        nomor_resi = str(data.get("no_resi") or "").strip().upper()
+        if not nomor_resi:
+            QMessageBox.warning(self, "Resi Tidak Valid", "Nomor Resi tidak tersedia.")
+            return False
+
+        # Periksa revision sebelum memulai dialog. terima_data_baru juga
+        # memeriksanya kembali sebelum data dimasukkan ke sheet.
+        expected_revision = data.get("revision")
+        if expected_revision not in (None, ""):
+            cocok, revision_sekarang = db_service.cek_revision_resi(
+                nomor_resi, expected_revision, data.get("kode_cabang")
+            )
+            if not cocok:
+                QMessageBox.warning(
+                    self, "Data Resi Sudah Berubah",
+                    f"Resi {nomor_resi} berubah sejak Manifest dimuat "
+                    f"(revision {expected_revision} → {revision_sekarang}). "
+                    "Perbarui Manifest lalu coba kembali.",
+                )
+                return False
+
+        # ensure_loaded() dapat selesai sebelum WebEngine/Univer selesai bootstrap.
+        # Mulai alur interaktif setelah editor benar-benar siap, bukan gagal prematur.
+        QTimer.singleShot(
+            0,
+            lambda payload=data: self._lanjut_buat_invoice_dari_manifest(payload, 0),
+        )
+        return True
+
+    def _lanjut_buat_invoice_dari_manifest(self, data_resi, percobaan=0):
+        """Tunggu Univer siap, lalu tentukan Bill To dan Workbook tujuan."""
+        if (
+            self._sedang_menyimpan_invoice
+            or self._pending_workbook_capture
+            or self._pending_workbook_rename
+        ):
+            QMessageBox.information(
+                self, "Penyimpanan Berlangsung",
+                "Tunggu proses Simpan Workbook selesai sebelum membuat Invoice dari Manifest.",
+            )
+            return
+
+        container = getattr(self, "tabel_item_invoice", None)
+        editor_siap = bool(
+            container
+            and getattr(container, "using_univer", False)
+            and getattr(container, "_web_ready", True)
+            and getattr(container, "_grid_ready", True)
+        )
+        if not editor_siap:
+            if percobaan < 80:
+                QTimer.singleShot(
+                    100,
+                    lambda payload=dict(data_resi): self._lanjut_buat_invoice_dari_manifest(
+                        payload, percobaan + 1
+                    ),
+                )
+                return
+            detail = str(getattr(container, "_last_error", "") or "").strip()
+            pesan = (
+                "Editor Univer belum siap sehingga Resi tidak dimasukkan ke Invoice. "
+                "Gunakan tombol 'Coba Muat Ulang Univer' bila tersedia, lalu ulangi dari Manifest."
+            )
+            if detail:
+                pesan += "\n\nDetail: " + detail
+            QMessageBox.warning(self, "Univer Belum Siap", pesan)
+            return
+
+        data = dict(data_resi or {})
+        nomor_resi = str(data.get("no_resi") or "").strip().upper()
+        pengirim_default = " ".join(str(data.get("pengirim") or "").strip().upper().split())
+        dialog_client = DialogPilihClientBilling(
+            [data], self,
+            default_client=pengirim_default,
+            default_label="PENGIRIM",
+        )
+        if dialog_client.exec() != QDialog.DialogCode.Accepted:
+            return
+        nama_customer = dialog_client.get_nama_client()
+        if not nama_customer:
+            return
+
+        try:
+            daftar_workbook = db_service.cari_workbook_invoice_untuk_customer(
+                nama_customer
+            )
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Gagal Mencari Workbook Customer",
+                f"Data Workbook untuk {nama_customer} belum dapat diperiksa. "
+                f"Invoice tidak dibuat.\n\n{exc}",
+            )
+            return
+
+        tujuan = "baru"
+        workbook_id = ""
+        if daftar_workbook:
+            dialog_workbook = DialogPilihWorkbookCustomer(
+                nama_customer, daftar_workbook, self
+            )
+            if dialog_workbook.exec() != QDialog.DialogCode.Accepted:
+                return
+            tujuan, workbook_id = dialog_workbook.hasil()
+            if tujuan not in {"baru", "sama"}:
+                return
+        else:
+            QMessageBox.information(
+                self, "Workbook Baru",
+                f"Belum ada Invoice tersimpan dengan nama customer persis '{nama_customer}'. "
+                "Invoice ini akan dibuat dalam Workbook baru.",
+            )
+
+        jenis_pajak = self._kelas_pajak_invoice(data.get("jenis_pajak"))
+        if tujuan == "baru":
+            if not self.buat_invoice_baru():
+                return
+            berhasil = self._isi_sheet_aktif_dari_resi(
+                nama_customer, [data], jenis_pajak
+            )
+            if not berhasil:
+                QMessageBox.warning(
+                    self, "Gagal Mengisi Invoice",
+                    f"Invoice baru belum berhasil diisi dengan Resi {nomor_resi}.",
+                )
+            return
+
+        if not workbook_id:
+            QMessageBox.warning(self, "Workbook Tidak Valid", "Identitas Workbook tujuan kosong.")
+            return
+        if not self.load_workbook_invoice(workbook_id):
+            return
+
+        # Restore Univer berlangsung asinkron. Tunggu sampai Workbook dan sheet
+        # aktif pulih sebelum mengambil snapshot dan membuat sheet baru.
+        def _tambah_sheet_setelah_restore(percobaan_restore=0):
+            container_aktif = self.tabel_item_invoice
+            siap = bool(
+                str(self.workbook_id_aktif or "").strip() == workbook_id
+                and not self._workbook_restore_pending
+                and not self._pending_workbook_capture
+                and str(self._active_workbook_sheet_id or "").strip()
+                and getattr(container_aktif, "using_univer", False)
+                and getattr(container_aktif, "_web_ready", True)
+                and getattr(container_aktif, "_grid_ready", True)
+            )
+            if not siap:
+                if percobaan_restore >= 80:
+                    QMessageBox.warning(
+                        self, "Workbook Belum Siap",
+                        "Workbook customer sudah dipilih, tetapi Univer belum selesai "
+                        "memulihkan sheet. Tidak ada Resi yang dimasukkan. Coba ulangi dari Manifest.",
+                    )
+                    return
+                QTimer.singleShot(
+                    100,
+                    lambda: _tambah_sheet_setelah_restore(percobaan_restore + 1),
+                )
+                return
+
+            def _isi_sheet_baru():
+                berhasil = self._isi_sheet_aktif_dari_resi(
+                    nama_customer, [data], jenis_pajak, pertahankan_template=True
+                )
+                if not berhasil:
+                    QMessageBox.warning(
+                        self, "Gagal Mengisi Invoice",
+                        f"Sheet baru sudah dibuat, tetapi Resi {nomor_resi} belum berhasil dimasukkan. "
+                        "Periksa sheet DRAFT sebelum melanjutkan.",
+                    )
+
+            if not self.tambah_invoice_sheet(
+                on_added=_isi_sheet_baru,
+                nama_client=nama_customer,
+            ):
+                QMessageBox.warning(
+                    self, "Gagal Membuat Sheet Invoice",
+                    "Workbook customer berhasil dibuka, tetapi sheet Invoice baru tidak dapat dibuat.",
+                )
+
+        QTimer.singleShot(300, _tambah_sheet_setelah_restore)
+
     def buka_billing_queue(self):
         if (
             self._sedang_menyimpan_invoice
@@ -3599,8 +3872,10 @@ class TabInvoice(QWidget):
             nama_client_bersih, data_resi, jenis_pajak_sumber
         )
 
-    def _isi_sheet_aktif_dari_resi(self, nama_client, data_resi, jenis_pajak_sumber):
-        """Isi satu sheet aktif dari Billing Queue tanpa mereset workbook induk."""
+    def _isi_sheet_aktif_dari_resi(
+        self, nama_client, data_resi, jenis_pajak_sumber, *, pertahankan_template=False
+    ):
+        """Isi sheet aktif dari Resi; template sheet tujuan dapat dipertahankan."""
         self.no_invoice_aktif = None
         self.txt_no_invoice.clear()
         self.status_invoice_aktif = "DRAFT"
@@ -3618,9 +3893,12 @@ class TabInvoice(QWidget):
         try:
             self._invoice_dari_resi = True
             self.txt_client.setText(str(nama_client or "").strip().upper())
-            self.cmb_tipe_invoice.setCurrentText("Standar")
-            self.current_template_override = None
-            self.apply_template(preserve_rows=False)
+            if not pertahankan_template:
+                self.cmb_tipe_invoice.setCurrentText("Standar")
+                self.current_template_override = None
+                self.apply_template(preserve_rows=False)
+            # Jalur Workbook customer yang sudah ada memakai template yang
+            # diwariskan oleh sheet baru dari sheet sumber. Jangan reset ke Standar.
             self._sedang_memuat_item = True
 
             self.tabel_item_invoice.setUpdatesEnabled(False)
@@ -4291,6 +4569,21 @@ class TabInvoice(QWidget):
             self._jadwalkan_preview_no_invoice()
         QTimer.singleShot(0, self.hitung_ulang_total_tagihan)
 
+    def _invalidasi_cache_buku_gudang_setelah_invoice(self):
+        """Tandai cache Buku Gudang usang setelah Invoice melengkapi data Resi."""
+        try:
+            window = self.window()
+            page = getattr(window, "tab_buku_gudang", None)
+            getter = getattr(window, "_konten_tab", None)
+            widget = getter(page, muat=False) if page is not None and callable(getter) else None
+            invalidate = getattr(widget, "invalidate_data_cache", None)
+            if callable(invalidate):
+                # Invoice sedang aktif sehingga Buku Gudang biasanya tersembunyi.
+                # Cache cukup ditandai usang dan akan dibaca ulang saat tab dibuka.
+                invalidate(refresh_active=False)
+        except Exception as exc:
+            print(f"[INVOICE] Cache Buku Gudang belum dapat diinvalidasi: {exc}")
+
     def _simpan_payload_workbook(self, payload):
         sheets = payload.get("sheets")
         if not isinstance(sheets, list) or not sheets:
@@ -4483,6 +4776,7 @@ class TabInvoice(QWidget):
         self.workbook_id_aktif = hasil.get("workbook_id")
         self.no_workbook_aktif = hasil.get("no_workbook")
         self._workbook_client_default = workbook_client
+        self._invalidasi_cache_buku_gudang_setelah_invoice()
 
         # Database returns the authoritative name for every sheet. A newly
         # persisted sheet is renamed only after its invoice number has been
@@ -4871,7 +5165,9 @@ class TabInvoice(QWidget):
         date_payment.setDisplayFormat("dd/MM/yyyy")
         terapkan_style_kalender(date_payment, is_dark=self._tema_gelap_aktif())
         cmb_metode = QComboBox()
-        cmb_metode.addItems(["TRANSFER", "TUNAI", "LAINNYA"])
+        # Tambahkan bank yang dipakai operasional tanpa menghilangkan pilihan
+        # legacy (TRANSFER/TUNAI) agar pencatatan lama tetap konsisten.
+        cmb_metode.addItems(["TRANSFER", "MANDIRI", "BCA", "CASH", "TUNAI", "LAINNYA"])
         txt_referensi = QLineEdit()
         txt_referensi.setPlaceholderText("Nomor referensi / bukti (opsional)")
         txt_catatan = QLineEdit()

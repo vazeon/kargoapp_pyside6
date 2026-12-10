@@ -49,7 +49,7 @@ SYNC_COLUMNS = {
         "penerima", "hp_penerima", "alamat_penerima", "kota_tujuan",
         "nama_barang", "koli", "berat", "cbm",
         "ongkir_per_kg", "ongkir_per_cbm", "subtotal_ongkir",
-        "jenis_pajak", "total_ongkir", "pembayaran", "status_resi",
+        "jenis_pajak", "total_ongkir", "pembayaran", "tanggal_pembayaran_resi", "status_resi",
         "foto_bukti", "truk", "ket_buku_gudang", "no_manifest",
         "ket_manifest", "rincian_json", "revision",
         "created_at", "updated_at", "sync_id", "deleted_at",
@@ -438,7 +438,7 @@ def _json_payload(table_name: str, value: Any) -> Dict[str, Any]:
             if key in payload:
                 payload[key] = _to_float(payload.get(key), 0.0)
 
-        for key in ("tanggal_masuk", "tanggal_keluar"):
+        for key in ("tanggal_masuk", "tanggal_keluar", "tanggal_pembayaran_resi"):
             if key in payload:
                 payload[key] = _to_date_or_none(payload.get(key))
 
@@ -3376,16 +3376,18 @@ def _apply_remote_resi(conn, payload: Dict[str, Any]) -> None:
         "hp_pengirim", "alamat_pengirim", "kota_asal", "penerima", "hp_penerima",
         "alamat_penerima", "kota_tujuan", "nama_barang", "koli", "berat", "cbm",
         "ongkir_per_kg", "ongkir_per_cbm", "subtotal_ongkir", "jenis_pajak",
-        "total_ongkir", "pembayaran", "status_resi", "foto_bukti", "truk",
+        "total_ongkir", "pembayaran", "tanggal_pembayaran_resi", "status_resi", "foto_bukti", "truk",
         "ket_buku_gudang", "no_manifest", "ket_manifest", "rincian_json", "is_synced",
         "revision", "created_at", "updated_at", "sync_id", "deleted_at",
         "created_by_user_id", "created_by_username", "created_by_name",
         "updated_by_user_id", "updated_by_username", "updated_by_name",
     ]
     values = [payload.get(c) for c in columns]
-    if isinstance(values[28], (dict, list)):
-        values[28] = json.dumps(values[28], ensure_ascii=False)
-    values[29] = 1
+    index_rincian = columns.index("rincian_json")
+    index_synced = columns.index("is_synced")
+    if isinstance(values[index_rincian], (dict, list)):
+        values[index_rincian] = json.dumps(values[index_rincian], ensure_ascii=False)
+    values[index_synced] = 1
     conn.execute(
         f"""
         INSERT INTO data_resi ({', '.join(columns)})
@@ -3633,7 +3635,7 @@ def _apply_remote_master_penerima(conn, payload: Dict[str, Any], *, force: bool 
     if existing and existing[0] != id_penerima:
         id_penerima = existing[0]
     columns = ["id_penerima","kode_cabang","nama","no_hp","alamat","kota","provinsi","total_transaksi","pembayaran","status_tagihan","sync_id","created_at","updated_at","deleted_at","created_by_user_id","created_by_username","created_by_name","updated_by_user_id","updated_by_username","updated_by_name","is_synced"]
-    values = (id_penerima, branch, name, payload.get("no_hp"), payload.get("alamat"), payload.get("kota"), payload.get("provinsi"), _to_int(payload.get("total_transaksi"),0), str(payload.get("pembayaran") or "TF / INVOICE"), str(payload.get("status_tagihan") or "NORMAL"), sid, payload.get("created_at"), payload.get("updated_at"), payload.get("deleted_at"), payload.get("created_by_user_id"), payload.get("created_by_username"), payload.get("created_by_name"), payload.get("updated_by_user_id"), payload.get("updated_by_username"), payload.get("updated_by_name"), 1)
+    values = (id_penerima, branch, name, payload.get("no_hp"), payload.get("alamat"), payload.get("kota"), payload.get("provinsi"), _to_int(payload.get("total_transaksi"),0), str(payload.get("pembayaran") or "TF (INVOICE)").strip().upper().replace("TF / INVOICE", "TF (INVOICE)"), str(payload.get("status_tagihan") or "NORMAL"), sid, payload.get("created_at"), payload.get("updated_at"), payload.get("deleted_at"), payload.get("created_by_user_id"), payload.get("created_by_username"), payload.get("created_by_name"), payload.get("updated_by_user_id"), payload.get("updated_by_username"), payload.get("updated_by_name"), 1)
     _sqlite_master_upsert(conn,"master_penerima",columns,values,["id_penerima"],[c for c in columns if c != "id_penerima"])
     return True
 

@@ -677,7 +677,7 @@ class TabResi(QWidget):
             self._perbarui_total_saat_jenis_transaksi_berubah
         )
         self.cb_payment = QComboBox()
-        self.cb_payment.addItems(["TF / INVOICE", "CASH"])
+        self.cb_payment.addItems(["TF (INVOICE)", "TF (RESI)", "CASH"])
         self.btn_clear_finance = self._buat_tombol_clear_container(
             self.group_finance,
             "Reset detail ongkir",
@@ -2945,7 +2945,9 @@ class TabResi(QWidget):
         with blokir_signal_sementara(self.cb_pajak):
             self.cb_pajak.setCurrentIndex(1 if is_pajak and self.cb_pajak.count() > 1 else 0)
         if len(row) > 13 and row[13] is not None:
-            self._pilih_combo_berdasarkan_teks(self.cb_payment, str(row[13]))
+            self._pilih_combo_berdasarkan_teks(
+                self.cb_payment, db_service.normalisasi_metode_pembayaran(str(row[13]))
+            )
         return is_pajak
 
     def _isi_ongkir_edit_dari_row(self, row, is_pajak):

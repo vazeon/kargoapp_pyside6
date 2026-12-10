@@ -312,7 +312,7 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
 
     @staticmethod
     def _daftar_pembayaran_session():
-        return ["TF / INVOICE", "CASH"]
+        return ["TF (INVOICE)", "TF (RESI)", "CASH"]
 
     @staticmethod
     def _filter_tabel(tabel, keyword, columns):
@@ -398,7 +398,9 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
         kota = str(data[4]).upper() if data[4] else ""
         provinsi = str(data[5]).upper() if data[5] else ""
         total_transaksi = str(data[6]) if data[6] else "0"
-        pembayaran = str(data[7]).upper() if data[7] else "TF / INVOICE"
+        pembayaran = db_service.normalisasi_metode_pembayaran(
+            data[7] if data[7] else None
+        )
         status = str(data[8]).strip().upper() if data[8] else "NORMAL"
         return (
             str(baris + 1), id_penerima, nama, no_hp, alamat, kota,
@@ -449,6 +451,8 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
             fields["kota"].setText(str(initial_data.get("kota", "") or ""))
             for key in ("provinsi", "pembayaran"):
                 value = str(initial_data.get(key, "") or "").strip().upper()
+                if key == "pembayaran":
+                    value = db_service.normalisasi_metode_pembayaran(value)
                 combo = fields[key]
                 idx = combo.findText(value, Qt.MatchFlag.MatchFixedString)
                 if idx < 0 and value:
@@ -487,7 +491,7 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
         alamat = fields["alamat"].text().strip().upper()
         kota = fields["kota"].text().strip().upper()
         provinsi = fields["provinsi"].currentText().strip().upper()
-        pembayaran = fields["pembayaran"].currentText().strip().upper() or "TF / INVOICE"
+        pembayaran = fields["pembayaran"].currentText().strip().upper() or "TF (INVOICE)"
         if not nama:
             QMessageBox.warning(dialog, "Data Belum Lengkap", "Nama penerima wajib diisi.")
             fields["nama"].setFocus()
@@ -549,7 +553,7 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
         alamat = fields["alamat"].text().strip().upper()
         kota = fields["kota"].text().strip().upper()
         provinsi = fields["provinsi"].currentText().strip().upper()
-        pembayaran = fields["pembayaran"].currentText().strip().upper() or "TF / INVOICE"
+        pembayaran = fields["pembayaran"].currentText().strip().upper() or "TF (INVOICE)"
         if not nama:
             QMessageBox.warning(dialog, "Data Belum Lengkap", "Nama penerima wajib diisi.")
             fields["nama"].setFocus()

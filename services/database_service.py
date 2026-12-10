@@ -8,10 +8,12 @@ import re
 import sys
 import uuid
 import time
+from datetime import datetime
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from functools import wraps
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from audit_context import install_sqlite_audit_functions
 from config import CURRENT_SESSION, DATA_CLIENT, CENTRAL_BRANCH_ROLES, BRANCH_ACCESS_VIEW, cabang_boleh_tulis, mode_akses_cabang
 from supabase_client import SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, supabase
@@ -85,6 +87,22 @@ def _text(value):
 
 def _upper(value):
     return _text(value).upper()
+
+
+def normalisasi_metode_pembayaran(value, default="TF (INVOICE)"):
+    """Normalisasi label metode pembayaran, termasuk label lama tanpa migrasi."""
+    raw = _upper(value)
+    aliases = {
+        "TF / INVOICE": "TF (INVOICE)",
+        "TF/INVOICE": "TF (INVOICE)",
+        "TRANSFER / INVOICE": "TF (INVOICE)",
+        "TF / RESI": "TF (RESI)",
+        "TF/RESI": "TF (RESI)",
+    }
+    normalized = aliases.get(raw, raw)
+    if normalized:
+        return normalized
+    return _upper(default) if default is not None else ""
 
 def _audit_actor_values():
     """Ambil snapshot user aktif untuk penulisan record lokal.
@@ -1177,6 +1195,12 @@ def _nomor_resi_atomic_cursor(cursor, data, kode_cabang, fallback_no_resi):
         ) from exc
 
 def _insert_resi_baru(cursor, data, no_resi, kode_cabang):
+    metode_pembayaran = normalisasi_metode_pembayaran(
+        data.get("pembayaran"), default=""
+    )
+    tanggal_pembayaran_resi = (
+        datetime.now().strftime("%Y-%m-%d") if metode_pembayaran == "CASH" else None
+    )
     cursor.execute(
         """
         INSERT INTO data_resi (
@@ -1185,11 +1209,11 @@ def _insert_resi_baru(cursor, data, no_resi, kode_cabang):
             penerima, hp_penerima, alamat_penerima, kota_tujuan,
             nama_barang, berat, koli, cbm,
             ongkir_per_kg, ongkir_per_cbm, subtotal_ongkir, jenis_pajak, total_ongkir,
-            pembayaran, status_resi, foto_bukti, rincian_json, sync_id,
+            pembayaran, tanggal_pembayaran_resi, status_resi, foto_bukti, rincian_json, sync_id,
             created_by_user_id, created_by_username, created_by_name,
             updated_by_user_id, updated_by_username, updated_by_name, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 'DI GUDANG', 'BELUM', ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         """,
         (
@@ -1208,7 +1232,8 @@ def _insert_resi_baru(cursor, data, no_resi, kode_cabang):
             data.get("subtotal_ongkir", 0),
             str(data.get("jenis_pajak", "NONPAJAK")).strip().upper() or "NONPAJAK",
             data.get("total_ongkir", 0),
-            str(data.get("pembayaran", "")).strip().upper(),
+            metode_pembayaran,
+            tanggal_pembayaran_resi,
             data.get("rincian_json", "[]"),
             str(data.get("sync_id") or uuid.uuid4()),
             *tuple(
@@ -1330,6 +1355,114 @@ def _upsert_master_pengirim_resi(cursor, data, kode_cabang):
         ),
     )
 
+def set_tanggal_pembayaran_tf_resi(
+    no_resi, kode_cabang, tanggal=None, *, expected_revision=None
+):
+    """Tandai/lepaskan pelunasan TF (RESI) satu kali, dengan audit dan Sync.
+
+    ``tanggal`` harus ISO YYYY-MM-DD untuk menandai lunas. Nilai None mengoreksi
+    penandaan menjadi menunggu. API menolak Resi yang sudah terhubung ke Invoice.
+    """
+    nomor = str(no_resi or "").strip().upper()
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if not nomor or not cabang:
+        return False
+    tanggal_baru = str(tanggal or "").strip() or None
+    if tanggal_baru:
+        try:
+            tanggal_terpilih = datetime.strptime(tanggal_baru, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("Tanggal pembayaran harus berformat YYYY-MM-DD.")
+        if tanggal_terpilih > datetime.now().date():
+            raise ValueError("Tanggal pembayaran tidak boleh lebih dari hari ini.")
+    try:
+        _pastikan_boleh_tulis_cabang(cabang)
+    except PermissionError:
+        return False
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        row = cursor.execute(
+            """SELECT pembayaran, tanggal_pembayaran_resi, revision, deleted_at
+               FROM data_resi WHERE no_resi=? AND kode_cabang=? LIMIT 1""",
+            (nomor, cabang),
+        ).fetchone()
+        if row is None or str(row[3] or "").strip():
+            conn.rollback()
+            return False
+        metode = normalisasi_metode_pembayaran(row[0], default="")
+        if metode != "TF (RESI)":
+            conn.rollback()
+            raise ValueError(
+                f"Resi {nomor} tidak menggunakan metode TF (RESI). Status pembayaran tidak diubah."
+            )
+
+        invoice_aktif = cursor.execute(
+            """SELECT 1
+               FROM invoice_resi ir
+               JOIN invoice_header ih ON ih.no_invoice = ir.no_invoice
+               WHERE UPPER(TRIM(ir.no_resi)) = ?
+                 AND (ir.kode_cabang IS NULL OR UPPER(TRIM(ir.kode_cabang)) = ?)
+                 AND UPPER(TRIM(COALESCE(ih.status, ''))) <> 'BATAL'
+               LIMIT 1""",
+            (nomor, cabang),
+        ).fetchone()
+        if invoice_aktif:
+            conn.rollback()
+            raise ValueError(
+                f"Resi {nomor} sudah terhubung ke Invoice aktif. Pelunasannya mengikuti Invoice."
+            )
+
+        revision_lama = int(row[2] or 0)
+        if expected_revision is not None:
+            try:
+                expected = int(expected_revision)
+            except (TypeError, ValueError):
+                conn.rollback()
+                return False
+            if revision_lama != expected:
+                conn.rollback()
+                return False
+
+        tanggal_lama = str(row[1] or "").strip() or None
+        if tanggal_lama == tanggal_baru:
+            conn.commit()
+            return True
+
+        snapshot_lama = _snapshot_resi_untuk_audit(cursor, nomor, cabang)
+        cursor.execute(
+            """UPDATE data_resi
+               SET tanggal_pembayaran_resi=?, revision=revision+1,
+                   is_synced=0, updated_at=CURRENT_TIMESTAMP
+               WHERE no_resi=? AND kode_cabang=? AND revision=?""",
+            (tanggal_baru, nomor, cabang, revision_lama),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            return False
+        snapshot_baru = _snapshot_resi_untuk_audit(cursor, nomor, cabang)
+        _catat_audit_resi(
+            cursor,
+            kode_cabang=cabang,
+            no_resi_lama=nomor,
+            no_resi_baru=nomor,
+            sumber="MANIFEST_PENAGIHAN_PEMBAYARAN_RESI",
+            snapshot_lama=snapshot_lama,
+            snapshot_baru=snapshot_baru,
+        )
+        conn.commit()
+        return True
+    except Exception:
+        if conn and conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        _close(conn)
+
+
 def _hitung_total_transaksi_penerima_cursor(cursor, nama, kode_cabang):
     """Hitung transaksi penerima yang masih aktif pada cabang terkait.
 
@@ -1377,7 +1510,7 @@ def _upsert_master_penerima_resi(cursor, data, kode_cabang):
     hp_input = str(data.get("hp_penerima", "")).strip() or None
     alamat_input = str(data.get("alamat_penerima", "")).strip().upper() or None
     kota_input = kota or None
-    pembayaran_input = str(data.get("pembayaran", "")).strip().upper() or None
+    pembayaran_input = normalisasi_metode_pembayaran(data.get("pembayaran"), default="") or None
 
     row = cursor.execute(
         """
@@ -1417,7 +1550,7 @@ def _upsert_master_penerima_resi(cursor, data, kode_cabang):
             _norm_upper(alamat_lama),
             _norm_upper(kota_lama),
             _norm_upper(provinsi_lama),
-            _norm_upper(pembayaran_lama),
+            _norm_upper(normalisasi_metode_pembayaran(pembayaran_lama, default="")),
             int(total_lama or 0),
         )
         nilai_baru = (
@@ -1446,7 +1579,7 @@ def _upsert_master_penerima_resi(cursor, data, kode_cabang):
             )
         return
 
-    pembayaran_baru = pembayaran_input or "TF / INVOICE"
+    pembayaran_baru = pembayaran_input or "TF (INVOICE)"
     cursor.execute(
         """
         INSERT INTO master_penerima (
@@ -1611,7 +1744,7 @@ def _upsert_master_penerima_dari_buku_gudang(cursor, data, kode_cabang):
         (
             f"CNE-{uuid.uuid4().hex[:12].upper()}", kode_cabang, nama,
             no_hp_input, alamat_input, kota_input, provinsi_input, int(total or 0),
-            str(data.get("pembayaran") or "TF / INVOICE").strip().upper(),
+            normalisasi_metode_pembayaran(data.get("pembayaran")),
             str(uuid.uuid4()),
         ),
     )
@@ -1840,7 +1973,7 @@ _AUDIT_RESI_HEADER_FIELDS = (
     "pengirim", "hp_pengirim", "alamat_pengirim", "kota_asal",
     "penerima", "hp_penerima", "alamat_penerima", "kota_tujuan",
     "ongkir_per_kg", "ongkir_per_cbm", "subtotal_ongkir", "jenis_pajak",
-    "total_ongkir", "pembayaran", "ket_buku_gudang",
+    "total_ongkir", "pembayaran", "tanggal_pembayaran_resi", "ket_buku_gudang",
     "no_manifest", "ket_manifest",
 )
 
@@ -2363,7 +2496,7 @@ def _update_transaksi_resi_cursor(
     """Jalankan isi transaksi edit Resi memakai cursor aktif."""
     row_lama = cursor.execute(
         """
-        SELECT penerima, revision
+        SELECT penerima, revision, pembayaran, tanggal_pembayaran_resi
         FROM data_resi
         WHERE no_resi = ? AND kode_cabang = ?
         LIMIT 1
@@ -2400,6 +2533,27 @@ def _update_transaksi_resi_cursor(
             cursor, no_resi_lama, no_resi_baru, kode_cabang
         )
 
+    metode_pembayaran_baru = normalisasi_metode_pembayaran(
+        data.get("pembayaran"), default=""
+    )
+    metode_pembayaran_lama = normalisasi_metode_pembayaran(
+        row_lama[2], default=""
+    )
+    tanggal_pembayaran_lama = str(row_lama[3] or "").strip() or None
+    if metode_pembayaran_baru == "CASH":
+        tanggal_pembayaran_baru = (
+            tanggal_pembayaran_lama
+            if metode_pembayaran_lama == "CASH" and tanggal_pembayaran_lama
+            else datetime.now().strftime("%Y-%m-%d")
+        )
+    elif metode_pembayaran_baru == "TF (RESI)":
+        tanggal_pembayaran_baru = (
+            tanggal_pembayaran_lama
+            if metode_pembayaran_lama == "TF (RESI)" else None
+        )
+    else:
+        tanggal_pembayaran_baru = None
+
     cursor.execute(
         """
         UPDATE data_resi
@@ -2409,7 +2563,7 @@ def _update_transaksi_resi_cursor(
             nama_barang = ?, berat = ?, koli = ?, cbm = ?,
             ongkir_per_kg = ?, ongkir_per_cbm = ?, subtotal_ongkir = ?,
             jenis_pajak = ?, total_ongkir = ?,
-            pembayaran = ?, rincian_json = ?,
+            pembayaran = ?, tanggal_pembayaran_resi = ?, rincian_json = ?,
             is_synced = 0, revision = revision + 1,
             updated_at = CURRENT_TIMESTAMP
         WHERE no_resi = ? AND kode_cabang = ?
@@ -2433,7 +2587,8 @@ def _update_transaksi_resi_cursor(
             data.get("subtotal_ongkir", 0),
             jenis_pajak,
             data.get("total_ongkir", 0),
-            str(data.get("pembayaran", "")).strip().upper(),
+            metode_pembayaran_baru,
+            tanggal_pembayaran_baru,
             data.get("rincian_json", "[]"),
             no_resi,
             kode_cabang,
@@ -2607,7 +2762,7 @@ BUKU_GUDANG_SQL_FILTER_MAPPING = {
     BukuGudangFilter.BERAT: "COALESCE(d.berat, r.berat)",
     BukuGudangFilter.CBM: "COALESCE(d.cbm, r.cbm)",
     BukuGudangFilter.ONGKIR: "r.total_ongkir",
-    BukuGudangFilter.PEMBAYARAN: "r.pembayaran",
+    BukuGudangFilter.PEMBAYARAN: "CASE WHEN UPPER(TRIM(COALESCE(r.pembayaran, ''))) IN ('TF / INVOICE', 'TF/INVOICE') THEN 'TF (INVOICE)' ELSE UPPER(TRIM(COALESCE(r.pembayaran, ''))) END",
     BukuGudangFilter.KETERANGAN: "r.ket_buku_gudang",
 }
 
@@ -2936,7 +3091,7 @@ _BUKU_GUDANG_HEADER_FIELDS = {
     "pengirim", "hp_pengirim", "alamat_pengirim", "kota_asal",
     "penerima", "hp_penerima", "alamat_penerima", "kota_tujuan",
     "ongkir_per_kg", "ongkir_per_cbm", "jenis_pajak",
-    "total_ongkir", "pembayaran", "ket_buku_gudang",
+    "total_ongkir", "pembayaran", "tanggal_pembayaran_resi", "ket_buku_gudang",
     "no_manifest", "ket_manifest",
 }
 _BUKU_GUDANG_ITEM_FIELDS = {"nama_barang", "koli", "berat", "cbm"}
@@ -2959,7 +3114,9 @@ def _siapkan_update_buku_gudang(updates_dict, barang_payload):
     return safe_updates, item_updates
 
 def _sesuaikan_subtotal_buku_gudang(safe_updates, jenis_pajak):
-    if "total_ongkir" not in safe_updates:
+    if "total_ongkir" not in safe_updates or "subtotal_ongkir" in safe_updates:
+        # Bila pemanggil menyediakan keduanya, subtotal tersebut adalah nilai
+        # eksplisit dan tidak boleh ditimpa hasil kalkulasi balik dari total.
         return
     try:
         total_baru = max(0, int(float(safe_updates.get("total_ongkir") or 0)))
@@ -3048,13 +3205,15 @@ def _update_buku_gudang_cursor(
     detail_id,
     expected_revision,
     detail_barang=None,
+    audit_source="BUKU_GUDANG",
 ):
     """Jalankan isi transaksi edit Buku Gudang memakai cursor aktif."""
     no_resi_lama = str(no_resi or "").strip().upper()
     no_resi = no_resi_lama
     row_lama = cursor.execute(
         """
-        SELECT tanggal_masuk, status_resi, penerima, jenis_pajak, revision
+        SELECT tanggal_masuk, status_resi, penerima, jenis_pajak, revision,
+               pembayaran, tanggal_pembayaran_resi
         FROM data_resi
         WHERE no_resi = ? AND kode_cabang = ?
         LIMIT 1
@@ -3070,6 +3229,8 @@ def _update_buku_gudang_cursor(
         "penerima": row_lama[2],
         "jenis_pajak": str(row_lama[3] or "NONPAJAK").strip().upper(),
         "revision": int(row_lama[4] or 0),
+        "pembayaran": normalisasi_metode_pembayaran(row_lama[5], default=""),
+        "tanggal_pembayaran_resi": str(row_lama[6] or "").strip() or None,
     }
     snapshot_audit_lama = _snapshot_resi_untuk_audit(
         cursor, no_resi, kode_cabang
@@ -3098,6 +3259,25 @@ def _update_buku_gudang_cursor(
             no_resi = _rename_resi_aman(
                 cursor, no_resi_lama, no_resi_target, kode_cabang
             )
+
+    if "pembayaran" in safe_updates:
+        metode_baru = normalisasi_metode_pembayaran(
+            safe_updates.get("pembayaran"), default=""
+        )
+        metode_lama = lama["pembayaran"]
+        tanggal_lama = lama["tanggal_pembayaran_resi"]
+        if metode_baru == "CASH":
+            tanggal_pembayaran_baru = (
+                tanggal_lama if metode_lama == "CASH" and tanggal_lama
+                else datetime.now().strftime("%Y-%m-%d")
+            )
+        elif metode_baru == "TF (RESI)":
+            tanggal_pembayaran_baru = (
+                tanggal_lama if metode_lama == "TF (RESI)" else None
+            )
+        else:
+            tanggal_pembayaran_baru = None
+        safe_updates["tanggal_pembayaran_resi"] = tanggal_pembayaran_baru
 
     if safe_updates:
         fields = [f"{column} = ?" for column in safe_updates]
@@ -3211,7 +3391,7 @@ def _update_buku_gudang_cursor(
         kode_cabang=kode_cabang,
         no_resi_lama=no_resi_lama,
         no_resi_baru=no_resi,
-        sumber="BUKU_GUDANG",
+        sumber=audit_source,
         snapshot_lama=snapshot_audit_lama,
         snapshot_baru=snapshot_audit_baru,
     )
@@ -3333,7 +3513,7 @@ def _siapkan_daftar_detail_buku_gudang(detail_barang):
 
 def update_baris_buku_gudang(
     no_resi, kode_cabang, updates_dict, barang_payload=None, detail_id=None,
-    expected_revision=None, *, detail_barang=None,
+    expected_revision=None, *, detail_barang=None, audit_source="BUKU_GUDANG",
 ):
     """Simpan header dan detail secara atomic, dengan pemeriksaan revision."""
 
@@ -3372,6 +3552,7 @@ def update_baris_buku_gudang(
             detail_id,
             expected_revision,
             detail_barang,
+            audit_source=audit_source,
         )
         if not berhasil:
             conn.rollback()
@@ -5182,6 +5363,271 @@ def _sumber_resi_dari_header_items(items):
     return sumber
 
 
+def _metadata_kolom_invoice(metadata_json):
+    """Ambil definisi kolom template Invoice untuk memetakan data operasional."""
+    try:
+        metadata = json.loads(str(metadata_json or "{}"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        metadata = {}
+    if not isinstance(metadata, dict):
+        return []
+    template = metadata.get("template_config")
+    if not isinstance(template, dict):
+        return []
+    columns = template.get("columns")
+    return [column for column in columns if isinstance(column, dict)] if isinstance(columns, list) else []
+
+
+def _semantic_key_invoice(columns, semantic):
+    """Cari key kolom invoice berdasarkan key baku atau judul kolom template."""
+    aliases = {
+        "resi": {"resi", "no_resi", "nomor_resi"},
+        "koli": {"package", "koli", "packages", "quantity", "qty", "jumlah_koli"},
+        "berat": {"weight", "berat", "berat_kg", "kg"},
+        "cbm": {"volume", "cbm", "kubik", "kubikasi", "m3", "m³"},
+        "tagihan": {"amount", "tagihan", "ongkir", "total_ongkir", "total_amount"},
+    }
+    title_tokens = {
+        "resi": ("RESI",),
+        "koli": ("KOLI", "PAKET", "QUANTITY", "QTY"),
+        "berat": ("BERAT", "WEIGHT"),
+        "cbm": ("KUBIK", "VOLUME", "CBM", "M3", "M³"),
+        "tagihan": ("AMOUNT", "TAGIHAN", "ONGKIR", "TOTAL"),
+    }
+    for column in columns:
+        key = str(column.get("key") or "").strip()
+        title = str(column.get("title") or "").strip().upper()
+        key_normal = key.casefold()
+        if key_normal in aliases.get(semantic, set()):
+            return key
+        if any(token in title for token in title_tokens.get(semantic, ())):
+            return key
+    return ""
+
+
+def _nilai_semantik_invoice(data, columns, semantic):
+    """Baca isi kolom Invoice, termasuk template khusus yang mengganti key."""
+    aliases = {
+        "resi": ("resi", "no_resi", "nomor_resi"),
+        "koli": ("package", "koli", "packages", "quantity", "qty", "jumlah_koli"),
+        "berat": ("weight", "berat", "berat_kg", "kg"),
+        "cbm": ("volume", "cbm", "kubik", "kubikasi", "m3", "m³"),
+        "tagihan": ("amount", "tagihan", "ongkir", "total_ongkir", "total_amount"),
+    }
+    for key in aliases.get(semantic, ()):
+        if key in data and str(data.get(key) or "").strip():
+            return data.get(key)
+    custom_key = _semantic_key_invoice(columns, semantic)
+    if custom_key and custom_key in data:
+        return data.get(custom_key)
+    return None
+
+
+def _decimal_invoice_operasional(value):
+    """Parse angka Invoice gaya Indonesia tanpa mengubah nilai kosong menjadi nol."""
+    text = str(value or "").strip()
+    if not text or text in {"-", "—"}:
+        return None
+    text = re.sub(r"^Rp\s*", "", text, flags=re.IGNORECASE).strip()
+    text = text.replace(" ", "")
+    if "," in text:
+        text = text.replace(".", "").replace(",", ".")
+    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+", text):
+        text = text.replace(".", "")
+    try:
+        number = Decimal(text)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+def _kumpulkan_detail_invoice_per_resi(metadata_json, items, source_resi=None):
+    """Petakan detail Invoice per Resi; kolom kosong sengaja tidak diisi."""
+    columns = _metadata_kolom_invoice(metadata_json)
+    sources = [item for item in (source_resi or []) if isinstance(item, dict)]
+    gunakan_sumber_berurutan = len(sources) == len(items or []) and bool(sources)
+    hasil = {}
+
+    for index, item in enumerate(items or []):
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("data_kolom")
+        if isinstance(raw, dict):
+            data = raw
+        else:
+            try:
+                data = json.loads(str(raw or "{}"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                data = {}
+        if not isinstance(data, dict):
+            continue
+
+        nomor_resi = str(_nilai_semantik_invoice(data, columns, "resi") or "").strip().upper()
+        sumber = data.get("__source_resi__")
+        if not nomor_resi and isinstance(sumber, dict):
+            nomor_resi = str(sumber.get("no_resi") or "").strip().upper()
+        if not nomor_resi and gunakan_sumber_berurutan:
+            nomor_resi = str(sources[index].get("no_resi") or "").strip().upper()
+        if not nomor_resi:
+            continue
+
+        entry = hasil.setdefault(nomor_resi, {
+            "kode_cabang": "",
+            "koli": None,
+            "berat": None,
+            "cbm": None,
+            "tagihan": Decimal(0),
+        })
+        source_item = sumber if isinstance(sumber, dict) else (
+            sources[index] if gunakan_sumber_berurutan else {}
+        )
+        if not entry["kode_cabang"]:
+            entry["kode_cabang"] = str(source_item.get("kode_cabang") or "").strip().upper()
+
+        for semantic in ("koli", "berat", "cbm"):
+            if entry[semantic] is not None:
+                continue
+            value = _decimal_invoice_operasional(
+                _nilai_semantik_invoice(data, columns, semantic)
+            )
+            if value is None:
+                continue
+            if semantic == "koli":
+                if value != value.to_integral_value():
+                    continue
+                entry[semantic] = str(int(value))
+            else:
+                entry[semantic] = float(value)
+
+        amount_raw = _nilai_semantik_invoice(data, columns, "tagihan")
+        amount = _decimal_invoice_operasional(amount_raw)
+        if amount is None:
+            amount = _decimal_invoice_operasional(item.get("nominal"))
+        if amount is not None:
+            entry["tagihan"] += amount
+
+    return hasil
+
+
+def _sinkronkan_data_resi_dari_invoice_cursor(cursor, no_invoice, header, items):
+    """Lengkapi field Resi yang masih kosong dari baris Invoice yang disimpan.
+
+    Perubahan memakai jalur transaksi Buku Gudang yang sama agar revision,
+    data_resi_detail, audit, dan trigger sync_outbox tetap konsisten.
+    """
+    peta = _kumpulkan_detail_invoice_per_resi(
+        header.get("metadata_json"), items, header.get("source_resi")
+    )
+    for nomor_resi, invoice_data in peta.items():
+        query = """
+            SELECT no_resi, kode_cabang, koli, berat, cbm,
+                   total_ongkir, subtotal_ongkir, revision,
+                   nama_barang, rincian_json
+            FROM data_resi
+            WHERE UPPER(no_resi) = UPPER(?)
+              AND COALESCE(TRIM(deleted_at), '') = ''
+        """
+        params = [nomor_resi]
+        kode_cabang_sumber = str(invoice_data.get("kode_cabang") or "").strip().upper()
+        if not kode_cabang_sumber:
+            relation = cursor.execute(
+                """SELECT kode_cabang FROM invoice_resi
+                   WHERE no_invoice = ? AND UPPER(no_resi) = UPPER(?)
+                   LIMIT 1""",
+                (str(no_invoice or "").strip().upper(), nomor_resi),
+            ).fetchone()
+            kode_cabang_sumber = str(relation[0] or "").strip().upper() if relation else ""
+        if kode_cabang_sumber:
+            query += " AND UPPER(kode_cabang) = UPPER(?)"
+            params.append(kode_cabang_sumber)
+        rows = cursor.execute(query + " LIMIT 2", tuple(params)).fetchall()
+        if len(rows) != 1:
+            continue
+
+        row = rows[0]
+        resi_aktif = str(row[0] or "").strip().upper()
+        cabang = str(row[1] or "").strip().upper()
+        if not resi_aktif or not cabang or not cabang_boleh_tulis(cabang):
+            continue
+
+        item_updates = {}
+        if not str(row[2] or "").strip() and invoice_data.get("koli"):
+            item_updates["koli"] = invoice_data["koli"]
+        if Decimal(str(row[3] or 0)) <= 0 and invoice_data.get("berat") is not None:
+            item_updates["berat"] = invoice_data["berat"]
+        if Decimal(str(row[4] or 0)) <= 0 and invoice_data.get("cbm") is not None:
+            item_updates["cbm"] = invoice_data["cbm"]
+
+        # _update_detail_buku_gudang menghitung ulang ringkasan parent dari
+        # data_resi_detail. Untuk Resi lama yang belum mempunyai detail aktif,
+        # bawa nilai parent yang sudah ada ke baris detail baru agar pengisian
+        # satu kolom dari Invoice tidak mengosongkan kolom parent lainnya.
+        detail_rows = _ambil_rows_rincian_resi(cursor, resi_aktif)
+        if item_updates and not detail_rows:
+            try:
+                legacy_rincian = json.loads(str(row[9] or "[]"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                legacy_rincian = []
+            ada_rincian_legacy = isinstance(legacy_rincian, list) and any(
+                isinstance(value, dict) and any(
+                    str(value.get(k) or "").strip()
+                    for k in ("nama", "nama_barang", "qty", "koli", "berat", "cbm")
+                )
+                for value in legacy_rincian
+            )
+            if ada_rincian_legacy:
+                # Struktur rincian lama tidak dirombak otomatis. Nilai tagihan
+                # masih boleh disinkronkan, tetapi detail barang perlu ditinjau.
+                item_updates.clear()
+            else:
+                if "nama_barang" not in item_updates and str(row[8] or "").strip():
+                    item_updates["nama_barang"] = str(row[8]).strip()
+                if "koli" not in item_updates and str(row[2] or "").strip():
+                    item_updates["koli"] = str(row[2]).strip()
+                if "berat" not in item_updates and Decimal(str(row[3] or 0)) > 0:
+                    item_updates["berat"] = float(row[3])
+                if "cbm" not in item_updates and Decimal(str(row[4] or 0)) > 0:
+                    item_updates["cbm"] = float(row[4])
+
+        safe_updates = {}
+        tagihan_lama = max(
+            Decimal(str(row[5] or 0)), Decimal(str(row[6] or 0))
+        )
+        tagihan_invoice = invoice_data.get("tagihan") or Decimal(0)
+        if tagihan_lama <= 0 and tagihan_invoice > 0:
+            # Nilai amount pada baris Invoice adalah subtotal. Untuk Invoice
+            # PPN 1,1%, simpan subtotal dan total inklusif pajak ke data Resi
+            # agar kolom TAGIHAN Manifest tetap konsisten dengan data lama.
+            jenis_pajak_invoice = str(header.get("jenis_pajak") or "").strip().upper()
+            if jenis_pajak_invoice.startswith(("PPN", "PAJAK")):
+                pajak = (tagihan_invoice * Decimal("0.011")).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            else:
+                pajak = Decimal(0)
+            safe_updates["subtotal_ongkir"] = int(tagihan_invoice)
+            safe_updates["total_ongkir"] = int(tagihan_invoice + pajak)
+
+        if not safe_updates and not item_updates:
+            continue
+
+        berhasil = _update_buku_gudang_cursor(
+            cursor,
+            resi_aktif,
+            cabang,
+            safe_updates,
+            item_updates,
+            None,
+            int(row[7] or 0),
+            audit_source="INVOICE",
+        )
+        if not berhasil:
+            logger.warning(
+                "[Invoice] Field Resi %s belum dapat dilengkapi dari Invoice %s.",
+                resi_aktif, no_invoice,
+            )
+
+
 def simpan_workbook_invoice(workbook_data, daftar_sheet):
     """Simpan satu workbook beserta semua invoice-sheet dalam satu transaksi."""
     sheets = [dict(item) for item in (daftar_sheet or []) if isinstance(item, dict)]
@@ -5520,6 +5966,9 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                 detail_changed = _simpan_detail_invoice(cursor, no_invoice, items)
                 relation_changed = _sinkronkan_invoice_resi_cursor(
                     cursor, no_invoice, items, source_resi
+                )
+                _sinkronkan_data_resi_dari_invoice_cursor(
+                    cursor, no_invoice, header, items
                 )
                 if is_update and (detail_changed or relation_changed):
                     _touch_invoice_header_after_child_change(cursor, no_invoice, now)
@@ -6097,6 +6546,55 @@ def ambil_histori_invoice(limit=300, keyword=""):
         ))
     return hasil
 
+def cari_workbook_invoice_untuk_customer(nama_customer, limit=25):
+    """Cari Workbook tersimpan yang memiliki Invoice untuk Bill To persis sama.
+
+    Pencocokan dilakukan pada invoice_header.client (identitas Bill To per-sheet),
+    bukan hanya invoice_workbook.client yang merupakan default workbook. Hanya
+    Invoice bernomor yang dihitung; draft kosong dan Invoice BATAL diabaikan.
+    Hasil diurutkan dari Workbook yang terakhir diperbarui.
+    """
+    customer = " ".join(str(nama_customer or "").strip().upper().split())
+    if not customer:
+        return []
+    try:
+        batas = max(1, min(int(limit), 100))
+    except (TypeError, ValueError):
+        batas = 25
+
+    rows = _fetchall(
+        """
+        SELECT
+            w.workbook_id,
+            COALESCE(w.no_workbook, ''),
+            COALESCE(w.client, ''),
+            COALESCE(w.updated_at, w.created_at, ''),
+            COUNT(DISTINCT h.no_invoice)
+        FROM invoice_workbook AS w
+        JOIN invoice_header AS h ON h.workbook_id = w.workbook_id
+        WHERE UPPER(TRIM(COALESCE(h.client, ''))) = ?
+          AND TRIM(COALESCE(h.no_invoice, '')) <> ''
+          AND UPPER(COALESCE(h.status, '')) <> 'BATAL'
+        GROUP BY w.workbook_id
+        ORDER BY COALESCE(w.updated_at, w.created_at) DESC,
+                 COALESCE(w.no_workbook, '') DESC
+        LIMIT ?
+        """,
+        (customer, batas),
+    ) or []
+    return [
+        {
+            "workbook_id": str(row[0] or "").strip(),
+            "no_workbook": str(row[1] or "").strip(),
+            "client": str(row[2] or "").strip().upper(),
+            "updated_at": str(row[3] or "").strip(),
+            "invoice_count": int(row[4] or 0),
+        }
+        for row in rows
+        if str(row[0] or "").strip()
+    ]
+
+
 def ambil_workbook_id_untuk_invoice(no_invoice):
     """Ambil ID induk Workbook dari salah satu nomor invoice-sheet."""
     invoice = str(no_invoice or "").strip().upper()
@@ -6315,7 +6813,7 @@ def ambil_semua_master_penerima_full(kode_cabang):
                    COALESCE(p.kota, ''),
                    COALESCE(p.provinsi, ''),
                    COUNT(r.no_resi) AS total_transaksi,
-                   COALESCE(p.pembayaran, 'TF / INVOICE'),
+                   COALESCE(p.pembayaran, 'TF (INVOICE)'),
                    COALESCE(p.status_tagihan, 'NORMAL')
             FROM master_penerima p
             LEFT JOIN data_resi r
@@ -6339,14 +6837,14 @@ def tambah_master_penerima(
     alamat="",
     kota="",
     provinsi="",
-    pembayaran="TF / INVOICE",
+    pembayaran="TF (INVOICE)",
 ):
     """Menambah master penerima baru tanpa mengubah data master yang sudah ada."""
     kode_cabang = _kode_cabang_aktif(kode_cabang)
     nama, no_hp, alamat, kota, provinsi = (
         _upper(nama), _text(no_hp), _upper(alamat), _upper(kota), _upper(provinsi)
     )
-    pembayaran = _upper(pembayaran or "TF / INVOICE") or "TF / INVOICE"
+    pembayaran = normalisasi_metode_pembayaran(pembayaran)
     if not nama:
         return False, "Nama penerima tidak boleh kosong."
     try:
@@ -6414,7 +6912,7 @@ def update_master_penerima_dari_tabel(
     nama, no_hp, alamat, kota, provinsi = (
         _upper(nama), _text(no_hp), _upper(alamat), _upper(kota), _upper(provinsi)
     )
-    pembayaran = _upper(pembayaran or "TF / INVOICE")
+    pembayaran = normalisasi_metode_pembayaran(pembayaran)
     if not nama:
         return False, "Nama penerima tidak boleh kosong."
     try:

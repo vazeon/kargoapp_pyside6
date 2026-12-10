@@ -1,8 +1,4 @@
-"""Rekap Manifest Penagihan untuk administrasi penagihan per keberangkatan.
-
-Data pengiriman dibaca dari Resi/Manifest gudang. Catatan penagihan disimpan
-terpisah agar tidak mengubah proses manifest gudang atau data transaksi Resi.
-"""
+# tabs/tab_manifest_penagihan.py
 from __future__ import annotations
 
 import re
@@ -11,15 +7,22 @@ from datetime import datetime
 from bisect import bisect_right
 from decimal import Decimal, InvalidOperation
 
-from PySide6.QtCore import QSettings, QTimer, Qt
+from PySide6.QtCore import QDate, QSettings, QTimer, Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QDateEdit,
     QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QMenu,
@@ -51,14 +54,12 @@ from utils.table_helper import pasang_header_wrap
 
 KOLOM = (
     "KODE", "RESI", "PENGIRIM", "PENERIMA", "TUJUAN", "JENIS PAKET",
-    "KOLI", "KG/M3", "TAGIHAN", "INVOICE", "PAYMENT MANDIRI", "PAYMENT BCA", "SJB",
+    "KOLI", "KG/M3", "TAGIHAN", "INVOICE", "PAYMENT", "SJB",
 )
 KOLOM_DATA_PENAGIHAN = {
+    # Dipertahankan hanya untuk membersihkan override lama setelah detail
+    # KG/M³ diperbarui dari popup. SJB tidak lagi menjadi kolom edit.
     7: "kg_m3_manual",
-    9: "nomor_invoice_manual",
-    10: "payment_mandiri",
-    11: "payment_bca",
-    12: "sjb",
 }
 NAMA_BULAN = (
     "Januari", "Februari", "Maret", "April", "Mei", "Juni",
@@ -111,6 +112,7 @@ class TabManifestPenagihan(QWidget):
         super().__init__(parent)
         self._row_resi_by_table_row: dict[int, str] = {}
         self._table_row_by_resi: dict[str, int] = {}
+        self._item_data_by_resi: dict[str, dict] = {}
         self._groups: list[dict] = []
         self._group_title_by_table_row: dict[int, str] = {}
         # Cache indeks grup supaya pembaruan sticky header tidak memindai semua grup
@@ -120,7 +122,6 @@ class TabManifestPenagihan(QWidget):
         self._sedang_memuat = False
         self._sedang_sinkron_pilihan = False
         self._branch_access_mode = "FULL"
-        self._original_edit_triggers = None
         self._bangun_ui()
         self.refresh_session_ui()
 
@@ -176,10 +177,10 @@ class TabManifestPenagihan(QWidget):
         self.tabel.setHorizontalHeaderLabels(KOLOM)
         self.tabel.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tabel.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tabel.setEditTriggers(
-            QAbstractItemView.EditTrigger.DoubleClicked
-            | QAbstractItemView.EditTrigger.EditKeyPressed
-        )
+        # Pengeditan hanya melalui menu konteks agar tidak terjadi perubahan
+        # tanpa sengaja ketika pengguna membuka/menyeleksi sel dengan double-click.
+        # Edit selalu melalui klik kanan > Edit agar tidak ada perubahan langsung di tabel.
+        self.tabel.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tabel.setAlternatingRowColors(False)
         self.tabel.setWordWrap(False)
         # Scroll per pixel memungkinkan pergerakan halus dan menyamakan offset
@@ -191,9 +192,12 @@ class TabManifestPenagihan(QWidget):
         self.tabel.horizontalHeader().setStretchLastSection(False)
         self.tabel.setSortingEnabled(False)
         self.tabel.itemChanged.connect(self._simpan_perubahan_sel)
-        self._original_edit_triggers = self.tabel.editTriggers()
+        self.tabel.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tabel.customContextMenuRequested.connect(
+            lambda posisi: self._tampilkan_menu_konteks(posisi, self.tabel)
+        )
 
-        lebar = (82, 115, 220, 220, 130, 240, 90, 120, 135, 145, 120, 120, 120)
+        lebar = (82, 115, 220, 220, 130, 240, 90, 120, 135, 110, 245, 120)
         for index, width in enumerate(lebar):
             self.tabel.setColumnWidth(index, width)
         self.tabel.setMinimumHeight(240)
@@ -279,6 +283,14 @@ class TabManifestPenagihan(QWidget):
         )
         self.tabel_terpin.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        # Overlay KODE/RESI menutupi dua kolom tabel utama, jadi menu konteks
+        # juga harus aktif di overlay agar berlaku di seluruh baris.
+        self.tabel_terpin.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.tabel_terpin.customContextMenuRequested.connect(
+            lambda posisi: self._tampilkan_menu_konteks(posisi, self.tabel_terpin)
         )
         self.tabel_terpin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.tabel_terpin.setHorizontalScrollBarPolicy(
@@ -602,6 +614,78 @@ class TabManifestPenagihan(QWidget):
         except ValueError:
             return format_tanggal_ke_ui(tanggal) or tanggal
 
+    @staticmethod
+    def _label_invoice_singkat(no_invoice):
+        """Gunakan label sheet Invoice, bukan nomor lengkap pada tampilan tabel."""
+        nomor = str(no_invoice or "").strip().upper()
+        if not nomor:
+            return ""
+        try:
+            return str(db_service._label_sheet_invoice(nomor)).strip()
+        except (AttributeError, TypeError, ValueError):
+            bagian = re.split(r"[/\\]", nomor, maxsplit=1)[0].strip()
+            return bagian.zfill(4) if bagian.isdigit() else bagian
+
+    @staticmethod
+    def _kota_tujuan_tampilan(value):
+        """Tampilkan nama kota saja pada kolom TUJUAN Manifest Penagihan.
+
+        Data Resi disimpan sebagai "PROVINSI - KOTA". Format historis
+        "KOTA, PROVINSI" juga didukung. Nilai sumber tidak diubah.
+        """
+        tujuan = " ".join(str(value or "").strip().upper().split())
+        if not tujuan:
+            return ""
+        if " - " in tujuan:
+            tujuan = tujuan.rsplit(" - ", 1)[-1]
+        elif "," in tujuan:
+            tujuan = tujuan.split(",", 1)[0]
+        return tujuan.strip()
+
+    @staticmethod
+    def _status_invoice_pembayaran(total_tagihan, total_dibayar, status_sebelumnya=""):
+        status_lama = str(status_sebelumnya or "").strip().upper()
+        if status_lama in {"BATAL", "MACET"}:
+            return status_lama
+        try:
+            total = max(0, int(total_tagihan or 0))
+            dibayar = max(0, int(total_dibayar or 0))
+        except (TypeError, ValueError):
+            total = dibayar = 0
+        if total > 0 and dibayar >= total:
+            return "LUNAS"
+        if dibayar > 0:
+            return "CICILAN"
+        return "BELUM LUNAS"
+
+    @staticmethod
+    def _label_metode_payment(metode):
+        metode = str(metode or "").strip().upper()
+        label = {
+            "MANDIRI": "Mandiri",
+            "BCA": "BCA",
+            "CASH": "Cash",
+            "TUNAI": "Cash",
+            "TF (RESI)": "TF (RESI)",
+            "TRANSFER": "Transfer",
+            "LAINNYA": "Lainnya",
+        }
+        return label.get(metode, metode.title() if metode else "Pembayaran")
+
+    @classmethod
+    def _ringkasan_payment(cls, payments):
+        rows = list(payments or [])
+        if not rows:
+            return ""
+        terakhir = rows[-1]
+        tanggal_raw = str(terakhir.get("tanggal") or "").strip()
+        tanggal = format_tanggal_ke_ui(tanggal_raw) or tanggal_raw
+        metode = cls._label_metode_payment(terakhir.get("metode"))
+        detail_terakhir = f"{metode}: {tanggal}" if tanggal else metode
+        if len(rows) == 1:
+            return detail_terakhir
+        return f"Cicilan {len(rows)}x · Terakhir: {detail_terakhir}"
+
     def _ambil_data_bulan(self, bulan_key):
         if not bulan_key:
             return []
@@ -619,25 +703,31 @@ class TabManifestPenagihan(QWidget):
                     COALESCE(r.berat, 0), COALESCE(r.cbm, 0),
                     COALESCE(NULLIF(r.total_ongkir, 0), NULLIF(r.subtotal_ongkir, 0), 0),
                     COALESCE(k.kode_tagihan, ''), COALESCE(k.kg_m3_manual, ''),
-                    COALESCE(k.nomor_invoice_manual, ''),
-                    COALESCE(k.payment_mandiri, ''), COALESCE(k.payment_bca, ''),
                     COALESCE(k.sjb, ''),
-                    COALESCE((
-                        SELECT GROUP_CONCAT(invoice_list.no_invoice, ', ')
-                        FROM (
-                            SELECT DISTINCT h.no_invoice, h.updated_at, h.id
-                            FROM invoice_resi ir
-                            JOIN invoice_header h ON h.no_invoice = ir.no_invoice
-                            WHERE UPPER(ir.no_resi) = UPPER(r.no_resi)
-                            ORDER BY h.updated_at DESC, h.id DESC
-                        ) AS invoice_list
-                    ), '') AS invoice_terkait
+                    COALESCE(inv.no_invoice, ''), COALESCE(inv.status, ''),
+                    COALESCE(inv.workbook_id, ''), COALESCE(inv.sheet_id, ''),
+                    COALESCE(inv.total_akhir, 0),
+                    COALESCE(r.tanggal_pembayaran_resi, ''),
+                    COALESCE(r.pembayaran, ''), COALESCE(r.created_at, ''),
+                    COALESCE(r.revision, 0),
+                    COALESCE(date(r.created_at, 'localtime'), r.tanggal_masuk, '')
                 FROM data_resi r
                 LEFT JOIN manifest m
                   ON m.id_manifest = r.no_manifest
                  AND m.kode_cabang = r.kode_cabang
                 LEFT JOIN manifest_penagihan_detail k
                   ON k.no_resi = r.no_resi AND k.kode_cabang = r.kode_cabang
+                LEFT JOIN invoice_header inv
+                  ON inv.no_invoice = (
+                    SELECT h.no_invoice
+                    FROM invoice_resi ir
+                    JOIN invoice_header h ON h.no_invoice = ir.no_invoice
+                    WHERE ir.no_resi = r.no_resi
+                      AND (ir.kode_cabang IS NULL OR ir.kode_cabang = r.kode_cabang)
+                      AND UPPER(COALESCE(h.status, '')) <> 'BATAL'
+                    ORDER BY h.updated_at DESC, h.id DESC
+                    LIMIT 1
+                  )
                 WHERE r.kode_cabang = ?
                   AND substr(COALESCE(r.tanggal_keluar, ''), 1, 7) = ?
                   AND COALESCE(TRIM(r.deleted_at), '') = ''
@@ -646,10 +736,86 @@ class TabManifestPenagihan(QWidget):
                 """,
                 (self._kode_cabang_aktif(), str(bulan_key)),
             ).fetchall()
+
+            nomor_invoice = list(dict.fromkeys(
+                str(row[18] or "").strip().upper()
+                for row in rows if str(row[18] or "").strip()
+            ))
+            pembayaran_per_invoice = {}
+            if nomor_invoice:
+                placeholders = ",".join("?" for _ in nomor_invoice)
+                pembayaran = conn.execute(
+                    f"""
+                    SELECT no_invoice, tanggal, nominal, metode
+                    FROM invoice_payment
+                    WHERE no_invoice IN ({placeholders})
+                    ORDER BY no_invoice ASC, tanggal ASC, rowid ASC
+                    """,
+                    tuple(nomor_invoice),
+                ).fetchall()
+                for payment in pembayaran:
+                    key = str(payment[0] or "").strip().upper()
+                    if key:
+                        pembayaran_per_invoice.setdefault(key, []).append({
+                            "tanggal": str(payment[1] or "").strip(),
+                            "nominal": int(payment[2] or 0),
+                            "metode": str(payment[3] or "").strip().upper(),
+                        })
+
             hasil = []
             for row in rows:
+                no_resi = str(row[0] or "").strip().upper()
+                no_invoice = str(row[18] or "").strip().upper()
+                metode_resi = db_service.normalisasi_metode_pembayaran(
+                    row[24], default="TF (INVOICE)"
+                )
+                tanggal_bayar_resi = str(row[23] or "").strip()
+                dibuat_pada = str(row[25] or "").strip()
+                revision_resi = int(row[26] or 0)
+                tanggal_cash_legacy = str(row[27] or "").strip()
+                payments = pembayaran_per_invoice.get(no_invoice, [])
+                paid_total = sum(item["nominal"] for item in payments)
+                status_invoice = self._status_invoice_pembayaran(
+                    row[22], paid_total, row[19]
+                ) if no_invoice else ""
+                invoice_ref = None
+                if no_invoice:
+                    invoice_ref = {
+                        "no_invoice": no_invoice,
+                        "workbook_id": str(row[20] or "").strip(),
+                        "sheet_id": str(row[21] or "").strip(),
+                        "status": status_invoice,
+                    }
+
+                direct_paid = False
+                direct_payment_date = tanggal_bayar_resi
+                if not no_invoice and metode_resi == "CASH":
+                    # CASH adalah pembayaran langsung saat Resi dibuat. Untuk
+                    # data lama yang belum punya tanggal khusus, gunakan created_at.
+                    direct_paid = True
+                    if not direct_payment_date:
+                        direct_payment_date = tanggal_cash_legacy or str(row[2] or "").strip()
+                elif not no_invoice and metode_resi == "TF (RESI)":
+                    direct_paid = bool(direct_payment_date)
+
+                if no_invoice:
+                    invoice_label = (
+                        self._label_invoice_singkat(no_invoice)
+                        + (" LUNAS" if status_invoice == "LUNAS" else "")
+                    )
+                    payment_summary = self._ringkasan_payment(payments)
+                elif direct_paid:
+                    invoice_label = f"RESI {no_resi} LUNAS"
+                    payment_summary = self._ringkasan_payment([{
+                        "metode": metode_resi,
+                        "tanggal": direct_payment_date,
+                    }])
+                else:
+                    invoice_label = ""
+                    payment_summary = "Menunggu transfer" if metode_resi == "TF (RESI)" else ""
+
                 hasil.append({
-                    "no_resi": str(row[0] or "").strip(),
+                    "no_resi": no_resi,
                     "kode_cabang": str(row[1] or "").strip().upper(),
                     "tanggal_keluar": str(row[2] or "").strip(),
                     "truk": str(row[3] or "").strip(),
@@ -666,11 +832,16 @@ class TabManifestPenagihan(QWidget):
                     "tagihan": row[14] or 0,
                     "kode_tagihan": str(row[15] or "").strip(),
                     "kg_m3_manual": str(row[16] or "").strip(),
-                    "nomor_invoice_manual": str(row[17] or "").strip(),
-                    "payment_mandiri": str(row[18] or "").strip(),
-                    "payment_bca": str(row[19] or "").strip(),
-                    "sjb": str(row[20] or "").strip(),
-                    "invoice_terkait": str(row[21] or "").strip(),
+                    "sjb": str(row[17] or "").strip(),
+                    "invoice_ref": invoice_ref,
+                    "invoice_label": invoice_label,
+                    "payment_summary": payment_summary,
+                    "payments": payments,
+                    "pembayaran": metode_resi,
+                    "tanggal_pembayaran_resi": tanggal_bayar_resi,
+                    "created_at": dibuat_pada,
+                    "revision": revision_resi,
+                    "resi_lunas_langsung": direct_paid,
                 })
             return hasil
         except sqlite3.Error as exc:
@@ -719,6 +890,7 @@ class TabManifestPenagihan(QWidget):
             self.tabel.setRowCount(0)
             self._row_resi_by_table_row.clear()
             self._table_row_by_resi.clear()
+            self._item_data_by_resi.clear()
             self._group_title_by_table_row.clear()
             self._group_row_indices.clear()
             jumlah_resi = 0
@@ -760,22 +932,21 @@ class TabManifestPenagihan(QWidget):
                     self.tabel.insertRow(row_index)
                     self._row_resi_by_table_row[row_index] = item_data["no_resi"]
                     self._table_row_by_resi[item_data["no_resi"]] = row_index
+                    self._item_data_by_resi[item_data["no_resi"]] = item_data
                     nilai_kg_m3 = self._kg_m3_tampilan(item_data)
-                    nilai_invoice = item_data["nomor_invoice_manual"] or item_data["invoice_terkait"]
                     nominal = self._angka_tagihan(item_data["tagihan"])
                     values = (
                         item_data["no_manifest"],
                         item_data["no_resi"],
                         item_data["pengirim"],
                         item_data["penerima"],
-                        item_data["tujuan"],
+                        self._kota_tujuan_tampilan(item_data["tujuan"]),
                         item_data["jenis_paket"],
                         item_data["koli"],
                         nilai_kg_m3,
-                        f"Rp {format_ke_rupiah(int(nominal))}" if nominal else "Rp 0",
-                        nilai_invoice,
-                        item_data["payment_mandiri"],
-                        item_data["payment_bca"],
+                        f"Rp {format_ke_rupiah(int(nominal))}" if nominal else "",
+                        item_data["invoice_label"],
+                        item_data["payment_summary"],
                         item_data["sjb"],
                     )
                     for column, value in enumerate(values):
@@ -784,11 +955,14 @@ class TabManifestPenagihan(QWidget):
                         cell.setForeground(QColor("#202020"))
                         cell.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                         if column in KOLOM_DATA_PENAGIHAN:
-                            cell.setFlags(cell.flags() | Qt.ItemFlag.ItemIsEditable)
-                            cell.setToolTip("Klik dua kali untuk mengubah nilai ini.")
+                            cell.setToolTip(
+                                "Klik kanan pada baris ini lalu pilih Edit untuk mengubah nilai."
+                            )
                         if column in (6, 7, 8):
                             cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                        elif column in (0, 1) or column >= 9:
+                        elif column == 10:
+                            cell.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                        elif column in (0, 1, 9, 11):
                             cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
                         else:
                             cell.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -796,6 +970,29 @@ class TabManifestPenagihan(QWidget):
                             cell.setData(Qt.ItemDataRole.UserRole, int(nominal))
                         if column == 1:
                             cell.setData(Qt.ItemDataRole.UserRole, item_data["no_resi"])
+                        if column in (9, 10):
+                            cell.setData(Qt.ItemDataRole.UserRole, item_data.get("invoice_ref"))
+                        if column == 9 and item_data.get("invoice_ref"):
+                            cell.setToolTip("Klik kanan untuk melihat Invoice terkait.")
+                            if item_data["invoice_ref"].get("status") == "LUNAS":
+                                font = QFont(cell.font())
+                                font.setWeight(QFont.Weight(_FONT_WEIGHTS["bold"]))
+                                cell.setFont(font)
+                                cell.setForeground(QColor("#18834B"))
+                        elif column == 9 and item_data.get("resi_lunas_langsung"):
+                            cell.setToolTip("Pembayaran langsung melalui Resi sudah lunas.")
+                            font = QFont(cell.font())
+                            font.setWeight(QFont.Weight(_FONT_WEIGHTS["bold"]))
+                            cell.setFont(font)
+                            cell.setForeground(QColor("#18834B"))
+                        elif column == 10 and item_data.get("invoice_ref"):
+                            cell.setToolTip("Klik kanan untuk melihat riwayat pembayaran Invoice.")
+                        elif column == 10 and item_data.get("pembayaran") == "TF (RESI)":
+                            cell.setToolTip(
+                                "Klik kanan lalu pilih Tandai Lunas setelah transfer benar-benar diterima."
+                                if not item_data.get("tanggal_pembayaran_resi")
+                                else "Pembayaran TF (RESI) sudah dicatat lunas."
+                            )
                         self.tabel.setItem(row_index, column, cell)
                     jumlah_resi += 1
                     total_tagihan += nominal
@@ -933,6 +1130,718 @@ class TabManifestPenagihan(QWidget):
         if cbm > 0:
             parts.append(f"{self._format_angka(cbm)} M3")
         return " / ".join(parts)
+
+    def _tampilkan_menu_konteks(self, posisi, tabel_sumber=None):
+        """Menu tindakan untuk seluruh baris Resi, termasuk overlay KODE/RESI."""
+        tabel_sumber = tabel_sumber or self.tabel
+        row_index = tabel_sumber.rowAt(posisi.y())
+        if row_index < 0 or row_index not in self._row_resi_by_table_row:
+            # Header grup dan baris total bukan baris Resi; tidak menyediakan menu.
+            return
+
+        no_resi = self._row_resi_by_table_row.get(row_index)
+        if not no_resi:
+            return
+
+        # Sinkronkan pemilihan baris meskipun klik kanan dilakukan pada overlay.
+        kolom_klik = tabel_sumber.columnAt(posisi.x())
+        kolom_utama = kolom_klik if kolom_klik >= 0 else 0
+        if tabel_sumber is self.tabel_terpin:
+            self.tabel_terpin.selectRow(row_index)
+        kolom_utama = max(0, min(kolom_utama, self.tabel.columnCount() - 1))
+        self.tabel.setCurrentCell(row_index, kolom_utama)
+        self.tabel.selectRow(row_index)
+
+        # Referensi invoice berasal dari baris, bukan sel tempat klik kanan.
+        item_invoice = self.tabel.item(row_index, 9)
+        invoice_ref = (
+            item_invoice.data(Qt.ItemDataRole.UserRole)
+            if item_invoice is not None else None
+        )
+        if not isinstance(invoice_ref, dict) or not invoice_ref.get("no_invoice"):
+            invoice_ref = None
+
+        menu = QMenu(self)
+        akses_baca = self._branch_access_mode in {"VIEW", "VIEW ONLY", "VIEW_ONLY"}
+        data_baris = self._item_data_by_resi.get(no_resi) or {}
+        metode_resi = db_service.normalisasi_metode_pembayaran(
+            data_baris.get("pembayaran"), default="TF (INVOICE)"
+        )
+        if invoice_ref:
+            action_invoice = menu.addAction("Lihat Invoice")
+            action_invoice.triggered.connect(
+                lambda _checked=False, ref=dict(invoice_ref): self._buka_invoice_terkait(ref)
+            )
+            action_riwayat = menu.addAction("Lihat Riwayat Pembayaran")
+            action_riwayat.triggered.connect(
+                lambda _checked=False, ref=dict(invoice_ref): self._lihat_riwayat_pembayaran(ref)
+            )
+            menu.addSeparator()
+        elif metode_resi == "TF (RESI)":
+            sudah_lunas = bool(data_baris.get("tanggal_pembayaran_resi"))
+            action_lunas = menu.addAction(
+                "Batalkan Penandaan Lunas" if sudah_lunas else "Tandai Lunas"
+            )
+            action_lunas.setEnabled(not akses_baca)
+            action_lunas.triggered.connect(
+                lambda _checked=False, resi=no_resi, lunas=(not sudah_lunas):
+                    self._atur_pelunasan_tf_resi(resi, lunas=lunas)
+            )
+            menu.addSeparator()
+        elif metode_resi not in {"CASH"}:
+            action_buat_invoice = menu.addAction("Buat Invoice")
+            action_buat_invoice.setEnabled(not akses_baca)
+            action_buat_invoice.triggered.connect(
+                lambda _checked=False, resi=no_resi: self._buat_invoice_dari_resi(resi)
+            )
+            menu.addSeparator()
+
+        action_edit = menu.addAction("Edit")
+        action_edit.setEnabled(not akses_baca)
+        action_edit.triggered.connect(
+            lambda _checked=False, resi=no_resi: self._edit_detail_resi(resi)
+        )
+
+        menu.setStyleSheet(self.menu_tahun.styleSheet())
+        menu.exec(tabel_sumber.viewport().mapToGlobal(posisi))
+
+    def _atur_pelunasan_tf_resi(self, no_resi, *, lunas=True):
+        """Catat satu tanggal pelunasan TF (RESI); tidak mendukung cicilan."""
+        if self._branch_access_mode in {"VIEW", "VIEW ONLY", "VIEW_ONLY"}:
+            return False
+        nomor = str(no_resi or "").strip().upper()
+        data_baris = self._item_data_by_resi.get(nomor) or {}
+        if not nomor or not data_baris:
+            QMessageBox.warning(
+                self, "Resi Tidak Ditemukan",
+                "Data Resi tidak tersedia. Perbarui Manifest lalu coba kembali.",
+            )
+            return False
+        tanggal_iso = None
+        if lunas:
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Tandai Pembayaran Resi Lunas")
+            dialog.setModal(True)
+            layout = QVBoxLayout(dialog)
+            label = QLabel(
+                f"Konfirmasi transfer untuk Resi {nomor} sudah diterima.\n"
+                "Pilih tanggal uang diterima:"
+            )
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            form = QFormLayout()
+            editor_tanggal = QDateEdit(dialog)
+            editor_tanggal.setCalendarPopup(True)
+            editor_tanggal.setDisplayFormat("dd/MM/yyyy")
+            editor_tanggal.setMaximumDate(QDate.currentDate())
+            editor_tanggal.setDate(QDate.currentDate())
+            form.addRow("Tanggal pembayaran", editor_tanggal)
+            layout.addLayout(form)
+            tombol = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Save
+                | QDialogButtonBox.StandardButton.Cancel,
+                parent=dialog,
+            )
+            tombol.accepted.connect(dialog.accept)
+            tombol.rejected.connect(dialog.reject)
+            layout.addWidget(tombol)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return False
+            tanggal_iso = editor_tanggal.date().toString("yyyy-MM-dd")
+        else:
+            konfirmasi = QMessageBox.question(
+                self,
+                "Batalkan Penandaan Lunas",
+                f"Batalkan penandaan LUNAS untuk Resi {nomor}?\n"
+                "Resi akan kembali berstatus menunggu transfer.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if konfirmasi != QMessageBox.StandardButton.Yes:
+                return False
+
+        try:
+            berhasil = db_service.set_tanggal_pembayaran_tf_resi(
+                nomor,
+                data_baris.get("kode_cabang") or self._kode_cabang_aktif(),
+                tanggal_iso,
+                expected_revision=data_baris.get("revision"),
+            )
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Gagal Memperbarui Pembayaran",
+                f"Status pembayaran Resi {nomor} tidak berhasil diubah.\n\n{exc}",
+            )
+            return False
+        if not berhasil:
+            QMessageBox.warning(
+                self, "Data Resi Berubah",
+                "Penyimpanan dibatalkan karena data Resi telah berubah atau tidak lagi memenuhi syarat. "
+                "Perbarui Manifest lalu ulangi tindakan.",
+            )
+            return False
+        self._muat_tabel_sesuai_filter()
+        return True
+
+    def _buat_invoice_dari_resi(self, no_resi):
+        """Kirim satu Resi terpilih ke alur pembuatan Invoice tanpa Billing Queue."""
+        nomor = str(no_resi or "").strip().upper()
+        data_manifest = self._item_data_by_resi.get(nomor) or {}
+        if not nomor or not data_manifest:
+            QMessageBox.warning(
+                self, "Resi Tidak Ditemukan",
+                "Data Resi pada baris terpilih tidak tersedia. Perbarui Manifest lalu coba kembali.",
+            )
+            return False
+        metode_resi = db_service.normalisasi_metode_pembayaran(
+            data_manifest.get("pembayaran"), default="TF (INVOICE)"
+        )
+        if metode_resi in {"CASH", "TF (RESI)"}:
+            QMessageBox.information(
+                self,
+                "Pembayaran Langsung Resi",
+                f"Resi {nomor} menggunakan metode {metode_resi}; Resi ini tidak dibuatkan Invoice.",
+            )
+            return False
+        if data_manifest.get("invoice_ref"):
+            QMessageBox.information(
+                self, "Resi Sudah Ditagihkan",
+                f"Resi {nomor} sudah terhubung ke Invoice. Gunakan menu Lihat Invoice.",
+            )
+            return False
+
+        kode_cabang = str(data_manifest.get("kode_cabang") or self._kode_cabang_aktif()).strip().upper()
+        try:
+            # Re-query tepat sebelum masuk Invoice. Query ini juga memastikan
+            # Resi belum terikat pada Invoice aktif di cabang yang sama.
+            kandidat = db_service.ambil_resi_belum_ditagihkan(
+                kode_cabang,
+                semua_cabang=False,
+                keyword=nomor,
+                limit=20,
+            ) or []
+            data_resi = next(
+                (
+                    dict(item) for item in kandidat
+                    if str(item.get("no_resi") or "").strip().upper() == nomor
+                    and str(item.get("kode_cabang") or "").strip().upper() == kode_cabang
+                ),
+                None,
+            )
+            if data_resi is None:
+                QMessageBox.information(
+                    self, "Resi Tidak Tersedia",
+                    f"Resi {nomor} sudah ditagihkan, tidak lagi tersedia, atau datanya berubah. "
+                    "Perbarui Manifest sebelum membuat Invoice.",
+                )
+                return False
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Gagal Memeriksa Resi",
+                f"Status Resi {nomor} belum dapat diverifikasi. Invoice tidak dibuat.\n\n{exc}",
+            )
+            return False
+
+        try:
+            window = self.window()
+            lazy_tab = getattr(window, "tab_invoice", None)
+            tab_widget = getattr(window, "tabs", None)
+            if lazy_tab is None:
+                raise RuntimeError("Tab Invoice tidak ditemukan pada jendela utama.")
+            if tab_widget is not None:
+                tab_widget.setCurrentWidget(lazy_tab)
+            invoice_widget = lazy_tab.ensure_loaded()
+            if invoice_widget is None:
+                raise RuntimeError("Tab Invoice belum siap dibuka.")
+            handler = getattr(invoice_widget, "buat_invoice_dari_manifest", None)
+            if not callable(handler):
+                raise RuntimeError("Fungsi Buat Invoice dari Manifest belum tersedia.")
+            return bool(handler(data_resi))
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Gagal Membuka Invoice",
+                f"Resi {nomor} belum dapat dimasukkan ke Invoice.\n\n{exc}",
+            )
+            return False
+
+    @staticmethod
+    def _parse_decimal_edit(value, label):
+        """Parse format Indonesia: titik ribuan dan koma desimal."""
+        teks = str(value or "").strip().replace(" ", "")
+        if not teks:
+            return Decimal(0)
+        if teks.count(",") > 1:
+            raise ValueError(f"{label} harus berupa angka yang valid.")
+        # Titik selalu pemisah ribuan; koma menjadi pemisah desimal.
+        teks = teks.replace(".", "").replace(",", ".")
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", teks):
+            raise ValueError(f"{label} harus berupa angka yang valid.")
+        try:
+            angka = Decimal(teks)
+        except (InvalidOperation, ValueError):
+            raise ValueError(f"{label} harus berupa angka yang valid.")
+        if not angka.is_finite() or angka < 0:
+            raise ValueError(f"{label} tidak boleh negatif atau tidak valid.")
+        return angka
+
+    @staticmethod
+    def _parse_koli_edit(value):
+        teks = str(value or "").strip()
+        if not teks:
+            return ""
+        if not teks.isascii() or not teks.isdecimal():
+            raise ValueError("Koli harus berupa angka bulat atau dikosongkan.")
+        return teks
+
+    @staticmethod
+    def _parse_tagihan_edit(value):
+        teks = str(value or "").strip()
+        if not teks:
+            return 0
+        teks = re.sub(r"^RP\s*", "", teks, flags=re.IGNORECASE).strip()
+        if not re.fullmatch(r"[0-9][0-9.,\s]*", teks):
+            raise ValueError("Tagihan harus berupa nominal Rupiah positif atau dikosongkan.")
+        angka = re.sub(r"[.,\s]", "", teks)
+        return int(angka)
+
+    @staticmethod
+    def _label_info(value):
+        label = QLabel(str(value or "—").strip() or "—")
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        return label
+
+    def _edit_detail_resi(self, no_resi):
+        """Popup detail Resi; hanya Koli, KG/M³, dan Tagihan yang dapat diedit."""
+        if self._branch_access_mode in {"VIEW", "VIEW ONLY", "VIEW_ONLY"}:
+            return False
+
+        nomor = str(no_resi or "").strip().upper()
+        kode_cabang = self._kode_cabang_aktif()
+        if not nomor:
+            return False
+
+        try:
+            snapshot = db_service.ambil_data_edit_buku_gudang(nomor, kode_cabang)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Edit Manifest Penagihan",
+                f"Detail Resi {nomor} gagal dibaca.\n\n{exc}",
+            )
+            return False
+        if not snapshot or not isinstance(snapshot.get("header"), dict):
+            QMessageBox.warning(
+                self, "Edit Manifest Penagihan",
+                f"Data Resi {nomor} tidak ditemukan. Muat ulang Manifest Penagihan.",
+            )
+            return False
+
+        header = snapshot["header"]
+        baris_manifest = self._item_data_by_resi.get(nomor, {})
+        daftar_barang = [dict(row) for row in (snapshot.get("barang") or [])]
+        if not daftar_barang:
+            nama_barang = str(baris_manifest.get("jenis_paket") or "").strip()
+            daftar_barang = [{
+                "nama_barang": nama_barang,
+                "koli": "",
+                "berat": 0,
+                "cbm": 0,
+            }]
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Edit Detail Resi · {nomor}")
+        dialog.setMinimumSize(900, 650)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
+
+        judul = QLabel(f"Detail Resi {nomor}")
+        judul.setStyleSheet("font-size: 16px; font-weight: 700;")
+        layout.addWidget(judul)
+
+        # Informasi Resi dibuat read-only agar popup ini hanya mengedit
+        # tiga kelompok data yang diminta.
+        grup_info = QGroupBox("Informasi Resi")
+        grid_info = QGridLayout(grup_info)
+        info_fields = (
+            ("Pengirim", header.get("pengirim")),
+            ("HP Pengirim", header.get("hp_pengirim")),
+            ("Penerima", header.get("penerima")),
+            ("HP Penerima", header.get("hp_penerima")),
+            ("Kota Asal", header.get("kota_asal")),
+            ("Tujuan", self._kota_tujuan_tampilan(header.get("kota_tujuan"))),
+            ("Alamat Pengirim", header.get("alamat_pengirim")),
+            ("Alamat Penerima", header.get("alamat_penerima")),
+            ("No. Manifest", header.get("no_manifest")),
+            ("Keterangan", header.get("ket_manifest")),
+        )
+        for index, (caption, value) in enumerate(info_fields):
+            row = index // 2
+            col = (index % 2) * 2
+            label_caption = QLabel(f"{caption}:")
+            label_caption.setStyleSheet("font-weight: 600;")
+            grid_info.addWidget(label_caption, row, col)
+            grid_info.addWidget(self._label_info(value), row, col + 1)
+        layout.addWidget(grup_info)
+
+        grup_keberangkatan = QGroupBox("Informasi Keberangkatan")
+        grid_keberangkatan = QGridLayout(grup_keberangkatan)
+        kapal = baris_manifest.get("nama_kapal") or "—"
+        truk = header.get("truk") or baris_manifest.get("truk") or "—"
+        tanggal = self._tanggal_panjang(
+            header.get("tanggal_keluar") or baris_manifest.get("tanggal_keluar")
+        ) or "—"
+        for column, (caption, value) in enumerate((
+            ("Kapal", kapal), ("Truk", truk), ("Tanggal", tanggal),
+        )):
+            label_caption = QLabel(f"{caption}:")
+            label_caption.setStyleSheet("font-weight: 600;")
+            grid_keberangkatan.addWidget(label_caption, 0, column * 2)
+            grid_keberangkatan.addWidget(self._label_info(value), 0, column * 2 + 1)
+        layout.addWidget(grup_keberangkatan)
+
+        grup_barang = QGroupBox("Detail Barang — edit Koli, KG, dan M³")
+        layout_barang = QVBoxLayout(grup_barang)
+        tabel_barang = QTableWidget(len(daftar_barang), 4, grup_barang)
+        tabel_barang.setHorizontalHeaderLabels(("NAMA BARANG", "KOLI", "KG", "M³"))
+        tabel_barang.verticalHeader().setVisible(False)
+        tabel_barang.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tabel_barang.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        tabel_barang.setAlternatingRowColors(True)
+        tabel_barang.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in (1, 2, 3):
+            tabel_barang.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents
+            )
+        tabel_barang.setMinimumHeight(115)
+        tabel_barang.setMaximumHeight(min(290, max(130, len(daftar_barang) * 42 + 42)))
+
+        editor_barang = []
+        for index, barang in enumerate(daftar_barang):
+            nama_item = QTableWidgetItem(str(barang.get("nama_barang") or "—"))
+            nama_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            tabel_barang.setItem(index, 0, nama_item)
+
+            koli_edit = QLineEdit(str(barang.get("koli") or ""), tabel_barang)
+            koli_edit.setPlaceholderText("Koli")
+            koli_edit.setMaximumWidth(105)
+            tabel_barang.setCellWidget(index, 1, koli_edit)
+
+            berat_value = self._format_angka(barang.get("berat") or 0)
+            berat_edit = QLineEdit(berat_value, tabel_barang)
+            berat_edit.setPlaceholderText("KG · koma untuk desimal")
+            berat_edit.setMaximumWidth(125)
+            tabel_barang.setCellWidget(index, 2, berat_edit)
+
+            cbm_value = self._format_angka(barang.get("cbm") or 0)
+            cbm_edit = QLineEdit(cbm_value, tabel_barang)
+            cbm_edit.setPlaceholderText("M³ · koma untuk desimal")
+            cbm_edit.setMaximumWidth(125)
+            tabel_barang.setCellWidget(index, 3, cbm_edit)
+            editor_barang.append({
+                "nama_barang": str(barang.get("nama_barang") or "").strip(),
+                "koli": koli_edit,
+                "berat": berat_edit,
+                "cbm": cbm_edit,
+            })
+            tabel_barang.setRowHeight(index, 38)
+
+        layout_barang.addWidget(tabel_barang)
+        catatan_barang = QLabel(
+            "Rincian di atas mengikuti detail barang Resi. Nama barang tidak dapat diubah dari popup ini. Gunakan titik untuk ribuan dan koma untuk desimal."
+        )
+        catatan_barang.setWordWrap(True)
+        catatan_barang.setStyleSheet("color: #667085;")
+        layout_barang.addWidget(catatan_barang)
+        layout.addWidget(grup_barang)
+
+        grup_tagihan = QGroupBox("Tagihan")
+        form_tagihan = QFormLayout(grup_tagihan)
+        tagihan_edit = QLineEdit(grup_tagihan)
+        tagihan_awal = max(
+            0,
+            int(header.get("total_ongkir") or 0)
+            or int(header.get("subtotal_ongkir") or 0),
+        )
+        tagihan_edit.setText(format_ke_rupiah(tagihan_awal) if tagihan_awal else "")
+        tagihan_edit.setPlaceholderText("Nominal Rupiah, contoh: 1.250.000")
+        form_tagihan.addRow("TAGIHAN (Rp)", tagihan_edit)
+        layout.addWidget(grup_tagihan)
+        if baris_manifest.get("invoice_ref"):
+            info_invoice = QLabel(
+                "Perubahan di popup ini memperbarui data Resi dan tab operasional. "
+                "Nilai yang sudah tersimpan pada sheet Invoice tidak ikut berubah; "
+                "koreksi nilai Invoice tetap dilakukan melalui tab Invoice."
+            )
+            info_invoice.setWordWrap(True)
+            info_invoice.setStyleSheet("color: #9A6700;")
+            layout.addWidget(info_invoice)
+
+        tombol = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        tombol.button(QDialogButtonBox.StandardButton.Save).setText("Simpan")
+        tombol.button(QDialogButtonBox.StandardButton.Cancel).setText("Batal")
+        layout.addWidget(tombol)
+
+        def simpan_popup():
+            try:
+                detail_payload = []
+                for editor in editor_barang:
+                    detail_payload.append({
+                        "nama_barang": editor["nama_barang"],
+                        "koli": self._parse_koli_edit(editor["koli"].text()),
+                        "berat": float(self._parse_decimal_edit(
+                            editor["berat"].text(), "Berat (KG)"
+                        )),
+                        "cbm": float(self._parse_decimal_edit(
+                            editor["cbm"].text(), "Kubikasi (M³)"
+                        )),
+                    })
+                tagihan_baru = self._parse_tagihan_edit(tagihan_edit.text())
+            except (ValueError, OverflowError) as exc:
+                QMessageBox.warning(dialog, "Input Belum Valid", str(exc))
+                return
+
+            detail_lama = [
+                {
+                    "nama_barang": str(item.get("nama_barang") or "").strip().upper(),
+                    "koli": str(item.get("koli") or "").strip(),
+                    "berat": self._parse_decimal_edit(item.get("berat") or 0, "Berat (KG)"),
+                    "cbm": self._parse_decimal_edit(item.get("cbm") or 0, "Kubikasi (M³)"),
+                }
+                for item in (snapshot.get("barang") or [])
+            ]
+            detail_baru_normal = [
+                {
+                    "nama_barang": str(item.get("nama_barang") or "").strip().upper(),
+                    "koli": str(item.get("koli") or "").strip(),
+                    "berat": self._parse_decimal_edit(item.get("berat") or 0, "Berat (KG)"),
+                    "cbm": self._parse_decimal_edit(item.get("cbm") or 0, "Kubikasi (M³)"),
+                }
+                for item in detail_payload
+            ]
+            # Snapshot fallback dapat membentuk satu baris virtual dari header.
+            # Bila memang tidak ada detail asli dan tidak ada nilai barang yang
+            # dimasukkan, jangan membuat detail kosong baru tanpa kebutuhan.
+            detail_changed = detail_baru_normal != detail_lama
+            if not (snapshot.get("barang") or []) and detail_payload:
+                detail_changed = any(
+                    item["koli"] or item["berat"] > 0 or item["cbm"] > 0
+                    for item in detail_baru_normal
+                )
+
+            tagihan_lama = max(
+                0,
+                int(header.get("total_ongkir") or 0)
+                or int(header.get("subtotal_ongkir") or 0),
+            )
+            tagihan_changed = tagihan_baru != tagihan_lama
+            if not detail_changed and not tagihan_changed:
+                dialog.accept()
+                return
+
+            updates = {"total_ongkir": tagihan_baru} if tagihan_changed else {}
+            try:
+                berhasil = db_service.update_baris_buku_gudang(
+                    nomor,
+                    kode_cabang,
+                    updates,
+                    expected_revision=snapshot.get("revision"),
+                    detail_barang=detail_payload if detail_changed else None,
+                    audit_source="MANIFEST_PENAGIHAN",
+                )
+            except Exception as exc:
+                QMessageBox.warning(
+                    dialog, "Gagal Menyimpan",
+                    f"Perubahan Resi {nomor} gagal disimpan.\n\n{exc}",
+                )
+                return
+
+            if not berhasil:
+                QMessageBox.warning(
+                    dialog,
+                    "Gagal Menyimpan",
+                    "Data tidak tersimpan. Resi mungkin berubah di tab lain atau akses cabang tidak mengizinkan perubahan. Muat ulang Manifest lalu coba kembali.",
+                )
+                return
+
+            # Detail KG/M³ kini bersumber dari data barang. Hapus override teks
+            # lama agar tampilan Manifest membaca jumlah aktual yang baru.
+            if detail_changed:
+                try:
+                    self._upsert_detail_penagihan(nomor, "kg_m3_manual", "")
+                except Exception as exc:
+                    QMessageBox.warning(
+                        dialog, "Sebagian Data Tersimpan",
+                        f"Detail Resi berhasil disimpan, tetapi override KG/M³ lama gagal dihapus.\n\n{exc}",
+                    )
+                    self._muat_tabel_sesuai_filter()
+                    dialog.accept()
+                    return
+
+            self._muat_tabel_sesuai_filter()
+            dialog.accept()
+
+        tombol.accepted.connect(simpan_popup)
+        tombol.rejected.connect(dialog.reject)
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def _buka_invoice_terkait(self, invoice_ref):
+        """Buka workbook dan sheet Invoice yang tepat dari kolom Manifest."""
+        no_invoice = str((invoice_ref or {}).get("no_invoice") or "").strip().upper()
+        workbook_id = str((invoice_ref or {}).get("workbook_id") or "").strip()
+        sheet_id = str((invoice_ref or {}).get("sheet_id") or "").strip()
+        if not no_invoice:
+            return False
+        try:
+            window = self.window()
+            lazy_tab = getattr(window, "tab_invoice", None)
+            tab_widget = getattr(window, "tabs", None)
+            if lazy_tab is None:
+                raise RuntimeError("Tab Invoice tidak ditemukan pada jendela utama.")
+            if tab_widget is not None:
+                tab_widget.setCurrentWidget(lazy_tab)
+            invoice_widget = lazy_tab.ensure_loaded()
+            if invoice_widget is None:
+                raise RuntimeError("Tab Invoice belum siap dibuka.")
+
+            workbook_aktif = str(getattr(invoice_widget, "workbook_id_aktif", "") or "").strip()
+            if workbook_id:
+                if workbook_aktif != workbook_id:
+                    if not invoice_widget.load_workbook_invoice(workbook_id):
+                        return False
+                if sheet_id:
+                    container = getattr(invoice_widget, "tabel_item_invoice", None)
+                    activate = getattr(container, "activate_invoice_sheet", None)
+                    if not callable(activate) or not activate(sheet_id):
+                        raise RuntimeError("Sheet Invoice terkait belum dapat diaktifkan.")
+                else:
+                    # Fallback untuk data legacy yang belum menyimpan sheet_id.
+                    if not invoice_widget.load_invoice_by_no(no_invoice):
+                        return False
+            else:
+                if not invoice_widget.load_invoice_by_no(no_invoice):
+                    return False
+            return True
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Gagal Membuka Invoice",
+                f"Invoice {no_invoice} tidak dapat dibuka.\n\n{exc}",
+            )
+            return False
+
+    def _lihat_riwayat_pembayaran(self, invoice_ref):
+        no_invoice = str((invoice_ref or {}).get("no_invoice") or "").strip().upper()
+        if not no_invoice:
+            return False
+        try:
+            summary = db_service.ambil_ringkasan_pembayaran_invoice(no_invoice)
+            payments = db_service.ambil_pembayaran_invoice(no_invoice) or []
+            if not summary:
+                raise RuntimeError("Data Invoice tidak ditemukan di database.")
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Riwayat Pembayaran",
+                f"Riwayat pembayaran Invoice {no_invoice} gagal dibaca.\n\n{exc}",
+            )
+            return False
+
+        dialog = QDialog(self)
+        label_pendek = self._label_invoice_singkat(no_invoice)
+        dialog.setWindowTitle(f"Riwayat Pembayaran · {label_pendek}")
+        dialog.setMinimumSize(760, 430)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(10)
+
+        judul = QLabel(f"Riwayat Pembayaran Invoice {label_pendek}")
+        judul.setStyleSheet("font-size: 15px; font-weight: 700;")
+        subjudul = QLabel(no_invoice)
+        subjudul.setStyleSheet("color: #667085;")
+        layout.addWidget(judul)
+        layout.addWidget(subjudul)
+
+        ringkasan = QHBoxLayout()
+        for caption, key in (
+            ("Total Invoice", "total_tagihan"),
+            ("Total Dibayar", "total_dibayar"),
+            ("Sisa Tagihan", "sisa_tagihan"),
+        ):
+            nilai = int(summary.get(key) or 0)
+            label = QLabel(f"{caption}\nRp {format_ke_rupiah(nilai)}")
+            label.setStyleSheet(
+                "QLabel { padding: 8px; border: 1px solid #D0D5DD; "
+                "border-radius: 6px; font-weight: 600; }"
+            )
+            ringkasan.addWidget(label, 1)
+        layout.addLayout(ringkasan)
+
+        status = str(summary.get("status") or "BELUM LUNAS").strip().upper()
+        label_status = QLabel(f"Status: {status}")
+        label_status.setStyleSheet(
+            "font-weight: 700; color: #18834B;" if status == "LUNAS"
+            else "font-weight: 700; color: #B54708;"
+        )
+        layout.addWidget(label_status)
+
+        tabel = QTableWidget(0, 5, dialog)
+        tabel.setHorizontalHeaderLabels(
+            ["TANGGAL", "METODE", "NOMINAL", "REFERENSI", "CATATAN"]
+        )
+        tabel.verticalHeader().setVisible(False)
+        tabel.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tabel.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tabel.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        tabel.setAlternatingRowColors(True)
+        tabel.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        tabel.horizontalHeader().setStretchLastSection(True)
+        for index, width in enumerate((110, 105, 145, 150, 260)):
+            tabel.setColumnWidth(index, width)
+
+        for payment in payments:
+            row_index = tabel.rowCount()
+            tabel.insertRow(row_index)
+            tanggal_raw = str(payment[1] or "").strip()
+            tanggal = format_tanggal_ke_ui(tanggal_raw) or tanggal_raw
+            nominal = int(payment[2] or 0)
+            values = (
+                tanggal,
+                self._label_metode_payment(payment[3]),
+                f"Rp {format_ke_rupiah(nominal)}",
+                str(payment[4] or "—").strip() or "—",
+                str(payment[5] or "—").strip() or "—",
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 2:
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                tabel.setItem(row_index, column, item)
+        layout.addWidget(tabel, 1)
+
+        if not payments:
+            catatan = QLabel(
+                "Invoice ini berstatus LUNAS dari pencatatan lama, tetapi rincian "
+                "transaksi pembayaran belum tersedia."
+                if status == "LUNAS"
+                else "Belum ada transaksi pembayaran untuk Invoice ini."
+            )
+            catatan.setWordWrap(True)
+            catatan.setStyleSheet("color: #667085;")
+            layout.addWidget(catatan)
+
+        tombol = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        tombol.rejected.connect(dialog.reject)
+        tombol.accepted.connect(dialog.accept)
+        layout.addWidget(tombol)
+        dialog.exec()
+        return True
 
     def _simpan_perubahan_sel(self, item):
         if self._sedang_memuat or item is None:
@@ -1074,7 +1983,10 @@ class TabManifestPenagihan(QWidget):
                                 amount = Decimal(str(raw_amount or 0))
                             except (InvalidOperation, ValueError, TypeError):
                                 amount = Decimal(0)
-                            row_values.append(int(amount) if amount == amount.to_integral_value() else float(amount))
+                            row_values.append(
+                                (int(amount) if amount == amount.to_integral_value() else float(amount))
+                                if item is not None and item.text().strip() else None
+                            )
                             total_tagihan += amount
                         else:
                             row_values.append(text_value)
@@ -1091,7 +2003,7 @@ class TabManifestPenagihan(QWidget):
 
             sheet.append([
                 f"TOTAL TRANSAKSI | {len(self._groups)} MANIFEST | {jumlah_resi} RESI",
-                "", "", "", "", "", "", "", int(total_tagihan), "", "", "", "",
+                "", "", "", "", "", "", "", int(total_tagihan), "", "", "",
             ])
             total_row = sheet.max_row
             sheet.merge_cells(start_row=total_row, start_column=1, end_row=total_row, end_column=8)
@@ -1103,7 +2015,7 @@ class TabManifestPenagihan(QWidget):
                 cell.alignment = Alignment(vertical="center")
             sheet.cell(total_row, 9).number_format = '"Rp" #,##0'
 
-            widths = (12, 18, 32, 32, 22, 32, 12, 18, 20, 26, 18, 18, 18)
+            widths = (12, 18, 32, 32, 22, 32, 12, 18, 20, 14, 40, 18)
             for index, width in enumerate(widths, start=1):
                 sheet.column_dimensions[get_column_letter(index)].width = width
             sheet.freeze_panes = "A3"

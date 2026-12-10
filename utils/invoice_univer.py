@@ -143,6 +143,7 @@ class InvoiceSheetContainer(QWidget):
         self._handling_web_selection = False
         self._pending_theme = None
         self._pending_snapshot = None
+        self._pending_activate_sheet_id = ""
         self._last_snapshot = None
         self._row_tokens: list[str] = []
         self._snapshot_timer = QTimer(self)
@@ -632,9 +633,17 @@ class InvoiceSheetContainer(QWidget):
         return True
 
     def activate_invoice_sheet(self, sheet_id):
-        if not self._web_ready or not self._grid_ready:
+        target_id = str(sheet_id or "").strip()
+        if not target_id:
             return False
-        self._run_js(f"window.kargoActivateInvoiceSheet({_json_dumps(str(sheet_id or ''))});")
+        if not self._web_ready or not self._grid_ready:
+            # load_workbook_invoice can queue the restore while WebEngine is
+            # still becoming ready. Keep the requested sheet target until the
+            # restored workbook exists instead of silently losing navigation.
+            self._pending_activate_sheet_id = target_id
+            return True
+        self._pending_activate_sheet_id = ""
+        self._run_js(f"window.kargoActivateInvoiceSheet({_json_dumps(target_id)});")
         return True
 
     def apply_live_snapshot(self, payload):
@@ -742,6 +751,12 @@ class InvoiceSheetContainer(QWidget):
         self._run_js(f"window.kargoSetLocked({str(self.mutation_locked).lower()});")
         if self._pending_theme:
             self._run_js(f"window.kargoApplyTheme({_json_dumps(self._pending_theme)});")
+        pending_sheet_id = str(self._pending_activate_sheet_id or "").strip()
+        if pending_sheet_id:
+            QTimer.singleShot(
+                0,
+                lambda target=pending_sheet_id: self.activate_invoice_sheet(target),
+            )
         if self._pending_page_setup is None:
             try:
                 from utils.printer.invoice_page_setup import muat_page_setup

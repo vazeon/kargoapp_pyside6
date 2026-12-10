@@ -10,7 +10,7 @@ from audit_context import install_sqlite_audit_functions
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_NAME = "database_cargo.db"
-DB_SCHEMA_VERSION = 24
+DB_SCHEMA_VERSION = 25
 
 _SCHEMA_STATEMENTS = (
     """
@@ -240,7 +240,7 @@ _SCHEMA_STATEMENTS = (
         kota TEXT,
         provinsi TEXT,
         total_transaksi INTEGER DEFAULT 0,
-        pembayaran TEXT DEFAULT 'TF / INVOICE',
+        pembayaran TEXT DEFAULT 'TF (INVOICE)',
         status_tagihan TEXT DEFAULT 'NORMAL',
         is_synced INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -2869,6 +2869,119 @@ def _migration_v24(cursor) -> None:
     queue_existing("invoice_resi", fields_by_table["invoice_resi"], "", "no_invoice, no_resi")
 
 
+def _migration_v25(cursor) -> None:
+    """Tanggal pelunasan TF (RESI) pada record Resi, ikut payload Sync.
+
+    CASH dianggap lunas pada tanggal Resi dibuat/dimetodekan sebagai CASH.
+    TF (RESI) hanya lunas setelah tanggal ini diisi melalui aksi Manifest.
+    Tidak dibuat tabel pembayaran baru karena jalur Resi hanya satu kali lunas.
+    """
+    columns = {
+        str(row[1]).strip()
+        for row in cursor.execute("PRAGMA table_info(data_resi)").fetchall()
+    }
+    if "tanggal_pembayaran_resi" not in columns:
+        cursor.execute(
+            "ALTER TABLE data_resi ADD COLUMN tanggal_pembayaran_resi TEXT"
+        )
+
+    # Rebuild parent outbox triggers so the new date field is included in the
+    # same atomic data_resi snapshot. Preserve existing actor attribution rules.
+    columns = {
+        str(row[1]).strip()
+        for row in cursor.execute("PRAGMA table_info(data_resi)").fetchall()
+    }
+    fields = [
+        "no_resi", "kode_cabang", "tanggal_masuk", "tanggal_keluar",
+        "pengirim", "hp_pengirim", "alamat_pengirim", "kota_asal",
+        "penerima", "hp_penerima", "alamat_penerima", "kota_tujuan",
+        "nama_barang", "koli", "berat", "cbm", "ongkir_per_kg",
+        "ongkir_per_cbm", "subtotal_ongkir", "jenis_pajak", "total_ongkir",
+        "pembayaran", "tanggal_pembayaran_resi", "status_resi", "foto_bukti",
+        "truk", "ket_buku_gudang", "no_manifest", "ket_manifest",
+        "rincian_json", "revision", "sync_id", "created_at", "updated_at",
+        "deleted_at", "created_by_user_id", "created_by_username",
+        "created_by_name", "updated_by_user_id", "updated_by_username",
+        "updated_by_name",
+    ]
+    fields = [field for field in fields if field in columns]
+    def json_expr(record: str, *, insert=False, update=False):
+        pairs = []
+        for field in fields:
+            value_expr = f"{record}.{field}"
+            if insert and field == "created_by_user_id":
+                value_expr = f"COALESCE({value_expr}, mkt_audit_user_id())"
+            elif insert and field == "created_by_username":
+                value_expr = f"COALESCE(NULLIF({value_expr}, ''), mkt_audit_username())"
+            elif insert and field == "created_by_name":
+                value_expr = f"COALESCE(NULLIF({value_expr}, ''), mkt_audit_name())"
+            elif insert and field == "updated_by_user_id":
+                value_expr = f"COALESCE({value_expr}, mkt_audit_user_id())"
+            elif insert and field == "updated_by_username":
+                value_expr = f"COALESCE(NULLIF({value_expr}, ''), mkt_audit_username())"
+            elif insert and field == "updated_by_name":
+                value_expr = f"COALESCE(NULLIF({value_expr}, ''), mkt_audit_name())"
+            elif update and field.startswith("created_by_"):
+                old_value = f"OLD.{field}"
+                if field.endswith("username") or field.endswith("name"):
+                    value_expr = f"COALESCE(NULLIF(NEW.{field}, ''), NULLIF({old_value}, ''))"
+                else:
+                    value_expr = f"COALESCE(NEW.{field}, {old_value})"
+            elif update and field == "updated_by_user_id":
+                value_expr = f"COALESCE(NEW.{field}, mkt_audit_user_id())"
+            elif update and field == "updated_by_username":
+                value_expr = f"COALESCE(NULLIF(NEW.{field}, ''), mkt_audit_username())"
+            elif update and field == "updated_by_name":
+                value_expr = f"COALESCE(NULLIF(NEW.{field}, ''), mkt_audit_name())"
+            pairs.extend((f"'{field}'", value_expr))
+        return "json_object(" + ", ".join(pairs) + ")"
+
+    changed_fields = [
+        field for field in fields
+        if field not in {"updated_at", "updated_by_user_id", "updated_by_username", "updated_by_name"}
+    ]
+    changed_expr = " OR ".join(
+        f"NEW.{field} IS NOT OLD.{field}" for field in changed_fields
+    ) or "0"
+
+    trigger_names = (
+        "trg_local_data_resi_outbox_insert",
+        "trg_local_data_resi_outbox_update",
+        "trg_local_data_resi_outbox_delete",
+    )
+    for name in trigger_names:
+        cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+    cursor.execute(f"""
+        CREATE TRIGGER {trigger_names[0]}
+        AFTER INSERT ON data_resi
+        WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id = 1), 0) = 0
+        BEGIN
+            INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
+            VALUES ('data_resi', NEW.no_resi, 'INSERT', {json_expr('NEW', insert=True)});
+        END
+    """)
+    cursor.execute(f"""
+        CREATE TRIGGER {trigger_names[1]}
+        AFTER UPDATE ON data_resi
+        WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id = 1), 0) = 0
+         AND ({changed_expr})
+        BEGIN
+            INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
+            VALUES ('data_resi', NEW.no_resi, 'UPDATE', {json_expr('NEW', update=True)});
+        END
+    """)
+    cursor.execute(f"""
+        CREATE TRIGGER {trigger_names[2]}
+        AFTER DELETE ON data_resi
+        WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id = 1), 0) = 0
+        BEGIN
+            INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
+            VALUES ('data_resi', OLD.no_resi, 'DELETE', {json_expr('OLD')});
+        END
+    """)
+
+
 _SCHEMA_MIGRATIONS = {
     1: _migration_v1,
     2: _migration_v2,
@@ -2894,6 +3007,7 @@ _SCHEMA_MIGRATIONS = {
     22: _migration_v22,
     23: _migration_v23,
     24: _migration_v24,
+    25: _migration_v25,
 }
 
 

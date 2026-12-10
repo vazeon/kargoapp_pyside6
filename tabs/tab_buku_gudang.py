@@ -2130,7 +2130,7 @@ class TabBukuGudang(QWidget):
             return editor
         if editor_type == "payment":
             editor = QComboBox()
-            editor.addItems(["TF / INVOICE", "CASH"])
+            editor.addItems(["TF (INVOICE)", "TF (RESI)", "CASH"])
             return editor
         return QLineEdit()
 
@@ -2501,8 +2501,8 @@ class TabBukuGudang(QWidget):
     def _buat_editor_inline(self, tabel, row, col, teks_asal):
         if col == self.KOL_PAYMENT:
             editor = QComboBox()
-            editor.addItems(["", "TF / INVOICE", "CASH"])
-            editor.setCurrentText(teks_asal)
+            editor.addItems(["", "TF (INVOICE)", "TF (RESI)", "CASH"])
+            editor.setCurrentText(db_service.normalisasi_metode_pembayaran(teks_asal, default=""))
             editor.activated.connect(lambda: self.eksekusi_simpan_baris_ke_db(tabel, row))
         else:
             editor = QLineEdit()
@@ -2699,7 +2699,9 @@ class TabBukuGudang(QWidget):
             val(DBIndex.PENGIRIM), val(DBIndex.KOTA_ASAL), val(DBIndex.PENERIMA),
             val(DBIndex.KOTA_TUJUAN), val(DBIndex.NAMA_BARANG), val(DBIndex.KOLI),
             val(DBIndex.BERAT), val(DBIndex.CBM), val(DBIndex.ONGKIR),
-            val(DBIndex.PAYMENT), val(DBIndex.KETERANGAN),
+            db_service.normalisasi_metode_pembayaran(
+                val(DBIndex.PAYMENT), default=""
+            ), val(DBIndex.KETERANGAN),
         )
 
         display_values = []
@@ -3745,11 +3747,13 @@ class BukuGudangEditDialog(QDialog):
             self.cb_jenis_pajak.setCurrentIndex(1)
         self.cb_pembayaran = QComboBox()
         atur_tinggi_input(self.cb_pembayaran, 36)
-        self.cb_pembayaran.addItems(["TF / INVOICE", "CASH"])
-        pembayaran_awal = str(self.data.get("pembayaran") or "TF / INVOICE").strip().upper()
+        self.cb_pembayaran.addItems(["TF (INVOICE)", "TF (RESI)", "CASH"])
+        pembayaran_awal = db_service.normalisasi_metode_pembayaran(
+            self.data.get("pembayaran")
+        )
         if self.cb_pembayaran.findText(pembayaran_awal, Qt.MatchFlag.MatchFixedString) < 0 and pembayaran_awal:
             self.cb_pembayaran.addItem(pembayaran_awal)
-        self.cb_pembayaran.setCurrentText(pembayaran_awal or "TF / INVOICE")
+        self.cb_pembayaran.setCurrentText(pembayaran_awal or "TF (INVOICE)")
 
         finance_grid.addWidget(QLabel("Ongkir per Kg (Rp):"), 0, 0)
         finance_grid.addWidget(self.ongkir_per_kg, 0, 1)
