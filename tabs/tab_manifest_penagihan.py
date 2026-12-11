@@ -8,10 +8,9 @@ from bisect import bisect_right
 from decimal import Decimal, InvalidOperation
 
 from PySide6.QtCore import QDate, QSettings, QTimer, Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QBrush, QColor, QFont, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QApplication,
     QDialog,
     QDialogButtonBox,
     QDateEdit,
@@ -28,7 +27,11 @@ from PySide6.QtWidgets import (
     QMenu,
     QTableWidget,
     QTableWidgetItem,
+    QStyle,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
     QVBoxLayout,
+    QApplication,
     QWidget,
 )
 
@@ -43,13 +46,16 @@ from utils.typography import (
     get_fixed_font_sizes,
     get_font_weights,
 )
+from themes.colors import get_theme_colors
 from themes.modules.buku_gudang import (
     get_buku_gudang_styles,
     get_buku_gudang_menu_style,
 )
 from utils.smooth_scroll_helper import pasang_scroll_halus
-from utils.table_helper import terapkan_tema_tabel
-from utils.table_helper import pasang_header_wrap
+from utils.frozen_table_helper import FrozenTableWidget
+from utils.input_style_helper import terapkan_style_input_global
+from utils import zoom as zoom_helper
+from utils.table_helper import setup_tabel_modern, terapkan_tema_tabel
 
 
 KOLOM = (
@@ -65,21 +71,123 @@ NAMA_BULAN = (
     "Januari", "Februari", "Maret", "April", "Mei", "Juni",
     "Juli", "Agustus", "September", "Oktober", "November", "Desember",
 )
-WARNA_HEADER = "#F4C7F3"
 WARNA_GRUP = "#DDEBF7"
-WARNA_BARIS = ("#FFFFFF", "#FAFBFC")
 WARNA_TOTAL = "#FFF2CC"
 
 _FONT_WEIGHTS = get_font_weights()
 
 
-class _TabelManifestPenagihan(QTableWidget):
-    """Tabel utama dengan sinkronisasi overlay resize yang terkoalesensi."""
+class _DelegateZebraResi(QStyledItemDelegate):
+    """Zebra Resi plus outline grup yang konsisten pada kedua view tabel.
+
+    Semua marker disimpan pada item kolom KODE. Tabel utama dan frozen view
+    berbagi model, sehingga pola zebra dan garis pembatas grup selalu sama
+    tanpa membuat salinan item.
+    """
+
+    ROLE_ZEBRA_RESI = int(Qt.ItemDataRole.UserRole) + 47
+    ROLE_GROUP_BORDER = int(Qt.ItemDataRole.UserRole) + 48
+    ROLE_GROUP_TOP = int(Qt.ItemDataRole.UserRole) + 49
+    ROLE_GROUP_BOTTOM = int(Qt.ItemDataRole.UserRole) + 50
+    GROUP_OUTLINE_WIDTH = 1.0
+
+    def __init__(self, parent=None, *, is_dark=False):
+        super().__init__(parent)
+        self._base_brush = QBrush()
+        self._alternate_brush = QBrush()
+        self._outline_pen = QPen()
+        self.set_theme(is_dark)
+
+    @staticmethod
+    def warna_outline_grup(is_dark):
+        """Ambil warna netral yang lebih tegas daripada grid tabel."""
+        ui = get_theme_colors(bool(is_dark))["ui"]
+        color = QColor(ui.get("table_grid", "#94A3B8"))
+        color = color.lighter(155) if is_dark else color.darker(135)
+        return color
+
+    def set_theme(self, is_dark):
+        ui = get_theme_colors(bool(is_dark))["ui"]
+        self._base_brush = QBrush(QColor(ui["table_background"]))
+        self._alternate_brush = QBrush(QColor(ui["table_alternate_background"]))
+        self._outline_pen = QPen(self.warna_outline_grup(is_dark), self.GROUP_OUTLINE_WIDTH)
+        self._outline_pen.setCosmetic(True)
+        view = self.parent()
+        if view is not None:
+            try:
+                view.viewport().update()
+            except RuntimeError:
+                pass
+
+    def paint(self, painter, option, index):
+        styled_option = QStyleOptionViewItem(option)
+        self.initStyleOption(styled_option, index)
+
+        item_kode = index.sibling(index.row(), 0)
+        marker = item_kode.data(self.ROLE_ZEBRA_RESI)
+        if marker is not None and not (
+            styled_option.state & QStyle.StateFlag.State_Selected
+        ):
+            styled_option.backgroundBrush = (
+                self._alternate_brush if bool(marker) else self._base_brush
+            )
+
+        widget = styled_option.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(
+            QStyle.ControlElement.CE_ItemViewItem,
+            styled_option,
+            painter,
+            widget,
+        )
+
+        # Gambar outline setelah isi sel agar garis tetap terlihat pada zebra
+        # maupun ketika salah satu baris di dalam grup sedang dipilih.
+        if not bool(item_kode.data(self.ROLE_GROUP_BORDER)):
+            return
+        rect = styled_option.rect
+        if rect.width() <= 2 or rect.height() <= 2:
+            return
+
+        left = rect.left() + 1
+        right = rect.right() - 1
+        top = rect.top() + 1
+        bottom = rect.bottom() - 1
+        model = index.model()
+        view = self.parent()
+        if view is None:
+            view = styled_option.widget
+        try:
+            column_span = max(1, int(view.columnSpan(index.row(), index.column())))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            column_span = 1
+        last_column_in_cell = index.column() + column_span - 1
+        is_last_column = (
+            model is not None and last_column_in_cell == model.columnCount() - 1
+        )
+
+        painter.save()
+        painter.setPen(self._outline_pen)
+        if bool(item_kode.data(self.ROLE_GROUP_TOP)):
+            painter.drawLine(left, top, right, top)
+        if bool(item_kode.data(self.ROLE_GROUP_BOTTOM)):
+            painter.drawLine(left, bottom, right, bottom)
+        if index.column() == 0:
+            painter.drawLine(left, top, left, bottom)
+        if is_last_column:
+            painter.drawLine(right, top, right, bottom)
+        painter.restore()
+
+
+class _TabelManifestPenagihan(FrozenTableWidget):
+    """QTableWidget dengan frozen columns global dan resize callback terkoalesensi."""
 
     RESIZE_SYNC_INTERVAL_MS = 16
 
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+        # KODE dan RESI dibekukan oleh helper bersama. Model dan selection
+        # model dipakai bersama oleh tabel utama dan frozen view.
+        super().__init__(2, None, None, *args, **kwargs)
         self._callback_resize = None
         self._resize_sync_timer = QTimer(self)
         self._resize_sync_timer.setSingleShot(True)
@@ -96,6 +204,31 @@ class _TabelManifestPenagihan(QTableWidget):
         callback = self._callback_resize
         if callable(callback):
             callback()
+
+    def setSpan(self, row, column, row_span, column_span):
+        """Jaga span yang menyentuh KODE/RESI tetap sama pada frozen view."""
+        super().setSpan(row, column, row_span, column_span)
+        frozen = getattr(self, "frozen_table", None)
+        frozen_cols = int(getattr(self, "frozen_cols", 0) or 0)
+        if frozen is None or column < 0 or column >= frozen_cols:
+            return
+        visible_span = min(column + column_span, frozen_cols) - column
+        if visible_span > 0:
+            frozen.setSpan(row, column, row_span, visible_span)
+
+    def clearSpans(self):
+        super().clearSpans()
+        frozen = getattr(self, "frozen_table", None)
+        if frozen is not None:
+            frozen.clearSpans()
+
+    def setRowCount(self, count):
+        super().setRowCount(count)
+        # QTableView menyimpan metadata span per-view. Ketika tabel dibangun
+        # ulang dari nol, bersihkan span lama pada view beku juga.
+        frozen = getattr(self, "frozen_table", None)
+        if frozen is not None and int(count) == 0:
+            frozen.clearSpans()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -120,7 +253,6 @@ class TabManifestPenagihan(QWidget):
         self._group_row_indices: list[int] = []
         self._scroll_halus = None
         self._sedang_memuat = False
-        self._sedang_sinkron_pilihan = False
         self._branch_access_mode = "FULL"
         self._bangun_ui()
         self.refresh_session_ui()
@@ -172,19 +304,35 @@ class TabManifestPenagihan(QWidget):
         baris_filter.addWidget(self.btn_export)
         layout.addLayout(baris_filter)
 
-        self.tabel = _TabelManifestPenagihan(0, len(KOLOM), self)
-        pasang_header_wrap(self.tabel)
+        self.tabel = _TabelManifestPenagihan(self)
+        # Tetapkan jumlah kolom setelah FrozenTableWidget selesai dibuat agar
+        # helper dapat menyembunyikan kolom non-beku pada view bayangannya.
+        self.tabel.setColumnCount(len(KOLOM))
         self.tabel.setHorizontalHeaderLabels(KOLOM)
+        # Pakai konfigurasi perilaku dan gaya tabel bersama sebagai baseline.
+        setup_tabel_modern(
+            self.tabel,
+            row_height=27,
+            stretch_last_column=False,
+            hide_row_numbers=True,
+        )
         self.tabel.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tabel.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         # Pengeditan hanya melalui menu konteks agar tidak terjadi perubahan
         # tanpa sengaja ketika pengguna membuka/menyeleksi sel dengan double-click.
         # Edit selalu melalui klik kanan > Edit agar tidak ada perubahan langsung di tabel.
         self.tabel.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tabel.setAlternatingRowColors(False)
+        self.tabel.setAlternatingRowColors(True)
+        self.tabel.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.tabel.setWordWrap(False)
-        # Scroll per pixel memungkinkan pergerakan halus dan menyamakan offset
-        # vertikal antara tabel utama dan overlay kolom terpin.
+        self.tabel.frozen_table.setAlternatingRowColors(True)
+        self.tabel.frozen_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tabel.verticalHeader().setDefaultSectionSize(27)
+        self.tabel.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.tabel.frozen_table.verticalHeader().setDefaultSectionSize(27)
+        self.tabel.frozen_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        # Scroll per pixel tetap digunakan oleh kedua view; sinkronisasi
+        # scrollbar ditangani FrozenTableWidget.
         self.tabel.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.tabel.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.tabel.verticalHeader().setVisible(False)
@@ -213,18 +361,18 @@ class TabManifestPenagihan(QWidget):
         self.lbl_grup_terpin.setStyleSheet(
             f"QLabel {{ background-color: {WARNA_GRUP}; color: #202020; "
             f"font-weight: {_FONT_WEIGHTS['bold']}; "
-            "padding: 4px 6px; border: 1px solid #9A9A9A; }"
+            "padding: 3px 5px; border: 2px solid #94A3B8; }"
         )
         self.lbl_grup_terpin.hide()
 
-        # Overlay dua kolom pertama agar KODE dan RESI tetap terlihat saat
-        # bagian tabel lainnya digulir ke arah horizontal.
+        # Gunakan frozen view dari helper global (bukan tabel overlay duplikat).
         self._bangun_kolom_terpin()
         self._scroll_halus = pasang_scroll_halus(
             self.tabel,
             event_targets=(self.tabel.viewport(), self.tabel_terpin.viewport()),
         )
         self.tabel._callback_resize = self._posisikan_tabel_terpin
+        zoom_helper.pasang_ctrl_scroll_zoom(self.tabel, self._ubah_zoom_tabel)
         self.sesuaikan_tema_lokal()
         layout.addWidget(self.tabel, 1)
 
@@ -241,206 +389,148 @@ class TabManifestPenagihan(QWidget):
 
         styles = konversi_style_font_ke_point(get_buku_gudang_styles(is_dark=is_dark))
         self.lbl_judul.setStyleSheet(styles["lbl_judul"])
+        # Input popup mengikuti satu sistem gaya global aplikasi.
+        terapkan_style_input_global(self, is_dark)
         # Kedua dropdown periode memakai style tombol Buku Gudang, sehingga
         # teksnya otomatis rata tengah dan ukuran kontrol konsisten.
         for tombol_filter in (self.btn_tahun, self.btn_bulan):
             tombol_filter.setStyleSheet(styles["btn_tahun"])
         self._style_menu_periode(is_dark)
 
-        style_tabel_khusus = (
-            "QHeaderView::section { background-color: #F4C7F3; color: #202020; "
-            f"font-weight: {_FONT_WEIGHTS['bold']}; "
-            "border: 1px solid #777777; }"
-            "QTableWidget { gridline-color: #9A9A9A; }"
-        )
-        terapkan_tema_tabel(
-            self.tabel,
-            is_dark,
-            extra_stylesheet=style_tabel_khusus,
-        )
-        if hasattr(self, "tabel_terpin"):
-            terapkan_tema_tabel(
-                self.tabel_terpin,
-                is_dark,
-                extra_stylesheet=style_tabel_khusus,
-            )
-        self.tabel.horizontalHeader().setMinimumHeight(30)
-        self.tabel.horizontalHeader().setDefaultAlignment(
-            Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
-        )
+        self._terapkan_tema_dan_zoom_tabel(is_dark)
 
     def _bangun_kolom_terpin(self):
-        """Membangun overlay untuk kolom KODE dan RESI yang tidak ikut scroll horizontal."""
-        self.tabel_terpin = QTableWidget(0, 2, self.tabel)
-        pasang_header_wrap(self.tabel_terpin, manage_height=False)
-        self.tabel_terpin.setHorizontalHeaderLabels(KOLOM[:2])
-        self.tabel_terpin.verticalHeader().setVisible(False)
-        self.tabel_terpin.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
+        """Konfigurasi event pada frozen view yang disediakan helper global."""
+        self.tabel_terpin = self.tabel.frozen_table
+        frozen = self.tabel_terpin
+        self._delegate_zebra_tabel = _DelegateZebraResi(
+            self.tabel, is_dark=self._tema_gelap_aktif()
         )
-        self.tabel_terpin.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
+        self._delegate_zebra_terpin = _DelegateZebraResi(
+            frozen, is_dark=self._tema_gelap_aktif()
         )
-        self.tabel_terpin.setEditTriggers(
-            QAbstractItemView.EditTrigger.NoEditTriggers
+        self.tabel.setItemDelegate(self._delegate_zebra_tabel)
+        frozen.setItemDelegate(self._delegate_zebra_terpin)
+        # FrozenTableWidget meneruskan context-menu event view beku ke signal
+        # tabel utama; satu handler dipakai agar popup tidak muncul ganda.
+        frozen.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        frozen.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        frozen.setAlternatingRowColors(True)
+        frozen.setWordWrap(False)
+        frozen.verticalHeader().setVisible(False)
+        frozen.verticalHeader().setDefaultSectionSize(
+            self.tabel.verticalHeader().defaultSectionSize()
         )
-        # Overlay KODE/RESI menutupi dua kolom tabel utama, jadi menu konteks
-        # juga harus aktif di overlay agar berlaku di seluruh baris.
-        self.tabel_terpin.setContextMenuPolicy(
-            Qt.ContextMenuPolicy.CustomContextMenu
-        )
-        self.tabel_terpin.customContextMenuRequested.connect(
-            lambda posisi: self._tampilkan_menu_konteks(posisi, self.tabel_terpin)
-        )
-        self.tabel_terpin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.tabel_terpin.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.tabel_terpin.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.tabel_terpin.setAlternatingRowColors(False)
-        self.tabel_terpin.setWordWrap(False)
-        self.tabel_terpin.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.tabel_terpin.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.tabel_terpin.setSortingEnabled(False)
-        self.tabel_terpin.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Fixed
-        )
-        self.tabel_terpin.horizontalHeader().setMinimumHeight(30)
-        self.tabel_terpin.horizontalHeader().setDefaultAlignment(
+        frozen.horizontalHeader().setDefaultAlignment(
             Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
         )
-        self.tabel_terpin.setFrameShape(self.tabel.frameShape())
-        self.tabel_terpin.setLineWidth(self.tabel.lineWidth())
-        self.tabel_terpin.setColumnWidth(0, self.tabel.columnWidth(0))
-        self.tabel_terpin.setColumnWidth(1, self.tabel.columnWidth(1))
-
+        frozen.horizontalHeader().setStretchLastSection(False)
+        # FrozenTableWidget mengelola geometri, lebar kolom, selection model,
+        # serta scrollbar vertikal; tab hanya perlu memperbarui sticky header.
         self.tabel.verticalScrollBar().rangeChanged.connect(
             self._sinkronkan_scrollbar_terpin
-        )
-        self.tabel.verticalScrollBar().valueChanged.connect(
-            self.tabel_terpin.verticalScrollBar().setValue
         )
         self.tabel.verticalScrollBar().valueChanged.connect(
             self._perbarui_label_grup_terpin
         )
         self.tabel.horizontalHeader().sectionResized.connect(
-            self._sinkronkan_lebar_kolom_terpin
+            self._posisikan_tabel_terpin
         )
-        wrap_signal = getattr(self.tabel.horizontalHeader(), "wrapHeightChanged", None)
-        if wrap_signal is not None:
-            wrap_signal.connect(self.tabel._jadwalkan_callback_resize)
-        self.tabel.itemSelectionChanged.connect(
-            lambda: self._sinkronkan_pilihan_tabel(self.tabel, self.tabel_terpin)
-        )
-        self.tabel_terpin.itemSelectionChanged.connect(
-            lambda: self._sinkronkan_pilihan_tabel(self.tabel_terpin, self.tabel)
-        )
-        self.tabel_terpin.cellClicked.connect(self._pilih_baris_tabel_utama)
         self._posisikan_tabel_terpin()
 
-    def _posisikan_tabel_terpin(self):
-        """Menempatkan overlay di atas header dan dua kolom pertama."""
-        if not hasattr(self, "tabel_terpin"):
+    def _posisikan_tabel_terpin(self, *_args):
+        """Minta helper memperbarui geometri; sticky label tetap dikelola tab."""
+        if not hasattr(self, "tabel"):
             return
-        frame = self.tabel.frameWidth()
-        lebar = sum(self.tabel.columnWidth(index) for index in (0, 1))
-        tinggi = (
-            self.tabel.horizontalHeader().height()
-            + self.tabel.viewport().height()
-            + 2 * frame
-        )
-        target_geometry = (0, 0, lebar + 2 * frame, tinggi)
-        current_geometry = self.tabel_terpin.geometry()
-        geometry_changed = (
-            current_geometry.x(),
-            current_geometry.y(),
-            current_geometry.width(),
-            current_geometry.height(),
-        ) != target_geometry
-        if geometry_changed:
-            self.tabel_terpin.setGeometry(*target_geometry)
-
-        tinggi_header = self.tabel.horizontalHeader().height()
-        header_terpin = self.tabel_terpin.horizontalHeader()
-        if header_terpin.height() != tinggi_header:
-            header_terpin.setFixedHeight(tinggi_header)
-
-        for column in (0, 1):
-            target_width = self.tabel.columnWidth(column)
-            if self.tabel_terpin.columnWidth(column) != target_width:
-                self.tabel_terpin.setColumnWidth(column, target_width)
-
-        self._sinkronkan_scrollbar_terpin()
-        if geometry_changed:
-            self.tabel_terpin.raise_()
+        try:
+            self.tabel.update_frozen_geometry()
+        except RuntimeError:
+            return
         self._perbarui_label_grup_terpin()
 
     def _sinkronkan_scrollbar_terpin(self, *_args):
-        if not hasattr(self, "tabel_terpin") or self._sedang_memuat:
-            # Saat baris dibangun satu per satu, lewati pembaruan yang berulang;
-            # posisi overlay disinkronkan sekali setelah pengisian selesai.
+        """Rebase target smooth-scroll setelah rentang data berubah."""
+        if self._sedang_memuat:
             return
-        sumber = self.tabel.verticalScrollBar()
-        tujuan = self.tabel_terpin.verticalScrollBar()
-        tujuan.setRange(sumber.minimum(), sumber.maximum())
-        tujuan.setPageStep(sumber.pageStep())
-        tujuan.setSingleStep(sumber.singleStep())
-        tujuan.setValue(sumber.value())
-        # Rebase target scroll hanya saat animasi sedang idle.
         if self._scroll_halus is not None:
-            self._scroll_halus.sinkronkan_target("vertical", sumber.value())
+            self._scroll_halus.sinkronkan_target(
+                "vertical", self.tabel.verticalScrollBar().value()
+            )
             self._scroll_halus.sinkronkan_target(
                 "horizontal", self.tabel.horizontalScrollBar().value()
             )
         self._perbarui_label_grup_terpin()
 
-    def _sinkronkan_lebar_kolom_terpin(self, logical_index, _old_size, new_size):
-        if logical_index not in (0, 1) or not hasattr(self, "tabel_terpin"):
-            return
-        self.tabel_terpin.setColumnWidth(logical_index, new_size)
-        self._posisikan_tabel_terpin()
-
-    def _sinkronkan_pilihan_tabel(self, sumber, tujuan):
-        if self._sedang_sinkron_pilihan:
-            return
-        self._sedang_sinkron_pilihan = True
-        try:
-            tujuan.clearSelection()
-            for index in sumber.selectionModel().selectedRows():
-                tujuan.selectRow(index.row())
-        finally:
-            self._sedang_sinkron_pilihan = False
-
-    def _pilih_baris_tabel_utama(self, row, _column):
-        self.tabel.selectRow(row)
-
     def _refresh_tabel_terpin(self):
-        """Menyalin tampilan KODE/RESI agar baris dan span tetap sejajar."""
-        frozen = self.tabel_terpin
-        frozen.blockSignals(True)
-        frozen.setUpdatesEnabled(False)
+        """Sinkronisasi frozen kini tanpa menyalin QTableWidgetItem per sel."""
+        if not hasattr(self, "tabel_terpin"):
+            return
+        # Model/selection model dibagi; span pada kolom beku sudah disalin oleh
+        # _TabelManifestPenagihan.setSpan() saat baris grup/total dibangun.
         try:
-            frozen.clearSpans()
-            frozen.clearContents()
-            frozen.setRowCount(self.tabel.rowCount())
-            frozen.setColumnWidth(0, self.tabel.columnWidth(0))
-            frozen.setColumnWidth(1, self.tabel.columnWidth(1))
-            for row in range(self.tabel.rowCount()):
-                for column in (0, 1):
-                    item = self.tabel.item(row, column)
-                    if item is not None:
-                        frozen.setItem(row, column, item.clone())
-                frozen.setRowHeight(row, self.tabel.rowHeight(row))
-                if row in self._group_title_by_table_row or row == self.tabel.rowCount() - 1:
-                    frozen.setSpan(row, 0, 1, 2)
-        finally:
-            frozen.setUpdatesEnabled(True)
-            frozen.blockSignals(False)
-        frozen.verticalScrollBar().setValue(self.tabel.verticalScrollBar().value())
-        self._posisikan_tabel_terpin()
+            self.tabel.update_frozen_geometry()
+        except RuntimeError:
+            return
+        # Setelah model di-reset, sinkronkan ulang target animasi terhadap
+        # rentang scrollbar baru (view frozen sendiri sudah dihubungkan helper).
+        self._sinkronkan_scrollbar_terpin()
         self._perbarui_label_grup_terpin()
+
+    def _terapkan_tema_dan_zoom_tabel(self, is_dark, *, update_geometry=True):
+        """Pisahkan tema (warna) dan zoom (font/geometri) menggunakan helper."""
+        for delegate in (
+            getattr(self, "_delegate_zebra_tabel", None),
+            getattr(self, "_delegate_zebra_terpin", None),
+        ):
+            if delegate is not None:
+                delegate.set_theme(is_dark)
+        level = zoom_helper.dapatkan_zoom_level(self.__class__.__name__)
+        metrics = zoom_helper.dapatkan_metrik_zoom(level)
+        # Gunakan stylesheet tabel bersama tanpa override header/grid khusus,
+        # sehingga tabel Manifest konsisten dengan tab lain pada light/dark mode.
+        terapkan_tema_tabel(
+            self.tabel,
+            is_dark,
+            font_size_pt=metrics.font_base_pt,
+        )
+        outline_color = _DelegateZebraResi.warna_outline_grup(is_dark).name()
+        self.lbl_grup_terpin.setStyleSheet(
+            f"QLabel {{ background-color: {WARNA_GRUP}; color: #202020; "
+            f"font-weight: {_FONT_WEIGHTS['bold']}; "
+            f"padding: 3px 5px; border: 2px solid {outline_color}; }}"
+        )
+        self.tabel.horizontalHeader().setMinimumHeight(30)
+        self.tabel.horizontalHeader().setDefaultAlignment(
+            Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
+        )
+        zoom_helper.terapkan_zoom_tabel(
+            self.tabel,
+            z=level,
+            update_geometry=update_geometry,
+            row_height_base=27,
+            row_extra=6,
+        )
+        self._perbarui_label_grup_terpin()
+
+    def _ubah_zoom_tabel(self, arah):
+        level = zoom_helper.dapatkan_zoom_level(self.__class__.__name__)
+        level = zoom_helper.simpan_zoom_level(
+            self.__class__.__name__, level + int(arah)
+        )
+        self._terapkan_tema_dan_zoom_tabel(
+            self._tema_gelap_aktif(), update_geometry=True
+        )
+
+    def _tema_gelap_aktif(self):
+        window = self.window()
+        tema_window = str(getattr(window, "current_theme", "") or "").strip().lower()
+        if tema_window in {"light", "dark"}:
+            return tema_window == "dark"
+        settings_ui = QSettings(ORGANIZATION_NAME, APPLICATION_NAME)
+        tema_tersimpan = str(
+            settings_ui.value("theme", "light") or "light"
+        ).strip().lower()
+        return tema_tersimpan == "dark"
 
     def _perbarui_label_grup_terpin(self, *_args):
         """Perbarui sticky header dalam O(log jumlah grup), dengan hanya dua rect aktif."""
@@ -722,7 +812,7 @@ class TabManifestPenagihan(QWidget):
                     SELECT h.no_invoice
                     FROM invoice_resi ir
                     JOIN invoice_header h ON h.no_invoice = ir.no_invoice
-                    WHERE ir.no_resi = r.no_resi
+                    WHERE ir.no_resi COLLATE NOCASE = r.no_resi COLLATE NOCASE
                       AND (ir.kode_cabang IS NULL OR ir.kode_cabang = r.kode_cabang)
                       AND UPPER(COALESCE(h.status, '')) <> 'BATAL'
                     ORDER BY h.updated_at DESC, h.id DESC
@@ -908,6 +998,13 @@ class TabManifestPenagihan(QWidget):
                     spacer = QTableWidgetItem("")
                     spacer.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                     spacer.setBackground(QColor(WARNA_GRUP))
+                    if column == 0:
+                        spacer.setData(_DelegateZebraResi.ROLE_GROUP_BORDER, True)
+                        spacer.setData(_DelegateZebraResi.ROLE_GROUP_TOP, True)
+                        spacer.setData(
+                            _DelegateZebraResi.ROLE_GROUP_BOTTOM,
+                            not bool(group.get("items")),
+                        )
                     self.tabel.setItem(row_group, column, spacer)
                 self.tabel.setSpan(row_group, 0, 1, 2)
 
@@ -927,7 +1024,7 @@ class TabManifestPenagihan(QWidget):
                     self.tabel.setItem(row_group, column, spacer)
                 self.tabel.setSpan(row_group, 2, 1, len(KOLOM) - 2)
 
-                for item_data in group["items"]:
+                for item_index, item_data in enumerate(group["items"]):
                     row_index = self.tabel.rowCount()
                     self.tabel.insertRow(row_index)
                     self._row_resi_by_table_row[row_index] = item_data["no_resi"]
@@ -951,9 +1048,19 @@ class TabManifestPenagihan(QWidget):
                     )
                     for column, value in enumerate(values):
                         cell = QTableWidgetItem(str(value or ""))
-                        cell.setBackground(QColor(WARNA_BARIS[(jumlah_resi % 2)]))
-                        cell.setForeground(QColor("#202020"))
                         cell.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                        if column == 0:
+                            # Selang-seling dihitung hanya antar-Resi, bukan
+                            # berdasarkan posisi fisik yang juga memuat judul grup.
+                            cell.setData(
+                                _DelegateZebraResi.ROLE_ZEBRA_RESI,
+                                bool(jumlah_resi % 2),
+                            )
+                            cell.setData(_DelegateZebraResi.ROLE_GROUP_BORDER, True)
+                            if item_index == len(group["items"]) - 1:
+                                cell.setData(
+                                    _DelegateZebraResi.ROLE_GROUP_BOTTOM, True
+                                )
                         if column in KOLOM_DATA_PENAGIHAN:
                             cell.setToolTip(
                                 "Klik kanan pada baris ini lalu pilih Edit untuk mengubah nilai."
@@ -1013,7 +1120,6 @@ class TabManifestPenagihan(QWidget):
             f"{jumlah_manifest} manifest · {jumlah_resi_label} resi · "
             f"Total tagihan: Rp {format_ke_rupiah(int(total_tagihan))}"
         )
-        self.tabel.verticalHeader().setDefaultSectionSize(27)
         self._refresh_tabel_terpin()
 
     def _tambahkan_baris_total(self, jumlah_manifest, jumlah_resi, total_tagihan):
@@ -1112,6 +1218,29 @@ class TabManifestPenagihan(QWidget):
         formatted = f"{number:,.{maksimum_desimal}f}".rstrip("0").rstrip(".")
         return formatted.replace(",", "X").replace(".", ",").replace("X", ".")
 
+    @staticmethod
+    def _format_angka_presisi(value):
+        """Format angka untuk editor tanpa membuang digit desimal sumber."""
+        try:
+            number = Decimal(str(value if value is not None else 0))
+        except (InvalidOperation, ValueError, TypeError):
+            return str(value or "")
+        if not number.is_finite():
+            return str(value or "")
+        formatted = format(number, ",f")
+        if "." in formatted:
+            formatted = formatted.rstrip("0").rstrip(".")
+        return formatted.replace(",", "X").replace(".", ",").replace("X", ".")
+
+    @staticmethod
+    def _angka_data_kanonik(value):
+        """Normalisasi nilai numerik dari DB/payload, bukan teks lokal editor."""
+        try:
+            number = Decimal(str(value if value not in (None, "") else 0))
+        except (InvalidOperation, ValueError, TypeError):
+            return Decimal(0)
+        return number if number.is_finite() else Decimal(0)
+
     def _kg_m3_tampilan(self, row):
         manual = str(row.get("kg_m3_manual") or "").strip()
         if manual:
@@ -1147,6 +1276,7 @@ class TabManifestPenagihan(QWidget):
         kolom_klik = tabel_sumber.columnAt(posisi.x())
         kolom_utama = kolom_klik if kolom_klik >= 0 else 0
         if tabel_sumber is self.tabel_terpin:
+            # Selection model dibagi dengan tabel utama oleh FrozenTableWidget.
             self.tabel_terpin.selectRow(row_index)
         kolom_utama = max(0, min(kolom_utama, self.tabel.columnCount() - 1))
         self.tabel.setCurrentCell(row_index, kolom_utama)
@@ -1245,6 +1375,7 @@ class TabManifestPenagihan(QWidget):
             tombol.accepted.connect(dialog.accept)
             tombol.rejected.connect(dialog.reject)
             layout.addWidget(tombol)
+            terapkan_style_input_global(dialog, self._tema_gelap_aktif())
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return False
             tanggal_iso = editor_tanggal.date().toString("yyyy-MM-dd")
@@ -1528,13 +1659,15 @@ class TabManifestPenagihan(QWidget):
             koli_edit.setMaximumWidth(105)
             tabel_barang.setCellWidget(index, 1, koli_edit)
 
-            berat_value = self._format_angka(barang.get("berat") or 0)
+            berat_awal = barang.get("berat") or 0
+            berat_value = self._format_angka_presisi(berat_awal)
             berat_edit = QLineEdit(berat_value, tabel_barang)
             berat_edit.setPlaceholderText("KG · koma untuk desimal")
             berat_edit.setMaximumWidth(125)
             tabel_barang.setCellWidget(index, 2, berat_edit)
 
-            cbm_value = self._format_angka(barang.get("cbm") or 0)
+            cbm_awal = barang.get("cbm") or 0
+            cbm_value = self._format_angka_presisi(cbm_awal)
             cbm_edit = QLineEdit(cbm_value, tabel_barang)
             cbm_edit.setPlaceholderText("M³ · koma untuk desimal")
             cbm_edit.setMaximumWidth(125)
@@ -1543,7 +1676,11 @@ class TabManifestPenagihan(QWidget):
                 "nama_barang": str(barang.get("nama_barang") or "").strip(),
                 "koli": koli_edit,
                 "berat": berat_edit,
+                "berat_awal": berat_awal,
+                "berat_text_awal": berat_value,
                 "cbm": cbm_edit,
+                "cbm_awal": cbm_awal,
+                "cbm_text_awal": cbm_value,
             })
             tabel_barang.setRowHeight(index, 38)
 
@@ -1585,20 +1722,32 @@ class TabManifestPenagihan(QWidget):
         tombol.button(QDialogButtonBox.StandardButton.Save).setText("Simpan")
         tombol.button(QDialogButtonBox.StandardButton.Cancel).setText("Batal")
         layout.addWidget(tombol)
+        terapkan_style_input_global(dialog, self._tema_gelap_aktif())
 
         def simpan_popup():
             try:
                 detail_payload = []
                 for editor in editor_barang:
+                    teks_berat = editor["berat"].text()
+                    teks_cbm = editor["cbm"].text()
+                    # Bila teks tidak berubah dari tampilan awal, pertahankan
+                    # angka sumber persis seperti yang dibaca dari database.
+                    # Ini mencegah edit TAGIHAN/KOLI membulatkan KG atau M³.
+                    berat_baru = (
+                        editor["berat_awal"]
+                        if teks_berat == editor["berat_text_awal"]
+                        else self._parse_decimal_edit(teks_berat, "Berat (KG)")
+                    )
+                    cbm_baru = (
+                        editor["cbm_awal"]
+                        if teks_cbm == editor["cbm_text_awal"]
+                        else self._parse_decimal_edit(teks_cbm, "Kubikasi (M³)")
+                    )
                     detail_payload.append({
                         "nama_barang": editor["nama_barang"],
                         "koli": self._parse_koli_edit(editor["koli"].text()),
-                        "berat": float(self._parse_decimal_edit(
-                            editor["berat"].text(), "Berat (KG)"
-                        )),
-                        "cbm": float(self._parse_decimal_edit(
-                            editor["cbm"].text(), "Kubikasi (M³)"
-                        )),
+                        "berat": berat_baru,
+                        "cbm": cbm_baru,
                     })
                 tagihan_baru = self._parse_tagihan_edit(tagihan_edit.text())
             except (ValueError, OverflowError) as exc:
@@ -1609,8 +1758,8 @@ class TabManifestPenagihan(QWidget):
                 {
                     "nama_barang": str(item.get("nama_barang") or "").strip().upper(),
                     "koli": str(item.get("koli") or "").strip(),
-                    "berat": self._parse_decimal_edit(item.get("berat") or 0, "Berat (KG)"),
-                    "cbm": self._parse_decimal_edit(item.get("cbm") or 0, "Kubikasi (M³)"),
+                    "berat": self._angka_data_kanonik(item.get("berat")),
+                    "cbm": self._angka_data_kanonik(item.get("cbm")),
                 }
                 for item in (snapshot.get("barang") or [])
             ]
@@ -1618,8 +1767,8 @@ class TabManifestPenagihan(QWidget):
                 {
                     "nama_barang": str(item.get("nama_barang") or "").strip().upper(),
                     "koli": str(item.get("koli") or "").strip(),
-                    "berat": self._parse_decimal_edit(item.get("berat") or 0, "Berat (KG)"),
-                    "cbm": self._parse_decimal_edit(item.get("cbm") or 0, "Kubikasi (M³)"),
+                    "berat": self._angka_data_kanonik(item.get("berat")),
+                    "cbm": self._angka_data_kanonik(item.get("cbm")),
                 }
                 for item in detail_payload
             ]
