@@ -53,6 +53,7 @@ from themes.modules.buku_gudang import (
 )
 from utils.smooth_scroll_helper import pasang_scroll_halus
 from utils.frozen_table_helper import FrozenTableWidget
+from utils.mixins import ZoomTableMixin
 from utils.input_style_helper import terapkan_style_input_global
 from utils import zoom as zoom_helper
 from utils.table_helper import setup_tabel_modern, terapkan_tema_tabel
@@ -90,50 +91,71 @@ class _DelegateZebraResi(QStyledItemDelegate):
     ROLE_GROUP_TOP = int(Qt.ItemDataRole.UserRole) + 49
     ROLE_GROUP_BOTTOM = int(Qt.ItemDataRole.UserRole) + 50
     ROLE_GROUP_HEADER = int(Qt.ItemDataRole.UserRole) + 51
+    ROLE_GROUP_COLOR_INDEX = int(Qt.ItemDataRole.UserRole) + 52
     GROUP_OUTLINE_WIDTH = 1.0
+
+    # Siklus warna 6 grup. Format setiap entri: outline, latar judul, teks.
+    # Warna latar tetap pastel/netral; hanya outline dan aksen yang lebih tegas.
+    PALETTE_LIGHT = (
+        ("#4F83CC", "#EAF1FC", "#234E91"),  # Ocean Blue
+        ("#36A6A0", "#E8F6F4", "#17645F"),  # Teal
+        ("#D69E36", "#FCF4E5", "#865B13"),  # Amber
+        ("#8A70C2", "#F0ECFA", "#58448B"),  # Soft Purple
+        ("#B65386", "#F8EAF1", "#87365E"),  # Berry
+        ("#92964F", "#F2F3E5", "#5F642B"),  # Moss Olive
+    )
+    PALETTE_DARK = (
+        ("#79A9F2", "#263B52", "#DBEAFE"),  # Ocean Blue
+        ("#63C6BE", "#203D3B", "#C8F3EF"),  # Teal
+        ("#E6B85C", "#473A24", "#F8E7BD"),  # Amber
+        ("#B09AE8", "#352D49", "#E9E1FF"),  # Soft Purple
+        ("#D887B1", "#462B3B", "#F7DDEA"),  # Berry
+        ("#B9C27B", "#3A4029", "#EDF2C9"),  # Moss Olive
+    )
 
     def __init__(self, parent=None, *, is_dark=False):
         super().__init__(parent)
         self._base_brush = QBrush()
         self._alternate_brush = QBrush()
-        self._group_header_brush = QBrush()
-        self._group_header_text = QColor()
-        self._group_header_accent = QColor()
-        self._group_header_accent_pen = QPen()
-        self._outline_pen = QPen()
+        self._group_styles = []
         self.set_theme(is_dark)
 
-    @staticmethod
-    def warna_outline_grup(is_dark):
-        """Ambil warna netral yang lebih tegas daripada grid tabel."""
-        ui = get_theme_colors(bool(is_dark))["ui"]
-        color = QColor(ui.get("table_grid", "#94A3B8"))
-        color = color.lighter(155) if is_dark else color.darker(135)
-        return color
+    @classmethod
+    def palet_warna_grup(cls, is_dark):
+        """Kembalikan siklus warna sesuai tema aplikasi."""
+        return cls.PALETTE_DARK if is_dark else cls.PALETTE_LIGHT
 
-    @staticmethod
-    def warna_highlight_judul_grup(is_dark):
-        """Warna judul grup yang sengaja lebih kontras dari zebra tabel."""
-        ui = get_theme_colors(bool(is_dark))["ui"]
-        accent = QColor(ui["accent"])
-        # Gunakan bidang warna yang berbeda nyata dari zebra tabel, tetapi
-        # tetap lembut agar judul grup menjadi pemisah tanpa terlalu dominan.
-        background = QColor("#263B52" if is_dark else "#E8F0FF")
-        text = QColor("#DBEAFE" if is_dark else "#1E40AF")
-        return background, text, accent
+    @classmethod
+    def jumlah_warna_grup(cls):
+        return len(cls.PALETTE_LIGHT)
+
+    @classmethod
+    def gaya_warna_grup(cls, is_dark, group_index):
+        palette = cls.palet_warna_grup(bool(is_dark))
+        outline_hex, background_hex, text_hex = palette[
+            int(group_index) % len(palette)
+        ]
+        return {
+            "outline": QColor(outline_hex),
+            "background": QColor(background_hex),
+            "text": QColor(text_hex),
+        }
 
     def set_theme(self, is_dark):
         ui = get_theme_colors(bool(is_dark))["ui"]
         self._base_brush = QBrush(QColor(ui["table_background"]))
         self._alternate_brush = QBrush(QColor(ui["table_alternate_background"]))
-        group_bg, group_text, group_accent = self.warna_highlight_judul_grup(is_dark)
-        self._group_header_brush = QBrush(group_bg)
-        self._group_header_text = group_text
-        self._group_header_accent = group_accent
-        self._group_header_accent_pen = QPen(group_accent, 4.0)
-        self._group_header_accent_pen.setCosmetic(True)
-        self._outline_pen = QPen(self.warna_outline_grup(is_dark), self.GROUP_OUTLINE_WIDTH)
-        self._outline_pen.setCosmetic(True)
+        self._group_styles = []
+        for outline_hex, background_hex, text_hex in self.palet_warna_grup(is_dark):
+            outline = QColor(outline_hex)
+            outline_pen = QPen(outline, self.GROUP_OUTLINE_WIDTH)
+            outline_pen.setCosmetic(True)
+            self._group_styles.append({
+                "background": QBrush(QColor(background_hex)),
+                "text": QColor(text_hex),
+                "accent": outline,
+                "outline_pen": outline_pen,
+            })
         view = self.parent()
         if view is not None:
             try:
@@ -147,18 +169,24 @@ class _DelegateZebraResi(QStyledItemDelegate):
 
         item_kode = index.sibling(index.row(), 0)
         marker = item_kode.data(self.ROLE_ZEBRA_RESI)
+        color_index = item_kode.data(self.ROLE_GROUP_COLOR_INDEX)
+        try:
+            color_index = int(color_index) % len(self._group_styles)
+        except (TypeError, ValueError):
+            color_index = 0
+        group_style = self._group_styles[color_index]
         is_selected = bool(
             styled_option.state & QStyle.StateFlag.State_Selected
         )
         is_group_header = bool(item_kode.data(self.ROLE_GROUP_HEADER))
         if not is_selected:
             if is_group_header:
-                styled_option.backgroundBrush = self._group_header_brush
+                styled_option.backgroundBrush = group_style["background"]
                 styled_option.palette.setColor(
-                    QPalette.ColorRole.Text, self._group_header_text
+                    QPalette.ColorRole.Text, group_style["text"]
                 )
                 styled_option.palette.setColor(
-                    QPalette.ColorRole.WindowText, self._group_header_text
+                    QPalette.ColorRole.WindowText, group_style["text"]
                 )
             elif marker is not None:
                 styled_option.backgroundBrush = (
@@ -167,11 +195,9 @@ class _DelegateZebraResi(QStyledItemDelegate):
 
         widget = styled_option.widget
         if is_group_header:
-            # QSS/QStyle dapat menimpa backgroundBrush pada QStyleOptionViewItem.
-            # Karena itu bidang judul grup digambar langsung agar highlight
-            # benar-benar terlihat pada tabel utama maupun frozen view.
-            group_brush = self._group_header_brush
-            group_text = self._group_header_text
+            # Gambar bidang judul langsung agar warna grup tidak ditimpa QSS.
+            group_brush = group_style["background"]
+            group_text = group_style["text"]
             if is_selected:
                 group_brush = QBrush(
                     styled_option.palette.color(QPalette.ColorRole.Highlight)
@@ -184,13 +210,12 @@ class _DelegateZebraResi(QStyledItemDelegate):
             painter.save()
             painter.fillRect(rect, group_brush)
 
-            # Aksen vertikal hanya di awal area judul (kolom PENGIRIM).
-            # Frozen KODE/RESI menerima warna latar yang sama tanpa garis
-            # aksen kedua di tepi kiri tabel.
+            # Aksen vertikal hanya pada awal area judul (kolom PENGIRIM).
+            # Frozen KODE/RESI menerima warna latar yang sama tanpa aksen ganda.
             if index.column() == 2 and rect.width() > 8 and rect.height() > 8:
                 painter.fillRect(
                     QRect(rect.left() + 2, rect.top() + 4, 4, rect.height() - 8),
-                    self._group_header_accent,
+                    group_style["accent"],
                 )
                 if styled_option.text:
                     painter.setFont(styled_option.font)
@@ -237,7 +262,7 @@ class _DelegateZebraResi(QStyledItemDelegate):
         )
 
         painter.save()
-        painter.setPen(self._outline_pen)
+        painter.setPen(group_style["outline_pen"])
         if bool(item_kode.data(self.ROLE_GROUP_TOP)):
             painter.drawLine(left, top, right, top)
         if bool(item_kode.data(self.ROLE_GROUP_BOTTOM)):
@@ -305,14 +330,28 @@ class _TabelManifestPenagihan(FrozenTableWidget):
         self._jadwalkan_callback_resize()
 
 
-class TabManifestPenagihan(QWidget):
+class TabManifestPenagihan(QWidget, ZoomTableMixin):
     """Tampilan tagihan kantor yang dikelompokkan vertikal per keberangkatan."""
 
     SETTINGS_ORGANIZATION = "EkspedisiApp"
     SETTINGS_APPLICATION = "TabManifestPenagihan"
+    SETTINGS_KEY_LEBAR_KOLOM = "lebar_kolom_manifest_penagihan_v1"
+    DEFAULT_LEBAR_KOLOM = (82, 115, 220, 220, 130, 240, 90, 120, 135, 110, 245, 120)
+    MIN_LEBAR_KOLOM = 20
+    MAX_LEBAR_KOLOM = 2000
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._sedang_menerapkan_zoom = False
+        self._timer_simpan_lebar_kolom = QTimer(self)
+        self._timer_simpan_lebar_kolom.setSingleShot(True)
+        self._timer_simpan_lebar_kolom.setInterval(300)
+        self._timer_simpan_lebar_kolom.timeout.connect(
+            self._simpan_lebar_kolom_tertunda
+        )
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._simpan_lebar_kolom_tertunda)
         self._row_resi_by_table_row: dict[int, str] = {}
         self._table_row_by_resi: dict[str, int] = {}
         self._item_data_by_resi: dict[str, dict] = {}
@@ -386,28 +425,15 @@ class TabManifestPenagihan(QWidget):
             stretch_last_column=False,
             hide_row_numbers=True,
         )
-        self.tabel.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tabel.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        # Pengeditan hanya melalui menu konteks agar tidak terjadi perubahan
-        # tanpa sengaja ketika pengguna membuka/menyeleksi sel dengan double-click.
-        # Edit selalu melalui klik kanan > Edit agar tidak ada perubahan langsung di tabel.
+        # setup_tabel_modern sudah mengatur seleksi baris, mode single-select,
+        # scrolling per-pixel, zebra, header wrapping, serta header vertikal.
+        # Override yang tersisa di sini memang khusus untuk Manifest Penagihan.
+        # Pengeditan hanya melalui menu konteks agar double-click tidak mengubah data.
         self.tabel.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tabel.setAlternatingRowColors(True)
         self.tabel.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.tabel.setWordWrap(False)
-        self.tabel.frozen_table.setAlternatingRowColors(True)
-        self.tabel.frozen_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.tabel.verticalHeader().setDefaultSectionSize(27)
         self.tabel.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        self.tabel.frozen_table.verticalHeader().setDefaultSectionSize(27)
-        self.tabel.frozen_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        # Scroll per pixel tetap digunakan oleh kedua view; sinkronisasi
-        # scrollbar ditangani FrozenTableWidget.
-        self.tabel.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.tabel.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.tabel.verticalHeader().setVisible(False)
         self.tabel.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.tabel.horizontalHeader().setStretchLastSection(False)
         self.tabel.setSortingEnabled(False)
         self.tabel.itemChanged.connect(self._simpan_perubahan_sel)
         self.tabel.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -415,9 +441,16 @@ class TabManifestPenagihan(QWidget):
             lambda posisi: self._tampilkan_menu_konteks(posisi, self.tabel)
         )
 
-        lebar = (82, 115, 220, 220, 130, 240, 90, 120, 135, 110, 245, 120)
-        for index, width in enumerate(lebar):
-            self.tabel.setColumnWidth(index, width)
+        # Pulihkan lebar kolom yang terakhir dipilih pengguna. Nilai disimpan
+        # sebagai lebar dasar (sebelum zoom), sehingga tetap konsisten saat level
+        # zoom berubah dan tetap sinkron dengan frozen KODE/RESI.
+        self.load_lebar_kolom(self.tabel)
+        self.tabel.horizontalHeader().sectionResized.connect(
+            self.jadwalkan_simpan_lebar_kolom
+        )
+        self.tabel.frozen_table.horizontalHeader().sectionResized.connect(
+            self.jadwalkan_simpan_lebar_kolom
+        )
         self.tabel.setMinimumHeight(240)
 
         # Sticky group header ditempatkan di viewport tabel, tepat setelah
@@ -428,11 +461,7 @@ class TabManifestPenagihan(QWidget):
         self.lbl_grup_terpin.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
-        self.lbl_grup_terpin.setStyleSheet(
-            f"QLabel {{ background-color: {WARNA_GRUP}; color: #202020; "
-            f"font-weight: {_FONT_WEIGHTS['bold']}; "
-            "padding: 3px 5px; border: 1px solid #94A3B8; }"
-        )
+        self._sticky_group_style_key = None
         self.lbl_grup_terpin.hide()
 
         # Gunakan frozen view dari helper global (bukan tabel overlay duplikat).
@@ -448,14 +477,7 @@ class TabManifestPenagihan(QWidget):
 
     def sesuaikan_tema_lokal(self):
         """Menjaga gaya judul dan kontras tabel sesuai tema aplikasi."""
-        window = self.window()
-        tema_window = str(getattr(window, "current_theme", "") or "").strip().lower()
-        if tema_window in {"light", "dark"}:
-            is_dark = tema_window == "dark"
-        else:
-            settings_ui = QSettings(ORGANIZATION_NAME, APPLICATION_NAME)
-            tema_tersimpan = str(settings_ui.value("theme", "light") or "light").strip().lower()
-            is_dark = tema_tersimpan == "dark"
+        is_dark = self._tema_gelap_aktif()
 
         styles = konversi_style_font_ke_point(get_buku_gudang_styles(is_dark=is_dark))
         self.lbl_judul.setStyleSheet(styles["lbl_judul"])
@@ -488,6 +510,7 @@ class TabManifestPenagihan(QWidget):
         frozen.setAlternatingRowColors(True)
         frozen.setWordWrap(False)
         frozen.verticalHeader().setVisible(False)
+        frozen.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         frozen.verticalHeader().setDefaultSectionSize(
             self.tabel.verticalHeader().defaultSectionSize()
         )
@@ -543,8 +566,8 @@ class TabManifestPenagihan(QWidget):
             return
         # Setelah model di-reset, sinkronkan ulang target animasi terhadap
         # rentang scrollbar baru (view frozen sendiri sudah dihubungkan helper).
+        # _sinkronkan_scrollbar_terpin sudah memperbarui sticky group label.
         self._sinkronkan_scrollbar_terpin()
-        self._perbarui_label_grup_terpin()
 
     def _terapkan_tema_dan_zoom_tabel(self, is_dark, *, update_geometry=True):
         """Pisahkan tema (warna) dan zoom (font/geometri) menggunakan helper."""
@@ -563,28 +586,103 @@ class TabManifestPenagihan(QWidget):
             is_dark,
             font_size_pt=metrics.font_base_pt,
         )
-        outline_color = _DelegateZebraResi.warna_outline_grup(is_dark).name()
-        group_bg, group_text, group_accent = (
-            _DelegateZebraResi.warna_highlight_judul_grup(is_dark)
-        )
-        self.lbl_grup_terpin.setStyleSheet(
-            f"QLabel {{ background-color: {group_bg.name()}; color: {group_text.name()}; "
-            f"font-weight: {_FONT_WEIGHTS['bold']}; "
-            f"padding: 3px 7px; border: 1px solid {outline_color}; "
-            f"border-left: 4px solid {group_accent.name()}; }}"
-        )
+        # Sticky header mengambil warna dari grup aktif saat scrollbar bergerak.
+        self._sticky_group_style_key = None
         self.tabel.horizontalHeader().setMinimumHeight(30)
         self.tabel.horizontalHeader().setDefaultAlignment(
             Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
         )
-        zoom_helper.terapkan_zoom_tabel(
-            self.tabel,
-            z=level,
-            update_geometry=update_geometry,
-            row_height_base=27,
-            row_extra=6,
-        )
+        zoom_sebelumnya = self._sedang_menerapkan_zoom
+        self._sedang_menerapkan_zoom = True
+        try:
+            zoom_helper.terapkan_zoom_tabel(
+                self.tabel,
+                z=level,
+                update_geometry=update_geometry,
+                row_height_base=27,
+                row_extra=6,
+            )
+        finally:
+            self._sedang_menerapkan_zoom = zoom_sebelumnya
         self._perbarui_label_grup_terpin()
+
+    def _settings_kolom(self):
+        return QSettings(
+            self.SETTINGS_ORGANIZATION,
+            self.SETTINGS_APPLICATION,
+        )
+
+    @classmethod
+    def _normalisasi_daftar_lebar(cls, value, jumlah_kolom):
+        if not isinstance(value, (list, tuple)) or len(value) != jumlah_kolom:
+            return None
+        try:
+            return [
+                min(max(cls.MIN_LEBAR_KOLOM, int(width)), cls.MAX_LEBAR_KOLOM)
+                for width in value
+            ]
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def load_lebar_kolom(self, tabel):
+        """Pulihkan lebar dasar kolom dan isi cache untuk helper zoom global."""
+        saved = self._normalisasi_daftar_lebar(
+            self._settings_kolom().value(self.SETTINGS_KEY_LEBAR_KOLOM),
+            tabel.columnCount(),
+        )
+        base_widths = list(saved or self.DEFAULT_LEBAR_KOLOM[:tabel.columnCount()])
+        while len(base_widths) < tabel.columnCount():
+            base_widths.append(120)
+
+        header = tabel.horizontalHeader()
+        frozen_header = tabel.frozen_table.horizontalHeader()
+        main_signals = header.blockSignals(True)
+        frozen_signals = frozen_header.blockSignals(True)
+        zoom_sebelumnya = self._sedang_menerapkan_zoom
+        self._sedang_menerapkan_zoom = True
+        try:
+            for index, width in enumerate(base_widths[:tabel.columnCount()]):
+                tabel.setColumnWidth(index, int(width))
+            self._perbarui_cache_lebar_zoom(tabel, base_widths)
+        finally:
+            self._sedang_menerapkan_zoom = zoom_sebelumnya
+            frozen_header.blockSignals(frozen_signals)
+            header.blockSignals(main_signals)
+
+        try:
+            tabel.update_frozen_geometry()
+        except (AttributeError, RuntimeError):
+            pass
+
+    def jadwalkan_simpan_lebar_kolom(self, *_args):
+        if self._sedang_menerapkan_zoom:
+            return
+        if self._timer_simpan_lebar_kolom is not None:
+            self._timer_simpan_lebar_kolom.start()
+
+    def _simpan_lebar_kolom_tertunda(self):
+        timer = getattr(self, "_timer_simpan_lebar_kolom", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        tabel = getattr(self, "tabel", None)
+        if tabel is not None:
+            self.simpan_lebar_kolom(tabel)
+
+    def simpan_lebar_kolom(self, tabel):
+        """Simpan lebar dasar, bukan lebar tampilan yang sudah dikalikan zoom."""
+        if self._sedang_menerapkan_zoom or tabel is None:
+            return
+        widths = self._lebar_dasar_tabel(
+            tabel,
+            zoom_key=self.__class__.__name__,
+        )
+        self._perbarui_cache_lebar_zoom(tabel, widths)
+        settings = self._settings_kolom()
+        settings.setValue(
+            self.SETTINGS_KEY_LEBAR_KOLOM,
+            [int(width) for width in widths],
+        )
+        settings.sync()
 
     def _ubah_zoom_tabel(self, arah):
         level = zoom_helper.dapatkan_zoom_level(self.__class__.__name__)
@@ -605,6 +703,28 @@ class TabManifestPenagihan(QWidget):
             settings_ui.value("theme", "light") or "light"
         ).strip().lower()
         return tema_tersimpan == "dark"
+
+    def _terapkan_style_label_grup_terpin(self, group_index):
+        """Terapkan warna sticky header sesuai warna grup yang sedang aktif."""
+        label = getattr(self, "lbl_grup_terpin", None)
+        if label is None:
+            return
+        is_dark = self._tema_gelap_aktif()
+        palette_index = int(group_index) % _DelegateZebraResi.jumlah_warna_grup()
+        style_key = (is_dark, palette_index)
+        if self._sticky_group_style_key == style_key:
+            return
+        style = _DelegateZebraResi.gaya_warna_grup(is_dark, palette_index)
+        outline = style["outline"].name()
+        background = style["background"].name()
+        text = style["text"].name()
+        label.setStyleSheet(
+            f"QLabel {{ background-color: {background}; color: {text}; "
+            f"font-weight: {_FONT_WEIGHTS['bold']}; "
+            f"padding: 3px 7px; border: 1px solid {outline}; "
+            f"border-left: 4px solid {outline}; }}"
+        )
+        self._sticky_group_style_key = style_key
 
     def _perbarui_label_grup_terpin(self, *_args):
         """Perbarui sticky header dalam O(log jumlah grup), dengan hanya dua rect aktif."""
@@ -650,6 +770,7 @@ class TabManifestPenagihan(QWidget):
         lebar_kolom_beku = self.tabel.columnWidth(0) + self.tabel.columnWidth(1)
         lebar_label = max(0, self.tabel.viewport().width() - lebar_kolom_beku)
         judul = self._group_title_by_table_row.get(grup_aktif, "")
+        self._terapkan_style_label_grup_terpin(group_index)
         if label.text() != judul:
             label.setText(judul)
         if label.height() != tinggi_label:
@@ -1059,7 +1180,10 @@ class TabManifestPenagihan(QWidget):
             self._group_row_indices.clear()
             jumlah_resi = 0
             total_tagihan = Decimal(0)
-            for group in self._groups:
+            for group_index, group in enumerate(self._groups):
+                group_color_index = (
+                    group_index % _DelegateZebraResi.jumlah_warna_grup()
+                )
                 row_group = self.tabel.rowCount()
                 self.tabel.insertRow(row_group)
                 judul = self._judul_grup(group)
@@ -1074,6 +1198,10 @@ class TabManifestPenagihan(QWidget):
                     spacer.setBackground(QColor(WARNA_GRUP))
                     if column == 0:
                         spacer.setData(_DelegateZebraResi.ROLE_GROUP_HEADER, True)
+                        spacer.setData(
+                            _DelegateZebraResi.ROLE_GROUP_COLOR_INDEX,
+                            group_color_index,
+                        )
                         spacer.setData(_DelegateZebraResi.ROLE_GROUP_BORDER, True)
                         spacer.setData(_DelegateZebraResi.ROLE_GROUP_TOP, True)
                         spacer.setData(
@@ -1130,6 +1258,10 @@ class TabManifestPenagihan(QWidget):
                             cell.setData(
                                 _DelegateZebraResi.ROLE_ZEBRA_RESI,
                                 bool(jumlah_resi % 2),
+                            )
+                            cell.setData(
+                                _DelegateZebraResi.ROLE_GROUP_COLOR_INDEX,
+                                group_color_index,
                             )
                             cell.setData(_DelegateZebraResi.ROLE_GROUP_BORDER, True)
                             if item_index == len(group["items"]) - 1:

@@ -25,7 +25,7 @@ def terapkan_style_kalender(
     # Menetapkan hari Minggu sebagai hari pertama di kolom kalender
     calendar.setFirstDayOfWeek(Qt.DayOfWeek.Sunday)
 
-    # Kosongkan QSS custom agar 100% menggunakan style native / pyqtdarktheme
+    # Kosongkan QSS custom agar 100% menggunakan style native / qdarktheme fork
     calendar.setStyleSheet("")
 
     # Ambil warna teks bawaan palette kalender saat ini (support light/dark mode)

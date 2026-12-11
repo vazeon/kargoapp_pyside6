@@ -1,0 +1,18 @@
+# Dependensi runtime Kargo.
+# Baseline pengembangan: CPython 3.14.x 64-bit, Windows.
+# Paket yang sudah diketahui dari environment Kargo dipertahankan versinya.
+
+PySide6==6.12.0
+httpx==0.28.1
+
+# Supabase SDK dan konfigurasi environment.
+supabase>=2.34,<3
+python-dotenv>=1.2,<2
+
+# Enkripsi penyimpanan session dan ekspor Excel.
+cryptography>=46,<52
+openpyxl>=3.1.5,<4
+
+# Satu-satunya distribusi tema yang digunakan; menyediakan modul import `qdarktheme`.
+# Jangan memasang distribusi `pyqtdarktheme` original bersamaan.
+pyqtdarktheme-fork==2.3.6
