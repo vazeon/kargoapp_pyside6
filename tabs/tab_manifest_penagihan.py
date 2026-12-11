@@ -7,8 +7,8 @@ from datetime import datetime
 from bisect import bisect_right
 from decimal import Decimal, InvalidOperation
 
-from PySide6.QtCore import QDate, QSettings, QTimer, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QPen
+from PySide6.QtCore import QDate, QRect, QSettings, QTimer, Qt
+from PySide6.QtGui import QBrush, QColor, QFont, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -71,7 +71,7 @@ NAMA_BULAN = (
     "Januari", "Februari", "Maret", "April", "Mei", "Juni",
     "Juli", "Agustus", "September", "Oktober", "November", "Desember",
 )
-WARNA_GRUP = "#DDEBF7"
+WARNA_GRUP = "#E8F0FF"
 WARNA_TOTAL = "#FFF2CC"
 
 _FONT_WEIGHTS = get_font_weights()
@@ -89,12 +89,17 @@ class _DelegateZebraResi(QStyledItemDelegate):
     ROLE_GROUP_BORDER = int(Qt.ItemDataRole.UserRole) + 48
     ROLE_GROUP_TOP = int(Qt.ItemDataRole.UserRole) + 49
     ROLE_GROUP_BOTTOM = int(Qt.ItemDataRole.UserRole) + 50
+    ROLE_GROUP_HEADER = int(Qt.ItemDataRole.UserRole) + 51
     GROUP_OUTLINE_WIDTH = 1.0
 
     def __init__(self, parent=None, *, is_dark=False):
         super().__init__(parent)
         self._base_brush = QBrush()
         self._alternate_brush = QBrush()
+        self._group_header_brush = QBrush()
+        self._group_header_text = QColor()
+        self._group_header_accent = QColor()
+        self._group_header_accent_pen = QPen()
         self._outline_pen = QPen()
         self.set_theme(is_dark)
 
@@ -106,10 +111,27 @@ class _DelegateZebraResi(QStyledItemDelegate):
         color = color.lighter(155) if is_dark else color.darker(135)
         return color
 
+    @staticmethod
+    def warna_highlight_judul_grup(is_dark):
+        """Warna judul grup yang sengaja lebih kontras dari zebra tabel."""
+        ui = get_theme_colors(bool(is_dark))["ui"]
+        accent = QColor(ui["accent"])
+        # Gunakan bidang warna yang berbeda nyata dari zebra tabel, tetapi
+        # tetap lembut agar judul grup menjadi pemisah tanpa terlalu dominan.
+        background = QColor("#263B52" if is_dark else "#E8F0FF")
+        text = QColor("#DBEAFE" if is_dark else "#1E40AF")
+        return background, text, accent
+
     def set_theme(self, is_dark):
         ui = get_theme_colors(bool(is_dark))["ui"]
         self._base_brush = QBrush(QColor(ui["table_background"]))
         self._alternate_brush = QBrush(QColor(ui["table_alternate_background"]))
+        group_bg, group_text, group_accent = self.warna_highlight_judul_grup(is_dark)
+        self._group_header_brush = QBrush(group_bg)
+        self._group_header_text = group_text
+        self._group_header_accent = group_accent
+        self._group_header_accent_pen = QPen(group_accent, 4.0)
+        self._group_header_accent_pen.setCosmetic(True)
         self._outline_pen = QPen(self.warna_outline_grup(is_dark), self.GROUP_OUTLINE_WIDTH)
         self._outline_pen.setCosmetic(True)
         view = self.parent()
@@ -125,21 +147,69 @@ class _DelegateZebraResi(QStyledItemDelegate):
 
         item_kode = index.sibling(index.row(), 0)
         marker = item_kode.data(self.ROLE_ZEBRA_RESI)
-        if marker is not None and not (
+        is_selected = bool(
             styled_option.state & QStyle.StateFlag.State_Selected
-        ):
-            styled_option.backgroundBrush = (
-                self._alternate_brush if bool(marker) else self._base_brush
-            )
+        )
+        is_group_header = bool(item_kode.data(self.ROLE_GROUP_HEADER))
+        if not is_selected:
+            if is_group_header:
+                styled_option.backgroundBrush = self._group_header_brush
+                styled_option.palette.setColor(
+                    QPalette.ColorRole.Text, self._group_header_text
+                )
+                styled_option.palette.setColor(
+                    QPalette.ColorRole.WindowText, self._group_header_text
+                )
+            elif marker is not None:
+                styled_option.backgroundBrush = (
+                    self._alternate_brush if bool(marker) else self._base_brush
+                )
 
         widget = styled_option.widget
-        style = widget.style() if widget is not None else QApplication.style()
-        style.drawControl(
-            QStyle.ControlElement.CE_ItemViewItem,
-            styled_option,
-            painter,
-            widget,
-        )
+        if is_group_header:
+            # QSS/QStyle dapat menimpa backgroundBrush pada QStyleOptionViewItem.
+            # Karena itu bidang judul grup digambar langsung agar highlight
+            # benar-benar terlihat pada tabel utama maupun frozen view.
+            group_brush = self._group_header_brush
+            group_text = self._group_header_text
+            if is_selected:
+                group_brush = QBrush(
+                    styled_option.palette.color(QPalette.ColorRole.Highlight)
+                )
+                group_text = styled_option.palette.color(
+                    QPalette.ColorRole.HighlightedText
+                )
+
+            rect = QRect(styled_option.rect)
+            painter.save()
+            painter.fillRect(rect, group_brush)
+
+            # Aksen vertikal hanya di awal area judul (kolom PENGIRIM).
+            # Frozen KODE/RESI menerima warna latar yang sama tanpa garis
+            # aksen kedua di tepi kiri tabel.
+            if index.column() == 2 and rect.width() > 8 and rect.height() > 8:
+                painter.fillRect(
+                    QRect(rect.left() + 2, rect.top() + 4, 4, rect.height() - 8),
+                    self._group_header_accent,
+                )
+                if styled_option.text:
+                    painter.setFont(styled_option.font)
+                    painter.setPen(group_text)
+                    text_rect = rect.adjusted(12, 0, -5, 0)
+                    painter.drawText(
+                        text_rect,
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                        styled_option.text,
+                    )
+            painter.restore()
+        else:
+            style = widget.style() if widget is not None else QApplication.style()
+            style.drawControl(
+                QStyle.ControlElement.CE_ItemViewItem,
+                styled_option,
+                painter,
+                widget,
+            )
 
         # Gambar outline setelah isi sel agar garis tetap terlihat pada zebra
         # maupun ketika salah satu baris di dalam grup sedang dipilih.
@@ -361,7 +431,7 @@ class TabManifestPenagihan(QWidget):
         self.lbl_grup_terpin.setStyleSheet(
             f"QLabel {{ background-color: {WARNA_GRUP}; color: #202020; "
             f"font-weight: {_FONT_WEIGHTS['bold']}; "
-            "padding: 3px 5px; border: 2px solid #94A3B8; }"
+            "padding: 3px 5px; border: 1px solid #94A3B8; }"
         )
         self.lbl_grup_terpin.hide()
 
@@ -494,10 +564,14 @@ class TabManifestPenagihan(QWidget):
             font_size_pt=metrics.font_base_pt,
         )
         outline_color = _DelegateZebraResi.warna_outline_grup(is_dark).name()
+        group_bg, group_text, group_accent = (
+            _DelegateZebraResi.warna_highlight_judul_grup(is_dark)
+        )
         self.lbl_grup_terpin.setStyleSheet(
-            f"QLabel {{ background-color: {WARNA_GRUP}; color: #202020; "
+            f"QLabel {{ background-color: {group_bg.name()}; color: {group_text.name()}; "
             f"font-weight: {_FONT_WEIGHTS['bold']}; "
-            f"padding: 3px 5px; border: 2px solid {outline_color}; }}"
+            f"padding: 3px 7px; border: 1px solid {outline_color}; "
+            f"border-left: 4px solid {group_accent.name()}; }}"
         )
         self.tabel.horizontalHeader().setMinimumHeight(30)
         self.tabel.horizontalHeader().setDefaultAlignment(
@@ -999,6 +1073,7 @@ class TabManifestPenagihan(QWidget):
                     spacer.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                     spacer.setBackground(QColor(WARNA_GRUP))
                     if column == 0:
+                        spacer.setData(_DelegateZebraResi.ROLE_GROUP_HEADER, True)
                         spacer.setData(_DelegateZebraResi.ROLE_GROUP_BORDER, True)
                         spacer.setData(_DelegateZebraResi.ROLE_GROUP_TOP, True)
                         spacer.setData(
