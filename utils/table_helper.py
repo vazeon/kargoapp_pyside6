@@ -25,6 +25,21 @@ from PySide6.QtWidgets import (
 )
 
 
+def get_table_row_background_color(
+    is_dark: bool,
+    is_alternate_row: bool = False,
+) -> QColor:
+    """Ambil warna baris tabel dari sumber tema global.
+
+    Gunakan pada delegate yang menggambar background secara eksplisit.
+    Renderer berbasis QSS dan renderer berbasis QPalette memperoleh warna
+    yang sama melalui themes.colors dan themes.palette.
+    """
+    from themes.colors import get_table_row_background
+
+    return QColor(get_table_row_background(is_dark, is_alternate_row))
+
+
 def pasang_style_tabel(tabel, stylesheet: str) -> str:
     """Pasang QSS tabel dan sinkronkan ke frozen overlay bila tersedia.
 

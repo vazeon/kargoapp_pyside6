@@ -46,7 +46,6 @@ from utils.typography import (
     get_fixed_font_sizes,
     get_font_weights,
 )
-from themes.colors import get_theme_colors
 from themes.modules.buku_gudang import (
     get_buku_gudang_styles,
     get_buku_gudang_menu_style,
@@ -56,7 +55,11 @@ from utils.frozen_table_helper import FrozenTableWidget
 from utils.mixins import ZoomTableMixin
 from utils.input_style_helper import terapkan_style_input_global
 from utils import zoom as zoom_helper
-from utils.table_helper import setup_tabel_modern, terapkan_tema_tabel
+from utils.table_helper import (
+    get_table_row_background_color,
+    setup_tabel_modern,
+    terapkan_tema_tabel,
+)
 
 
 KOLOM = (
@@ -142,9 +145,8 @@ class _DelegateZebraResi(QStyledItemDelegate):
         }
 
     def set_theme(self, is_dark):
-        ui = get_theme_colors(bool(is_dark))["ui"]
-        self._base_brush = QBrush(QColor(ui["table_background"]))
-        self._alternate_brush = QBrush(QColor(ui["table_alternate_background"]))
+        self._base_brush = QBrush(get_table_row_background_color(is_dark, False))
+        self._alternate_brush = QBrush(get_table_row_background_color(is_dark, True))
         self._group_styles = []
         for outline_hex, background_hex, text_hex in self.palet_warna_grup(is_dark):
             outline = QColor(outline_hex)
@@ -408,7 +410,9 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
         baris_filter.addWidget(self.btn_refresh)
 
         self.btn_export = QPushButton("Ekspor Excel")
-        self.btn_export.setToolTip("Ekspor rekap bulan yang sedang dipilih ke Excel")
+        self.btn_export.setToolTip(
+            "Ekspor seluruh tahun yang dipilih ke satu workbook dengan worksheet Januari–Desember"
+        )
         self.btn_export.clicked.connect(self.ekspor_excel)
         baris_filter.addWidget(self.btn_export)
         layout.addLayout(baris_filter)
@@ -971,7 +975,7 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
             return detail_terakhir
         return f"Cicilan {len(rows)}x · Terakhir: {detail_terakhir}"
 
-    def _ambil_data_bulan(self, bulan_key):
+    def _ambil_data_bulan(self, bulan_key, *, tampilkan_error=True):
         if not bulan_key:
             return []
         conn = None
@@ -1130,8 +1134,10 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                 })
             return hasil
         except sqlite3.Error as exc:
-            self._tampilkan_error_db("Gagal memuat data rekap tagihan", exc)
-            return []
+            if tampilkan_error:
+                self._tampilkan_error_db("Gagal memuat data rekap tagihan", exc)
+                return []
+            raise
         finally:
             if conn is not None:
                 conn.close()
@@ -1253,11 +1259,11 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                         cell = QTableWidgetItem(str(value or ""))
                         cell.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                         if column == 0:
-                            # Selang-seling dihitung hanya antar-Resi, bukan
-                            # berdasarkan posisi fisik yang juga memuat judul grup.
+                            # Selang-seling dimulai ulang pada setiap grup:
+                            # Resi pertama memakai warna dasar, lalu bergantian.
                             cell.setData(
                                 _DelegateZebraResi.ROLE_ZEBRA_RESI,
-                                bool(jumlah_resi % 2),
+                                bool(item_index % 2),
                             )
                             cell.setData(
                                 _DelegateZebraResi.ROLE_GROUP_COLOR_INDEX,
@@ -2253,15 +2259,35 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                 conn.close()
 
     def ekspor_excel(self):
-        bulan_key = self._bulan_key_terpilih()
-        if not bulan_key or not self._groups:
-            QMessageBox.information(self, "Ekspor Excel", "Tidak ada data untuk diekspor.")
+        """Ekspor rekap tahun terpilih; tahun berjalan dibatasi sampai bulan ini."""
+        try:
+            tahun = int(self.btn_tahun.text())
+        except (TypeError, ValueError):
+            QMessageBox.warning(
+                self,
+                "Ekspor Excel",
+                "Tahun yang dipilih tidak valid.",
+            )
             return
-        label_bulan = self._label_bulan(bulan_key)
-        nama_default = f"Manifest Penagihan - {label_bulan}.xlsx"
+
+        tanggal_sekarang = datetime.now()
+        if tahun > tanggal_sekarang.year:
+            QMessageBox.information(
+                self,
+                "Ekspor Excel",
+                "Tahun yang dipilih belum berjalan sehingga belum ada periode "
+                "yang dapat diekspor.",
+            )
+            return
+
+        bulan_terakhir = (
+            tanggal_sekarang.month if tahun == tanggal_sekarang.year else 12
+        )
+        nama_bulan_terekspor = NAMA_BULAN[:bulan_terakhir]
+        nama_default = f"Manifest Penagihan - {tahun}.xlsx"
         path, _ = QFileDialog.getSaveFileName(
             self,
-            "Simpan Rekap Manifest Penagihan",
+            "Simpan Rekap Tahunan Manifest Penagihan",
             nama_default,
             "Excel Workbook (*.xlsx)",
         )
@@ -2276,108 +2302,237 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
             from openpyxl.utils import get_column_letter
 
             workbook = Workbook()
-            sheet = workbook.active
-            sheet.title = re.sub(r"[\\/*?:\[\]]", "-", label_bulan)[:31] or "Rekap"
+            workbook.properties.title = f"Manifest Penagihan {tahun}"
+            workbook.properties.subject = (
+                f"Rekap Manifest Penagihan Januari sampai "
+                f"{nama_bulan_terekspor[-1]} {tahun}"
+            )
+            workbook.properties.creator = "Kargo"
+
             fill_header = PatternFill("solid", fgColor="F4C7F3")
             fill_group = PatternFill("solid", fgColor="DDEBF7")
             fill_even = PatternFill("solid", fgColor="D9EAD3")
             fill_odd = PatternFill("solid", fgColor="E2F0D9")
             fill_total = PatternFill("solid", fgColor="FFF2CC")
             thin_grey = Side(style="thin", color="9A9A9A")
-            border = Border(left=thin_grey, right=thin_grey, top=thin_grey, bottom=thin_grey)
-
-            # Ringkasan bulan pada bagian atas ekspor, lalu header tabel.
-            total_bulan_hint = sum(
-                self._angka_tagihan(item.get("tagihan"))
-                for group in self._groups for item in group["items"]
+            border = Border(
+                left=thin_grey,
+                right=thin_grey,
+                top=thin_grey,
+                bottom=thin_grey,
             )
-            sheet.append([
-                f"{label_bulan}: {len(self._groups)} manifest · "
-                f"Total tagihan: Rp {format_ke_rupiah(int(total_bulan_hint))}"
-            ])
-            sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(KOLOM))
-            summary_cell = sheet.cell(1, 1)
-            summary_cell.fill = fill_group
-            summary_cell.font = Font(bold=True, color="202020")
-            summary_cell.alignment = Alignment(horizontal="left", vertical="center")
-            for col in range(1, len(KOLOM) + 1):
-                sheet.cell(1, col).fill = fill_group
-                sheet.cell(1, col).border = border
-            sheet.row_dimensions[1].height = 24
-
-            sheet.append(list(KOLOM))
-            for cell in sheet[2]:
-                cell.fill = fill_header
-                cell.font = Font(bold=True, color="202020")
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-                cell.border = border
-            sheet.row_dimensions[2].height = 24
-
-            jumlah_resi = 0
-            total_tagihan = Decimal(0)
-            for group in self._groups:
-                start_row = sheet.max_row + 1
-                sheet.append([self._judul_grup(group)] + [None] * (len(KOLOM) - 1))
-                sheet.merge_cells(start_row=start_row, start_column=1, end_row=start_row, end_column=len(KOLOM))
-                group_cell = sheet.cell(start_row, 1)
-                group_cell.fill = fill_group
-                group_cell.font = Font(bold=True, color="202020")
-                group_cell.alignment = Alignment(horizontal="left", vertical="center")
-                for col in range(1, len(KOLOM) + 1):
-                    sheet.cell(start_row, col).fill = fill_group
-                    sheet.cell(start_row, col).border = border
-
-                for row_data in group["items"]:
-                    jumlah_resi += 1
-                    row_values = []
-                    for col in range(len(KOLOM)):
-                        item = self._cari_item_tabel(row_data["no_resi"], col)
-                        text_value = item.text() if item is not None else ""
-                        if col == 8:
-                            raw_amount = item.data(Qt.ItemDataRole.UserRole) if item is not None else 0
-                            try:
-                                amount = Decimal(str(raw_amount or 0))
-                            except (InvalidOperation, ValueError, TypeError):
-                                amount = Decimal(0)
-                            row_values.append(
-                                (int(amount) if amount == amount.to_integral_value() else float(amount))
-                                if item is not None and item.text().strip() else None
-                            )
-                            total_tagihan += amount
-                        else:
-                            row_values.append(text_value)
-                    sheet.append(row_values)
-                    sheet_row = sheet.max_row
-                    fill = fill_even if jumlah_resi % 2 else fill_odd
-                    for cell in sheet[sheet_row]:
-                        cell.fill = fill
-                        cell.border = border
-                        cell.font = Font(color="202020")
-                        cell.alignment = Alignment(vertical="center", wrap_text=False)
-                    sheet.cell(sheet_row, 8).number_format = '@'
-                    sheet.cell(sheet_row, 9).number_format = '"Rp" #,##0'
-
-            sheet.append([
-                f"TOTAL TRANSAKSI | {len(self._groups)} MANIFEST | {jumlah_resi} RESI",
-                "", "", "", "", "", "", "", int(total_tagihan), "", "", "",
-            ])
-            total_row = sheet.max_row
-            sheet.merge_cells(start_row=total_row, start_column=1, end_row=total_row, end_column=8)
-            sheet.merge_cells(start_row=total_row, start_column=10, end_row=total_row, end_column=len(KOLOM))
-            for cell in sheet[total_row]:
-                cell.fill = fill_total
-                cell.font = Font(bold=True, color="202020")
-                cell.border = border
-                cell.alignment = Alignment(vertical="center")
-            sheet.cell(total_row, 9).number_format = '"Rp" #,##0'
-
             widths = (12, 18, 32, 32, 22, 32, 12, 18, 20, 14, 40, 18)
-            for index, width in enumerate(widths, start=1):
-                sheet.column_dimensions[get_column_letter(index)].width = width
-            sheet.freeze_panes = "A3"
-            sheet.sheet_view.showGridLines = False
+
+            jumlah_resi_tahunan = 0
+            jumlah_manifest_tahunan = 0
+            total_tagihan_tahunan = Decimal(0)
+
+            for nomor_bulan, nama_bulan in enumerate(nama_bulan_terekspor, start=1):
+                # Workbook default menyediakan satu worksheet; gunakan untuk
+                # Januari dan buat worksheet bulan berikutnya secara berurutan.
+                sheet = (
+                    workbook.active
+                    if nomor_bulan == 1
+                    else workbook.create_sheet()
+                )
+                sheet.title = nama_bulan
+                sheet.sheet_view.showGridLines = False
+                sheet.freeze_panes = "A3"
+
+                # Proses satu bulan pada satu waktu agar seluruh data tahunan
+                # tidak perlu ditahan sekaligus di memori.
+                bulan_key = f"{tahun:04d}-{nomor_bulan:02d}"
+                data_bulan = self._ambil_data_bulan(
+                    bulan_key,
+                    tampilkan_error=False,
+                )
+                groups = []
+                for row_data in data_bulan:
+                    group_key = (
+                        row_data.get("tanggal_keluar", ""),
+                        row_data.get("no_manifest", ""),
+                    )
+                    if not groups or groups[-1]["key"] != group_key:
+                        groups.append({
+                            "key": group_key,
+                            "tanggal_keluar": row_data.get("tanggal_keluar", ""),
+                            "no_manifest": row_data.get("no_manifest", ""),
+                            "truk": row_data.get("truk", ""),
+                            "nama_kapal": row_data.get("nama_kapal", ""),
+                            "note_manifest": row_data.get("note_manifest", ""),
+                            "items": [],
+                        })
+                    groups[-1]["items"].append(row_data)
+
+                total_bulan = sum(
+                    (
+                        self._angka_tagihan(item.get("tagihan"))
+                        for item in data_bulan
+                    ),
+                    Decimal(0),
+                )
+                if not total_bulan.is_finite():
+                    total_bulan = Decimal(0)
+
+                jumlah_resi_bulan = len(data_bulan)
+                jumlah_manifest_bulan = len(groups)
+                jumlah_resi_tahunan += jumlah_resi_bulan
+                jumlah_manifest_tahunan += jumlah_manifest_bulan
+                total_tagihan_tahunan += total_bulan
+
+                label_bulan = f"{nama_bulan} {tahun}"
+                sheet.append([
+                    f"{label_bulan}: {jumlah_manifest_bulan} manifest · "
+                    f"{jumlah_resi_bulan} resi · "
+                    f"Total tagihan: Rp {format_ke_rupiah(int(total_bulan))}"
+                ])
+                sheet.merge_cells(
+                    start_row=1,
+                    start_column=1,
+                    end_row=1,
+                    end_column=len(KOLOM),
+                )
+                summary_cell = sheet.cell(1, 1)
+                summary_cell.fill = fill_group
+                summary_cell.font = Font(bold=True, color="202020")
+                summary_cell.alignment = Alignment(
+                    horizontal="left",
+                    vertical="center",
+                )
+                for col in range(1, len(KOLOM) + 1):
+                    sheet.cell(1, col).fill = fill_group
+                    sheet.cell(1, col).border = border
+                sheet.row_dimensions[1].height = 24
+
+                sheet.append(list(KOLOM))
+                for cell in sheet[2]:
+                    cell.fill = fill_header
+                    cell.font = Font(bold=True, color="202020")
+                    cell.alignment = Alignment(
+                        horizontal="center",
+                        vertical="center",
+                    )
+                    cell.border = border
+                sheet.row_dimensions[2].height = 24
+
+                if not data_bulan:
+                    sheet.merge_cells(
+                        start_row=3,
+                        start_column=1,
+                        end_row=3,
+                        end_column=len(KOLOM),
+                    )
+                    empty_cell = sheet.cell(3, 1)
+                    empty_cell.value = "Tidak ada data Manifest Penagihan pada bulan ini."
+                    empty_cell.font = Font(italic=True, color="777777")
+                    empty_cell.alignment = Alignment(
+                        horizontal="left",
+                        vertical="center",
+                    )
+                    empty_cell.border = border
+                    sheet.row_dimensions[3].height = 22
+                else:
+                    for group in groups:
+                        start_row = sheet.max_row + 1
+                        sheet.append(
+                            [self._judul_grup(group)] + [None] * (len(KOLOM) - 1)
+                        )
+                        sheet.merge_cells(
+                            start_row=start_row,
+                            start_column=1,
+                            end_row=start_row,
+                            end_column=len(KOLOM),
+                        )
+                        group_cell = sheet.cell(start_row, 1)
+                        group_cell.fill = fill_group
+                        group_cell.font = Font(bold=True, color="202020")
+                        group_cell.alignment = Alignment(
+                            horizontal="left",
+                            vertical="center",
+                        )
+                        for col in range(1, len(KOLOM) + 1):
+                            sheet.cell(start_row, col).fill = fill_group
+                            sheet.cell(start_row, col).border = border
+
+                        # Pola zebra dimulai ulang pada setiap grup, sejalan
+                        # dengan tampilan tabel Manifest Penagihan.
+                        for item_index, row_data in enumerate(group["items"]):
+                            nominal = self._angka_tagihan(row_data.get("tagihan"))
+                            if not nominal.is_finite():
+                                nominal = Decimal(0)
+                            nominal_excel = (
+                                int(nominal)
+                                if nominal == nominal.to_integral_value()
+                                else float(nominal)
+                            ) if nominal else None
+
+                            row_values = [
+                                str(row_data.get("no_manifest") or ""),
+                                str(row_data.get("no_resi") or ""),
+                                str(row_data.get("pengirim") or ""),
+                                str(row_data.get("penerima") or ""),
+                                self._kota_tujuan_tampilan(row_data.get("tujuan")),
+                                str(row_data.get("jenis_paket") or ""),
+                                str(row_data.get("koli") or ""),
+                                self._kg_m3_tampilan(row_data),
+                                nominal_excel,
+                                str(row_data.get("invoice_label") or ""),
+                                str(row_data.get("payment_summary") or ""),
+                                str(row_data.get("sjb") or ""),
+                            ]
+                            sheet.append(row_values)
+                            sheet_row = sheet.max_row
+                            fill = fill_even if item_index % 2 == 0 else fill_odd
+                            for cell in sheet[sheet_row]:
+                                cell.fill = fill
+                                cell.border = border
+                                cell.font = Font(color="202020")
+                                cell.alignment = Alignment(vertical="center")
+                            sheet.cell(sheet_row, 8).number_format = "@"
+                            sheet.cell(sheet_row, 9).number_format = '"Rp" #,##0'
+
+                    jumlah_resi = jumlah_resi_bulan
+                    sheet.append([
+                        f"TOTAL TRANSAKSI | {jumlah_manifest_bulan} MANIFEST | "
+                        f"{jumlah_resi} RESI",
+                        "", "", "", "", "", "", "",
+                        int(total_bulan),
+                        "", "", "",
+                    ])
+                    total_row = sheet.max_row
+                    sheet.merge_cells(
+                        start_row=total_row,
+                        start_column=1,
+                        end_row=total_row,
+                        end_column=8,
+                    )
+                    sheet.merge_cells(
+                        start_row=total_row,
+                        start_column=10,
+                        end_row=total_row,
+                        end_column=len(KOLOM),
+                    )
+                    for cell in sheet[total_row]:
+                        cell.fill = fill_total
+                        cell.font = Font(bold=True, color="202020")
+                        cell.border = border
+                        cell.alignment = Alignment(vertical="center")
+                    sheet.cell(total_row, 9).number_format = '"Rp" #,##0'
+
+                for index, width in enumerate(widths, start=1):
+                    sheet.column_dimensions[get_column_letter(index)].width = width
+
+            workbook.active = 0
             workbook.save(path)
-            QMessageBox.information(self, "Ekspor Excel", f"Rekap berhasil diekspor ke:\n{path}")
+            QMessageBox.information(
+                self,
+                "Ekspor Excel",
+                f"Rekap tahunan {tahun} berhasil diekspor ke:\n{path}\n\n"
+                f"{bulan_terakhir} worksheet (Januari–{nama_bulan_terekspor[-1]}) · "
+                f"{jumlah_manifest_tahunan} manifest · "
+                f"{jumlah_resi_tahunan} resi · "
+                f"Total tagihan: Rp {format_ke_rupiah(int(total_tagihan_tahunan))}",
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Ekspor Excel gagal", str(exc))
 

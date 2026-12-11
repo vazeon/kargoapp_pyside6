@@ -2,7 +2,7 @@
 from typing import Dict, Any, Optional
 from dataclasses import dataclass, field
 
-from themes.colors import get_theme_colors
+from themes.colors import get_table_row_background, get_theme_colors
 
 from utils.typography import dapatkan_font_aplikasi_aktif, get_fixed_font_sizes_pt
 
@@ -34,8 +34,11 @@ def get_table_styles(
     if ui_colors is None:
         ui_colors = get_theme_colors(is_dark)["ui"]
 
-    bg = ui_colors["table_background"]
-    alt_bg = ui_colors["table_alternate_background"]
+    # Warna baris selalu berasal dari satu token global, termasuk ketika
+    # pemanggil mengirim ui_colors khusus. Parameter khusus tetap dapat
+    # mengatur teks, grid, seleksi, dan fokus; zebra tidak boleh bercabang.
+    bg = get_table_row_background(is_dark, False)
+    alt_bg = get_table_row_background(is_dark, True)
     text_color = ui_colors["table_text"]
     grid_color = ui_colors["table_grid"]
 
@@ -80,6 +83,12 @@ def get_table_styles(
 
         QTableWidget::item, QTableView::item {{
             padding: {item_pad}px;
+        }}
+
+        /* Tegaskan warna zebra agar tidak kalah oleh pseudo-state theme global. */
+        QTableWidget::item:alternate:!selected,
+        QTableView::item:alternate:!selected {{
+            background-color: {alt_bg};
         }}
 
         QHeaderView::section {{

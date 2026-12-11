@@ -66,7 +66,11 @@ from utils.number_formatters import (
     format_angka_indonesia,
     format_ke_rupiah,
 )
-from utils.table_helper import atur_editor_sel, terapkan_tema_tabel
+from utils.table_helper import (
+    atur_editor_sel,
+    get_table_row_background_color,
+    terapkan_tema_tabel,
+)
 from utils.smooth_scroll_helper import pasang_scroll_halus
 from utils.date_ind_format import format_tanggal_ke_ui
 
@@ -76,10 +80,11 @@ def _get_manifest_delegate_colors(
         status,
         is_alternate_row=False,
 ):
-    """Adapter warna highlight Manifest untuk StatusColorDelegate global."""
-    del is_alternate_row
+    """Gunakan sumber warna zebra global dan tetap prioritaskan highlight BELONG."""
     belong = str(status or "").strip().upper() == "BELONG"
-    return get_manifest_row_highlight(is_dark, belong), None
+    if belong:
+        return get_manifest_row_highlight(is_dark, True), None
+    return get_table_row_background_color(is_dark, is_alternate_row), None
 
 
 MANIFEST_TABLE_COLUMN_COUNT = 13

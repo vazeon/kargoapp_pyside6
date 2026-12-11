@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QCompleter,
     QCheckBox,
     QDateEdit,
+    QFileDialog,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -39,6 +40,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QStyledItemDelegate,
     QStyle,
@@ -723,7 +725,12 @@ class BukuGudangFastPaintDelegate(QStyledItemDelegate):
         return alignment
 
     def _palette_values(self, palette):
-        """Cache brush/warna palette agar lookup tidak diulang pada setiap sel."""
+        """Cache brush/warna palette agar lookup tidak diulang pada setiap sel.
+
+        Base/AlternateBase disuplai oleh themes.palette dari token warna tabel
+        global, sehingga fast-paint Buku Gudang tetap seragam tanpa lookup warna
+        helper berulang pada setiap paint().
+        """
         try:
             cache_key = (palette.cacheKey(), palette.currentColorGroup())
         except (AttributeError, RuntimeError):
@@ -1009,6 +1016,447 @@ class DatabaseWorkerBukuGudang(QThread):
             self.error_occurred.emit(str(e))
 
 
+class BukuGudangExportWorker(QThread):
+    """Ekspor tahunan semua wilayah tanpa memakai filter tampilan tabel."""
+
+    progress_changed = Signal(int, int, str)
+    succeeded = Signal(str, dict)
+    failed = Signal(str)
+    _active_workers = set()
+
+    def __init__(
+        self, kode_cabang, tahun, bulan_terakhir, wilayah_list, output_path,
+        column_widths_px=None,
+    ):
+        app = QApplication.instance()
+        super().__init__(app)
+        self.kode_cabang = str(kode_cabang or "PUSAT").strip().upper()
+        self.tahun = int(tahun)
+        self.bulan_terakhir = int(bulan_terakhir)
+        self.wilayah_list = tuple(
+            str(item).strip() for item in (wilayah_list or ()) if str(item).strip()
+        )
+        self.output_path = str(output_path)
+        default_widths = tuple(getattr(TabBukuGudang, "DEFAULT_LEBAR_KOLOM", ()))
+        if not column_widths_px:
+            column_widths_px = default_widths
+        widths = []
+        for index in range(len(TabBukuGudang.HEADERS)):
+            try:
+                width = int(column_widths_px[index])
+            except (IndexError, TypeError, ValueError):
+                width = (
+                    int(default_widths[index])
+                    if index < len(default_widths) else BUKU_GUDANG_FALLBACK_COLUMN_WIDTH
+                )
+            widths.append(min(max(BUKU_GUDANG_COLUMN_WIDTH_MIN, width), BUKU_GUDANG_COLUMN_WIDTH_MAX))
+        self.column_widths_px = tuple(widths)
+        self._active_workers.add(self)
+        self.finished.connect(lambda: self._active_workers.discard(self))
+        if app is not None and not getattr(app, "_buku_gudang_export_shutdown_hook", False):
+            app.aboutToQuit.connect(self._tunggu_worker_aktif)
+            app._buku_gudang_export_shutdown_hook = True
+
+    @staticmethod
+    def _tunggu_worker_aktif():
+        for worker in tuple(BukuGudangExportWorker._active_workers):
+            worker.requestInterruption()
+            worker.wait()
+
+    @staticmethod
+    def _status_penagihan(no_invoice, status_invoice):
+        status = str(status_invoice or "").strip().upper()
+        if status:
+            return status
+        return "BELUM INVOICE" if not str(no_invoice or "").strip() else "BELUM LUNAS"
+
+    @staticmethod
+    def _tanggal_excel(value):
+        teks = str(value or "").strip()
+        if not teks:
+            return None
+        try:
+            return datetime.strptime(teks[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return teks
+
+    @staticmethod
+    def _angka_excel(value):
+        if value in (None, ""):
+            return None
+        try:
+            nilai = Decimal(str(value).strip())
+        except Exception:
+            teks = str(value).strip().replace("Rp", "").replace(" ", "")
+            # Fallback untuk angka yang sudah ditulis dalam format Indonesia.
+            try:
+                nilai = Decimal(teks.replace(".", "").replace(",", "."))
+            except Exception:
+                return None
+        if not nilai.is_finite():
+            return None
+        if nilai == nilai.to_integral_value():
+            return int(nilai)
+        return float(nilai)
+
+    def _wilayah_dari_tujuan(self, tujuan):
+        teks = str(tujuan or "").strip().upper()
+        if not teks:
+            return "TIDAK DIISI"
+        for wilayah in sorted(self.wilayah_list, key=len, reverse=True):
+            prefix = wilayah.upper()
+            # Selaras dengan filter tab wilayah di UI yang mencari substring
+            # pada kota_tujuan, bukan hanya prefix awal.
+            if prefix in teks:
+                return wilayah.title()
+        return "LAINNYA"
+
+    def _ambil_peta_nama_kapal(self, rows):
+        """Ambil metadata nama kapal per perjalanan tanpa menyalin seluruh baris Resi."""
+        if not rows:
+            return {}
+        tahun_keluar = {
+            str(row[DBIndex.KELUAR] or "").strip()[:4]
+            for row in rows
+            if len(row) > DBIndex.KELUAR
+            and str(row[DBIndex.KELUAR] or "").strip()[:4].isdigit()
+        }
+        kapal_by_trip = {}
+        trip_ambiguous = set()
+        try:
+            for tahun in sorted(tahun_keluar):
+                if self.isInterruptionRequested():
+                    break
+                for manifest in db_service.ambil_histori_manifest(self.kode_cabang, tahun) or ():
+                    if len(manifest) < 4:
+                        continue
+                    tanggal = str(manifest[0] or "").strip()
+                    truk = str(manifest[2] or "").strip().casefold()
+                    nama_kapal = str(manifest[3] or "").strip().upper()
+                    if not tanggal or not truk or not nama_kapal:
+                        continue
+                    key = (tanggal, truk)
+                    existing = kapal_by_trip.get(key)
+                    if existing is None:
+                        kapal_by_trip[key] = nama_kapal
+                    elif existing.casefold() != nama_kapal.casefold():
+                        trip_ambiguous.add(key)
+        except Exception:
+            # Nama kapal hanya metadata pelengkap; kegagalan lookup tidak boleh
+            # menggagalkan ekspor Resi dan status Buku Gudang.
+            kapal_by_trip.clear()
+            trip_ambiguous.clear()
+        for key in trip_ambiguous:
+            kapal_by_trip.pop(key, None)
+        return kapal_by_trip
+
+    def _buat_baris_excel(self, group, kapal_by_trip):
+        row = group[0]
+
+        def raw(index, default=""):
+            return row[index] if len(row) > index and row[index] is not None else default
+
+        tujuan = str(raw(DBIndex.KOTA_TUJUAN) or "").strip().upper()
+        wilayah = self._wilayah_dari_tujuan(tujuan)
+
+        no_invoice = str(raw(DBIndex.NO_INVOICE) or "").strip().upper()
+        status_invoice = str(raw(DBIndex.STATUS_INVOICE) or "").strip().upper()
+        status_penagihan = BukuGudangExportWorker._status_penagihan(
+            no_invoice, status_invoice
+        )
+
+        detail_values = []
+        for detail in group:
+            def detail_raw(index, default=""):
+                return detail[index] if len(detail) > index and detail[index] is not None else default
+
+            nama = str(detail_raw(DBIndex.NAMA_BARANG) or "").strip().upper() or "-"
+            koli_teks = str(detail_raw(DBIndex.KOLI) or "").strip()
+            koli = koli_teks.upper() if koli_teks and koli_teks != "0" else "-"
+            berat = format_angka_indonesia(
+                detail_raw(DBIndex.BERAT), kosong_jika_nol=True, nilai_kosong="-"
+            )
+            cbm = format_angka_indonesia(
+                detail_raw(DBIndex.CBM), kosong_jika_nol=True, nilai_kosong="-"
+            )
+            detail_values.append((nama, koli, berat, cbm))
+
+        nilai_ongkir = BukuGudangExportWorker._angka_excel(raw(DBIndex.ONGKIR))
+        truk = str(raw(DBIndex.TRUK) or "").strip().upper()
+        nama_kapal = str(kapal_by_trip.get((
+            str(raw(DBIndex.KELUAR) or "").strip(), truk.casefold()
+        ), "") or "").strip().upper()
+        if nama_kapal and nama_kapal.casefold() not in truk.casefold():
+            truk = f"{truk} | {nama_kapal}" if truk else nama_kapal
+
+        return [
+            wilayah,
+            str(raw(DBIndex.RESI) or "").strip().upper(),
+            BukuGudangExportWorker._tanggal_excel(raw(DBIndex.MASUK)),
+            BukuGudangExportWorker._tanggal_excel(raw(DBIndex.KELUAR)),
+            str(raw(DBIndex.STATUS_RESI) or "").strip().upper(),
+            status_penagihan,
+            truk,
+            str(raw(DBIndex.PENGIRIM) or "").strip().upper(),
+            str(raw(DBIndex.KOTA_ASAL) or "").strip().upper(),
+            str(raw(DBIndex.PENERIMA) or "").strip().upper(),
+            tujuan,
+            "\n".join(item[0] for item in detail_values),
+            "\n".join(item[1] for item in detail_values),
+            "\n".join(item[2] for item in detail_values),
+            "\n".join(item[3] for item in detail_values),
+            nilai_ongkir,
+            db_service.normalisasi_metode_pembayaran(raw(DBIndex.PAYMENT), default=""),
+            str(raw(DBIndex.KETERANGAN) or "").strip(),
+        ]
+
+    @staticmethod
+    def _append_styled(sheet, values, fill, font, alignment, border):
+        from openpyxl.cell import WriteOnlyCell
+        cells = []
+        for value in values:
+            cell = WriteOnlyCell(sheet, value=value)
+            cell.fill = fill
+            cell.font = font
+            cell.alignment = alignment
+            cell.border = border
+            cells.append(cell)
+        sheet.append(cells)
+
+    @staticmethod
+    def _excel_width_from_qt_pixels(width_px):
+        """Konversi lebar kolom Qt (pixel) ke satuan karakter Excel."""
+        try:
+            pixels = max(1.0, float(width_px))
+        except (TypeError, ValueError):
+            pixels = 110.0
+        # Excel (Calibri 11) kira-kira memakai 7 px per karakter ditambah padding 5 px.
+        return round(max(1.0, min(80.0, (pixels - 5.0) / 7.0)), 2)
+
+    def _lebar_kolom_excel(self):
+        # Kolom WILAYAH tidak ada pada tabel aplikasi karena UI sudah dipisah
+        # berdasarkan tab wilayah. Lebarnya mengikuti nama wilayah terpanjang.
+        lebar_wilayah = max(
+            (len(str(item).strip()) for item in self.wilayah_list),
+            default=12,
+        )
+        lebar_wilayah = min(30, max(14, lebar_wilayah + 2))
+        return (float(lebar_wilayah),) + tuple(
+            self._excel_width_from_qt_pixels(width)
+            for width in self.column_widths_px
+        )
+
+    def run(self):
+        temp_path = None
+        try:
+            from pathlib import Path
+            import os
+            import tempfile
+            from collections import Counter
+            from openpyxl import Workbook
+            from openpyxl.cell import WriteOnlyCell
+            from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+            from openpyxl.utils import get_column_letter
+
+            workbook = Workbook(write_only=True)
+            workbook.properties.title = f"Buku Gudang {self.tahun}"
+            workbook.properties.subject = (
+                f"Rekap Buku Gudang seluruh wilayah Januari sampai "
+                f"{NAMA_BULAN[self.bulan_terakhir - 1]} {self.tahun}"
+            )
+            workbook.properties.creator = "Kargo"
+
+            # Satu tahun = satu worksheet. Data tetap dibaca per bulan agar
+            # penggunaan memori terkendali untuk Buku Gudang berukuran besar.
+            sheet = workbook.create_sheet(title=str(self.tahun))
+            sheet.sheet_view.showGridLines = False
+            sheet.freeze_panes = "A3"
+            sheet.sheet_properties.pageSetUpPr.fitToPage = True
+            sheet.page_setup.orientation = "landscape"
+            sheet.page_setup.fitToWidth = 1
+            sheet.page_setup.fitToHeight = 0
+            sheet.print_title_rows = "1:2"
+
+            fill_summary = PatternFill("solid", fgColor="E8F0FF")
+            fill_header = PatternFill("solid", fgColor="DCE6F1")
+            fill_even = PatternFill("solid", fgColor="FFFFFF")
+            fill_odd = PatternFill("solid", fgColor="FAFBFC")
+            fill_total = PatternFill("solid", fgColor="FFF2CC")
+            border = Border(bottom=Side(style="thin", color="D8DEE8"))
+            font_summary = Font(bold=True, color="20304A")
+            font_header = Font(bold=True, color="20304A")
+            font_body = Font(color="202020")
+            font_total = Font(bold=True, color="202020")
+            align_summary = Alignment(horizontal="left", vertical="center")
+            align_header = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            align_body = Alignment(vertical="top", wrap_text=True)
+            align_total = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            headers = ("WILAYAH",) + tuple(TabBukuGudang.HEADERS)
+            widths = self._lebar_kolom_excel()
+            # Pada WriteOnlyWorksheet, dimensi kolom harus ditetapkan sebelum
+            # baris pertama ditulis agar benar-benar tersimpan di XML workbook.
+            for index, width in enumerate(widths, start=1):
+                sheet.column_dimensions[get_column_letter(index)].width = width
+
+            periode = f"JANUARI–{NAMA_BULAN[self.bulan_terakhir - 1].upper()}"
+            summary = (
+                f"BUKU GUDANG {self.tahun} | CABANG {self.kode_cabang} | "
+                f"SEMUA WILAYAH | PERIODE {periode}"
+            )
+            self._append_styled(
+                sheet, [summary] + [None] * (len(headers) - 1),
+                fill_summary, font_summary, align_summary, border,
+            )
+            self._append_styled(
+                sheet, list(headers), fill_header, font_header, align_header, border,
+            )
+
+            total_tahunan = Decimal(0)
+            resi_tahunan = 0
+            detail_tahunan = 0
+            stats_status = Counter()
+            row_count = 2
+            zebra_index = 0
+
+            for bulan in range(1, self.bulan_terakhir + 1):
+                if self.isInterruptionRequested():
+                    raise InterruptedError("Ekspor Buku Gudang dibatalkan karena aplikasi ditutup.")
+                nama_bulan = NAMA_BULAN[bulan - 1]
+                self.progress_changed.emit(
+                    bulan - 1, self.bulan_terakhir,
+                    f"Mengambil data {nama_bulan}...",
+                )
+
+                rows = db_service.ambil_data_buku_gudang(
+                    self.kode_cabang,
+                    "",  # Semua wilayah; filter status/search tampilan tidak diteruskan.
+                    str(self.tahun),
+                    {db_service.BukuGudangFilter.BULAN: (bulan,)},
+                ) or []
+                kapal_by_trip = self._ambil_peta_nama_kapal(rows)
+                groups = _kelompokkan_baris_resi(rows)
+                total_resi_bulan = len(groups)
+                total_detail_bulan = sum(len(group) for group in groups)
+                total_bulan = Decimal(0)
+
+                for group_index, group in enumerate(groups):
+                    if self.isInterruptionRequested():
+                        raise InterruptedError(
+                            "Ekspor Buku Gudang dibatalkan karena aplikasi ditutup."
+                        )
+
+                    row = group[0]
+                    status = self._status_penagihan(
+                        row[DBIndex.NO_INVOICE], row[DBIndex.STATUS_INVOICE]
+                    )
+                    stats_status[status] += 1
+                    nilai_excel = self._angka_excel(row[DBIndex.ONGKIR])
+                    if nilai_excel is not None:
+                        try:
+                            nilai = Decimal(str(nilai_excel))
+                            if nilai.is_finite():
+                                total_bulan += nilai
+                        except Exception:
+                            pass
+
+                    values = self._buat_baris_excel(group, kapal_by_trip)
+                    fill = fill_even if zebra_index % 2 == 0 else fill_odd
+                    cells = []
+                    for col_index, value in enumerate(values, start=1):
+                        cell = WriteOnlyCell(sheet, value=value)
+                        cell.fill = fill
+                        cell.font = font_body
+                        cell.alignment = align_body
+                        cell.border = border
+                        if col_index in (3, 4) and hasattr(value, "year"):
+                            cell.number_format = "dd/mm/yyyy"
+                        elif col_index == 16 and value is not None:
+                            cell.number_format = '"Rp" #,##0'
+                        cells.append(cell)
+                    sheet.append(cells)
+                    row_count += 1
+                    zebra_index += 1
+
+                    if group_index and group_index % 250 == 0:
+                        self.progress_changed.emit(
+                            bulan, self.bulan_terakhir,
+                            f"Menulis {nama_bulan}: {group_index + 1:,} dari "
+                            f"{total_resi_bulan:,} resi...",
+                        )
+
+                total_tahunan += total_bulan
+                resi_tahunan += total_resi_bulan
+                detail_tahunan += total_detail_bulan
+                self.progress_changed.emit(
+                    bulan, self.bulan_terakhir,
+                    f"Selesai {nama_bulan}: {total_resi_bulan:,} resi.",
+                )
+                del rows, groups, kapal_by_trip
+
+            if zebra_index == 0:
+                self._append_styled(
+                    sheet,
+                    [f"Tidak ada data Buku Gudang pada periode {periode.lower()}."]
+                    + [None] * (len(headers) - 1),
+                    fill_even,
+                    Font(italic=True, color="777777"),
+                    align_body,
+                    border,
+                )
+                row_count += 1
+
+            status_summary = " · ".join(
+                f"{label}: {stats_status.get(label, 0)}"
+                for label in ("BELUM INVOICE", "BELUM LUNAS", "LUNAS", "MACET")
+            )
+            total_row = [None] * len(headers)
+            total_row[0] = "TOTAL TAHUNAN"
+            total_row[1] = f"{resi_tahunan:,} resi"
+            total_row[15] = float(total_tahunan) if total_tahunan else 0
+            total_row[17] = (
+                f"{detail_tahunan:,} detail barang | {status_summary}"
+            )
+            self._append_styled(
+                sheet, total_row, fill_total, font_total, align_total, border,
+            )
+            row_count += 1
+
+            # Filter hanya mencakup baris data; baris judul dan total tidak ikut.
+            last_data_row = row_count - 1
+            if zebra_index:
+                sheet.auto_filter.ref = (
+                    f"A2:{get_column_letter(len(headers))}{last_data_row}"
+                )
+            if self.isInterruptionRequested():
+                raise InterruptedError("Ekspor Buku Gudang dibatalkan karena aplikasi ditutup.")
+
+            output = Path(self.output_path)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_path = tempfile.mkstemp(
+                prefix=f".{output.stem}_", suffix=".xlsx", dir=str(output.parent)
+            )
+            os.close(fd)
+            workbook.save(temp_path)
+            os.replace(temp_path, self.output_path)
+            temp_path = None
+            self.succeeded.emit(self.output_path, {
+                "tahun": self.tahun,
+                "bulan": self.bulan_terakhir,
+                "resi": resi_tahunan,
+                "detail": detail_tahunan,
+                "ongkir": float(total_tahunan),
+                "sheets": 1,
+            })
+        except Exception as exc:
+            if temp_path:
+                try:
+                    import os
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            self.failed.emit(str(exc))
+
+
 class BukuGudangApprovalDialog(QDialog):
     def __init__(self, action, detail, parent=None):
         super().__init__(parent)
@@ -1154,6 +1602,8 @@ class TabBukuGudang(QWidget):
 
         self._cache_lebar_kolom_dasar = None
         self._autocomplete_cache = {}
+        self._export_worker = None
+        self._export_progress = None
 
         self.ALIGNMENT_KOLOM = tuple(
             (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
@@ -1223,6 +1673,11 @@ class TabBukuGudang(QWidget):
         self.btn_reset_filter.setFixedSize(*BUKU_GUDANG_RESET_FILTER_BUTTON_SIZE)
         self.btn_reset_filter.clicked.connect(self.reset_semua_filter)
         baris_utama.addWidget(self.btn_reset_filter)
+
+        self.btn_export_excel = QPushButton("Ekspor Excel")
+        self.btn_export_excel.setFixedSize(116, BUKU_GUDANG_HEADER_CONTROL_HEIGHT)
+        self.btn_export_excel.clicked.connect(self.ekspor_excel_tahunan)
+        baris_utama.addWidget(self.btn_export_excel)
 
         baris_utama.addStretch()
 
@@ -1877,6 +2332,7 @@ class TabBukuGudang(QWidget):
         ):
             tombol_filter.setStyleSheet(styles_statis["btn_tahun"])
         self.btn_reset_filter.setStyleSheet(styles_statis["btn_reset_filter"])
+        self.btn_export_excel.setStyleSheet(styles_statis["btn_tahun"])
         terapkan_style_input_global(self, is_dark)
 
         active_widget = getattr(self, "tabs_wilayah", None)
@@ -1884,6 +2340,117 @@ class TabBukuGudang(QWidget):
         tabel = getattr(active_widget, "tabel", None)
         if tabel is not None:
             self._terapkan_tema_ke_tabel(tabel, is_dark, styles_statis)
+
+    def _ambil_lebar_kolom_untuk_export(self):
+        """Ambil lebar dasar kolom dari preferensi UI yang tersimpan."""
+        if getattr(self, "_tabel_lebar_pending", None) is not None:
+            # Pastikan resize terakhir ikut diekspor meskipun timer debounce
+            # belum sempat berjalan saat tombol Ekspor ditekan.
+            self._simpan_lebar_kolom_tertunda()
+        return self._dapatkan_lebar_kolom_dasar(len(self.HEADERS))
+
+    def ekspor_excel_tahunan(self):
+        """Ekspor semua wilayah dan status pada tahun yang dipilih ke satu workbook."""
+        if getattr(self, "_export_worker", None) is not None:
+            if self._export_worker.isRunning():
+                QMessageBox.information(
+                    self, "Ekspor Excel", "Ekspor Buku Gudang sedang berjalan."
+                )
+                return
+
+        try:
+            tahun = int(str(self.btn_tahun.text() or "").strip())
+        except (TypeError, ValueError):
+            QMessageBox.warning(self, "Ekspor Excel", "Tahun yang dipilih tidak valid.")
+            return
+
+        sekarang = datetime.now()
+        if tahun > sekarang.year:
+            QMessageBox.information(
+                self,
+                "Ekspor Excel",
+                "Tahun yang dipilih belum berjalan sehingga belum ada periode yang dapat diekspor.",
+            )
+            return
+
+        bulan_terakhir = sekarang.month if tahun == sekarang.year else 12
+        nama_default = f"Buku Gudang - {tahun}.xlsx"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Simpan Rekap Tahunan Buku Gudang",
+            nama_default,
+            "Excel Workbook (*.xlsx)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+
+        wilayah_list = DATA_CLIENT.get("provinsi_tujuan") or []
+        lebar_kolom_px = self._ambil_lebar_kolom_untuk_export()
+        worker = BukuGudangExportWorker(
+            self._kode_cabang_aktif(),
+            tahun,
+            bulan_terakhir,
+            wilayah_list,
+            path,
+            lebar_kolom_px,
+        )
+        progress = QProgressDialog(
+            "Menyiapkan ekspor Buku Gudang...", "", 0, bulan_terakhir, self
+        )
+        progress.setWindowTitle("Ekspor Buku Gudang")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setCancelButton(None)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        self._export_worker = worker
+        self._export_progress = progress
+        self.btn_export_excel.setEnabled(False)
+        worker.progress_changed.connect(self._update_export_progress)
+        worker.succeeded.connect(self._export_succeeded)
+        worker.failed.connect(self._export_failed)
+        worker.finished.connect(self._export_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        progress.show()
+        worker.start()
+
+    @Slot(int, int, str)
+    def _update_export_progress(self, value, maximum, message):
+        progress = getattr(self, "_export_progress", None)
+        if progress is not None:
+            progress.setMaximum(maximum)
+            progress.setLabelText(message)
+            progress.setValue(min(value, maximum))
+
+    @Slot(str, dict)
+    def _export_succeeded(self, path, summary):
+        progress = getattr(self, "_export_progress", None)
+        if progress is not None:
+            progress.setValue(progress.maximum())
+            progress.close()
+        QMessageBox.information(
+            self,
+            "Ekspor Buku Gudang",
+            f"Rekap tahunan {summary['tahun']} berhasil diekspor.\n\n"
+            f"1 worksheet tahunan (Januari–{NAMA_BULAN[summary['bulan'] - 1]})\n"
+            f"{summary['resi']:,} resi · {summary['detail']:,} detail barang\n"
+            f"Total ongkir: Rp {format_ke_rupiah(int(summary['ongkir']))}\n\n{path}",
+        )
+
+    @Slot(str)
+    def _export_failed(self, message):
+        progress = getattr(self, "_export_progress", None)
+        if progress is not None:
+            progress.close()
+        QMessageBox.critical(self, "Ekspor Buku Gudang gagal", message)
+
+    @Slot()
+    def _export_worker_finished(self):
+        self.btn_export_excel.setEnabled(True)
+        self._export_worker = None
+        self._export_progress = None
 
     def setup_menu_tahun(self, tahun_sekarang):
         self.menu_tahun.clear()

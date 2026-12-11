@@ -2820,30 +2820,34 @@ def _ambil_peta_status_penagihan_batch(no_resi_list):
     conn = None
     try:
         conn = get_db_connection()
-        placeholders = ",".join("?" for _ in daftar)
+        # Batasi parameter IN agar ekspor seluruh wilayah tidak melewati
+        # batas variabel SQLite ketika satu bulan berisi banyak Resi.
+        ukuran_batch = 500
+        for awal in range(0, len(daftar), ukuran_batch):
+            batch = daftar[awal:awal + ukuran_batch]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"""
+                SELECT h.no_invoice, h.status, h.tanggal, h.created_at, ir.no_resi
+                FROM invoice_resi ir
+                INNER JOIN invoice_header h ON h.no_invoice = ir.no_invoice
+                WHERE ir.no_resi COLLATE NOCASE IN ({placeholders})
+                  AND UPPER(COALESCE(h.status, '')) <> 'BATAL'
+                ORDER BY h.updated_at DESC, h.id DESC
+                """,
+                batch,
+            ).fetchall()
 
-        rows = conn.execute(
-            f"""
-            SELECT h.no_invoice, h.status, h.tanggal, h.created_at, ir.no_resi
-            FROM invoice_resi ir
-            INNER JOIN invoice_header h ON h.no_invoice = ir.no_invoice
-            WHERE ir.no_resi COLLATE NOCASE IN ({placeholders})
-              AND UPPER(COALESCE(h.status, '')) <> 'BATAL'
-            ORDER BY h.updated_at DESC, h.id DESC
-            """,
-            daftar,
-        ).fetchall()
-
-        for no_invoice, status, tanggal, created_at, no_resi in rows:
-            key = str(no_resi or "").strip().upper()
-            if key and key not in hasil:
-                hasil[key] = {
-                    "no_invoice": str(no_invoice or "").strip().upper(),
-                    "status": str(status or "").strip().upper(),
-                    "tanggal": str(tanggal or "").strip(),
-                    "created_at": str(created_at or "").strip(),
-                    "jumlah_invoice": 1,
-                }
+            for no_invoice, status, tanggal, created_at, no_resi in rows:
+                key = str(no_resi or "").strip().upper()
+                if key and key not in hasil:
+                    hasil[key] = {
+                        "no_invoice": str(no_invoice or "").strip().upper(),
+                        "status": str(status or "").strip().upper(),
+                        "tanggal": str(tanggal or "").strip(),
+                        "created_at": str(created_at or "").strip(),
+                        "jumlah_invoice": 1,
+                    }
 
         for key in daftar:
             value = hasil.get(key, {
@@ -3029,9 +3033,15 @@ def ambil_data_buku_gudang(kode_cabang, wilayah, tahun_terpilih, filters=None):
         LEFT JOIN data_resi_detail d
           ON d.no_resi = r.no_resi AND d.deleted_at IS NULL
         WHERE r.kode_cabang = ?
-          AND r.kota_tujuan LIKE ?
     """
-    params = [kode_cabang, f"%{wilayah}%"]
+    params = [kode_cabang]
+    # Wildcard wilayah hanya dipakai untuk permintaan semua wilayah (misalnya
+    # ekspor tahunan). Tanpa pembatas ini, Resi dengan kota_tujuan NULL/kosong
+    # ikut terlewat oleh ekspresi LIKE meskipun ekspor meminta seluruh data.
+    wilayah_filter = str(wilayah or "").strip()
+    if wilayah_filter:
+        query += " AND r.kota_tujuan LIKE ?"
+        params.append(f"%{wilayah_filter}%")
 
     # Bentuk rentang tanggal ISO memungkinkan SQLite memakai kedua kolom
     # index (kode_cabang, tanggal_masuk). LIKE 'YYYY%' pada kolom BINARY

@@ -4,7 +4,7 @@
 
 from PySide6.QtGui import QColor, QPalette
 
-from themes.colors import get_theme_colors
+from themes.colors import get_table_row_background, get_theme_colors
 
 
 def get_theme_palette(is_dark: bool) -> QPalette:
@@ -16,8 +16,8 @@ def get_theme_palette(is_dark: bool) -> QPalette:
     role_colors = {
         QPalette.ColorRole.Window: colors["window"],
         QPalette.ColorRole.WindowText: colors["window_text"],
-        QPalette.ColorRole.Base: colors["base"],
-        QPalette.ColorRole.AlternateBase: colors["alternate_base"],
+        QPalette.ColorRole.Base: get_table_row_background(is_dark, False),
+        QPalette.ColorRole.AlternateBase: get_table_row_background(is_dark, True),
         QPalette.ColorRole.ToolTipBase: colors["tooltip_base"],
         QPalette.ColorRole.ToolTipText: colors["tooltip_text"],
         QPalette.ColorRole.Text: colors["text"],

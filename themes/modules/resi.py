@@ -1,5 +1,5 @@
 # themes/modules/resi.py
-from themes.colors import get_theme_colors
+from themes.colors import get_table_row_background, get_theme_colors
 from utils.typography import get_font_weights, get_master_font, get_fixed_font_sizes
 
 _FONT_WEIGHTS = get_font_weights()
@@ -81,8 +81,8 @@ def get_resi_detail_barang_theme(is_dark: bool) -> dict:
     ui = get_theme_colors(is_dark)["ui"]
 
     return {
-        "background": ui["field_background"],
-        "alternate_background": _warna_tema(is_dark, "#25282e", "#f8fafc"),
+        "background": get_table_row_background(is_dark, False),
+        "alternate_background": get_table_row_background(is_dark, True),
         "text": ui["text_primary"],
         "grid": _warna_tema(is_dark, "#2d3139", "#e2e8f0"),
         "selection_background": ui["selection_background"],

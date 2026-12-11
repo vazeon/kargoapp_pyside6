@@ -76,7 +76,6 @@ class ThemeManager:
         persiapan stylesheet tetap murah, sementara penerapan ulang hanya terjadi
         ketika mode tema benar-benar berubah.
         """
-        _ = is_dark
         cached = cls._cache_widget_qss.get(tema)
         if cached is not None:
             return cached
@@ -85,7 +84,7 @@ class ThemeManager:
             "\n".join(
                 (
                     cls._qdark_stylesheet(tema),
-                    get_base_style(),
+                    get_base_style(is_dark=is_dark),
                     get_global_focus_qss(),
                 )
             )
@@ -118,7 +117,7 @@ class ThemeManager:
             "\n".join(
                 (
                     cls._qdark_stylesheet(tema),
-                    get_base_style(),
+                    get_base_style(is_dark=is_dark),
                     cls._shell_stylesheet(tema, is_dark),
                     get_global_focus_qss(),
                 )

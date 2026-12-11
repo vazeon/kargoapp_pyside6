@@ -8,6 +8,7 @@ Responsive geometry diterapkan satu kali oleh ``utils.ui_scaler``.
 from typing import Optional
 
 from utils.typography import get_master_font
+from themes.colors import get_table_row_background
 from utils.ui_metrics import TAB_MIN_WIDTH, TAB_PADDING_H, TAB_PADDING_V
 
 
@@ -22,7 +23,11 @@ def _get_tab_geometry_qss(selector: str = "QTabBar::tab") -> str:
     """
 
 
-def get_base_style(*, scale: Optional[float] = None) -> str:
+def get_base_style(
+    *,
+    scale: Optional[float] = None,
+    is_dark: bool = False,
+) -> str:
     """Bangun stylesheet baseline aplikasi.
 
     ``scale`` dipertahankan untuk kompatibilitas caller lama. Layer theme tidak
@@ -35,6 +40,9 @@ def get_base_style(*, scale: Optional[float] = None) -> str:
     padding_h = 10
     combo_right = 28
     combo_left = 12
+    table_alternate_background = get_table_row_background(
+        bool(is_dark), True
+    )
 
     return f"""
         QWidget {{
@@ -49,6 +57,18 @@ def get_base_style(*, scale: Optional[float] = None) -> str:
 
         QComboBox QAbstractItemView {{
             padding-left: 5px;
+        }}
+
+        /*
+         * Normalisasi zebra tabel setelah stylesheet theme.
+         * QDarkTheme dapat mendefinisikan item:alternate dengan warna yang
+         * lebih kontras. Pakai token tabel aplikasi agar semua modul konsisten.
+         * Selector eksplisit ini juga menjaga warna baris alternatif tetap
+         * lembut tanpa mengganggu warna seleksi atau delegate khusus.
+         */
+        QTableWidget::item:alternate:!selected,
+        QTableView::item:alternate:!selected {{
+            background-color: {table_alternate_background};
         }}
 
         /* Satu geometry untuk seluruh subtab aplikasi. */
