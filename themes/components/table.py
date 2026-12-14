@@ -40,6 +40,9 @@ def get_table_styles(
     bg = get_table_row_background(is_dark, False)
     alt_bg = get_table_row_background(is_dark, True)
     text_color = ui_colors["table_text"]
+    header_text_color = ui_colors.get("table_header_text") or (
+        "#C8D1E0" if is_dark else "#4B5C73"
+    )
     grid_color = ui_colors["table_grid"]
 
     selected_bg = ui_colors["selection_background"]
@@ -92,6 +95,7 @@ def get_table_styles(
         }}
 
         QHeaderView::section {{
+            color: {header_text_color};
             font-family: '{metrics.font_family}';
             font-size: {metrics.font_size_pt}pt;
             font-weight: 600;
@@ -99,6 +103,16 @@ def get_table_styles(
             padding-bottom: {metrics.header_v}px;
             padding-left: {metrics.header_h}px;
             padding-right: {metrics.header_h}px;
+        }}
+
+        /* Warna teks header tetap stabil pada semua state interaktif. */
+        QHeaderView::section:hover,
+        QHeaderView::section:checked,
+        QHeaderView::section:selected,
+        QHeaderView::section:pressed,
+        QHeaderView::section:checked:hover,
+        QHeaderView::section:selected:hover {{
+            color: {header_text_color};
         }}
 
         QTableWidget::item:selected, 

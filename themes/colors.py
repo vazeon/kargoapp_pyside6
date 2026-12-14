@@ -58,6 +58,7 @@ THEME_COLORS = {
             "table_background": _TABLE_ROW_COLORS["light"]["base"],
             "table_alternate_background": _TABLE_ROW_COLORS["light"]["alternate"],
             "table_text": "#0f172a",
+            "table_header_text": "#4b5c73",
             "table_grid": "#e2e8f0",
             "table_header_background": "#243752",
             "selection_background": "#0081db",
@@ -129,6 +130,7 @@ THEME_COLORS = {
             "table_background": _TABLE_ROW_COLORS["dark"]["base"],
             "table_alternate_background": _TABLE_ROW_COLORS["dark"]["alternate"],
             "table_text": "#f8fafc",
+            "table_header_text": "#c8d1e0",
             "table_grid": "#334155",
             "table_header_background": "#1e293b",
             "selection_background": "#0081db",
@@ -166,3 +168,4 @@ def get_table_row_background(is_dark: bool, is_alternate_row: bool = False) -> s
     mode = "dark" if bool(is_dark) else "light"
     key = "alternate" if bool(is_alternate_row) else "base"
     return _TABLE_ROW_COLORS[mode][key]
+

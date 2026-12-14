@@ -40,21 +40,41 @@ def get_table_row_background_color(
     return QColor(get_table_row_background(is_dark, is_alternate_row))
 
 
+def _nonaktifkan_highlight_header(tabel) -> None:
+    """Samakan perilaku highlight section pada header tabel utama dan frozen."""
+    if tabel is None:
+        return
+
+    for getter_name in ("horizontalHeader", "verticalHeader"):
+        getter = getattr(tabel, getter_name, None)
+        if not callable(getter):
+            continue
+        try:
+            header = getter()
+            if header is not None:
+                header.setHighlightSections(False)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+
 def pasang_style_tabel(tabel, stylesheet: str) -> str:
     """Pasang QSS tabel dan sinkronkan ke frozen overlay bila tersedia.
 
-    Fungsi ini hanya menerapkan stylesheet; aturan visual tetap didefinisikan
-    oleh themes/components/table.py atau theme module pemiliknya.
+    Selain stylesheet, helper ini menormalkan state highlight header agar
+    klik baris tidak mengubah warna teks section pada modul tertentu.
     """
     if tabel is None:
         return ""
 
     qss = str(stylesheet or "")
     tabel.setStyleSheet(qss)
+    _nonaktifkan_highlight_header(tabel)
 
     frozen = getattr(tabel, "frozen_table", None)
-    if frozen is not None and frozen.styleSheet() != qss:
-        frozen.setStyleSheet(qss)
+    if frozen is not None:
+        if frozen.styleSheet() != qss:
+            frozen.setStyleSheet(qss)
+        _nonaktifkan_highlight_header(frozen)
 
     return qss
 
@@ -424,6 +444,7 @@ def _pasang_header_wrap_satu_view(tabel, *, manage_height=True):
     if isinstance(header_lama, WrappedHeaderView):
         header_lama.set_height_managed(manage_height)
         header_lama.bind_model(tabel.model())
+        _nonaktifkan_highlight_header(tabel)
         return header_lama
 
     konfigurasi_header = _ambil_konfigurasi_header(header_lama)
@@ -435,6 +456,7 @@ def _pasang_header_wrap_satu_view(tabel, *, manage_height=True):
     tabel.setHorizontalHeader(header_baru)
     _salin_konfigurasi_header(konfigurasi_header, header_baru)
     header_baru.bind_model(tabel.model())
+    _nonaktifkan_highlight_header(tabel)
     header_baru._jadwalkan_perbarui_wrap()
     return header_baru
 
@@ -477,13 +499,12 @@ def setup_tabel_modern(
     pasang_header_wrap(tabel)
     h_header = tabel.horizontalHeader()
     h_header.setStretchLastSection(stretch_last_column)
-    h_header.setHighlightSections(False)
     h_header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
 
     # 4. Konfigurasi Header Baris (Vertikal)
     v_header = tabel.verticalHeader()
     v_header.setDefaultSectionSize(row_height)
-    v_header.setHighlightSections(False)
+    _nonaktifkan_highlight_header(tabel)
     if hide_row_numbers:
         v_header.setVisible(False)
 

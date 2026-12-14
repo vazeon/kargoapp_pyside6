@@ -1,6 +1,7 @@
 # tabs/tab_resi.py
 import json
 import logging
+import os
 from decimal import Decimal, ROUND_HALF_UP
 from time import perf_counter
 
@@ -22,6 +23,8 @@ from PySide6.QtGui import QBrush, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
+    QInputDialog,
     QCompleter,
     QDialog,
     QFrame,
@@ -37,6 +40,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QProgressDialog,
     QScrollArea,
     QSizePolicy,
     QSplitter,
@@ -48,6 +52,17 @@ from PySide6.QtWidgets import (
 
 from config import CURRENT_SESSION
 import services.database_service as db_service
+from services.resi_export_service import (
+    ambil_provinsi_tersedia as ambil_provinsi_resi_ekspor,
+    ambil_tahun_tersedia as ambil_tahun_resi_ekspor,
+    buat_nama_file_arsip as buat_nama_file_arsip_resi,
+    buat_periode_kuartal as buat_periode_kuartal_resi,
+    ekspor_resi_kuartalan as jalankan_ekspor_resi_kuartalan,
+)
+from services.export.dialogs import ExportDialogs, ResiExportDialog
+from services.export.manager import ExportManager
+from services.export.worker import ExportWorker
+from services.export.exporters.resi import ResiExporter
 
 from themes.components.notification import FADE_NOTIFICATION_STYLE
 from themes.components.table import get_table_input_styles
@@ -251,6 +266,7 @@ class TabResi(QWidget):
         self._history_display_key = None
         self._history_loading = False
         self._layout_pending = set()
+        self._resi_export_manager = ExportManager(self)
 
         self._timer_histori = QTimer(self)
         self._timer_histori.setSingleShot(True)
@@ -791,43 +807,63 @@ class TabResi(QWidget):
         layout.setContentsMargins(6, 8, 8, 8)
         layout.setSpacing(8)
 
-        self.txt_search = self._lineedit(
-            "Cari resi, pengirim, penerima...",
-            pakai_tinggi_lokal=False,
-        )
-        self.txt_search.textChanged.connect(self._jadwalkan_pencarian_histori)
-        layout.addWidget(self.txt_search)
-
+        # Header histori: judul dan aksi ditempatkan pada satu baris.
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(8)
+        header.setSpacing(6)
         self.lbl_histori_title = QLabel("Histori Resi")
+
+        self.btn_reset_histori = QPushButton("⟳")
+        self.btn_reset_histori.setFixedSize(30, 28)
+        self.btn_reset_histori.setToolTip(
+            "Reset pencarian dan periode histori"
+        )
+        self.btn_reset_histori.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_histori.setFlat(True)
+        self.btn_reset_histori.clicked.connect(self.reset_filter_histori)
+
+        self.btn_export_resi = QPushButton("Ekspor")
+        self.btn_export_resi.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export_resi.setToolTip(
+            "Ekspor arsip per kuartal untuk satu provinsi; Resi terbaru berada di urutan sheet terdepan."
+        )
+        self.btn_export_resi.setMinimumHeight(28)
+        self.btn_export_resi.clicked.connect(self.mulai_ekspor_resi_kuartalan)
+        self._resi_export_manager.set_button(self.btn_export_resi)
+
+        header.addWidget(self.lbl_histori_title)
+        header.addStretch(1)
+        header.addWidget(self.btn_reset_histori)
+        header.addWidget(self.btn_export_resi)
+        layout.addLayout(header)
+
+        # Filter periode dan pencarian sejajar, mengikuti pola panel Histori Manifest.
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        filter_row.setSpacing(6)
 
         self.cb_periode_histori = QComboBox()
         self.cb_periode_histori.addItem("Hari ini", "day")
         self.cb_periode_histori.addItem("7 hari", "week")
         self.cb_periode_histori.addItem("Bulan ini", "month")
         self.cb_periode_histori.addItem("Tahun ini", "year")
+        # Beri ruang cukup untuk teks periode dan ikon panah combobox.
+        self.cb_periode_histori.setMinimumWidth(112)
+        self.cb_periode_histori.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
         self.cb_periode_histori.setToolTip("Pilih cakupan periode histori")
-
-        self.btn_reset_histori = QPushButton("⟳")
-        self.btn_reset_histori.setFixedWidth(56)
-        self.btn_reset_histori.setToolTip("Reset pencarian dan periode histori")
-        self.btn_reset_histori.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_reset_histori.setFlat(True)
-        self.btn_reset_histori.clicked.connect(self.reset_filter_histori)
-
-        header.addWidget(self.lbl_histori_title)
-        header.addStretch(1)
-
-        periode_controls = QHBoxLayout()
-        periode_controls.setContentsMargins(0, 0, 0, 0)
-        periode_controls.setSpacing(0)
-        periode_controls.addWidget(self.cb_periode_histori)
-        periode_controls.addWidget(self.btn_reset_histori)
-        header.addLayout(periode_controls)
-
         self.cb_periode_histori.currentIndexChanged.connect(self._ubah_periode_histori)
+
+        self.txt_search = self._lineedit(
+            "Cari resi, pengirim, penerima...",
+            pakai_tinggi_lokal=False,
+        )
+        self.txt_search.textChanged.connect(self._jadwalkan_pencarian_histori)
+
+        filter_row.addWidget(self.cb_periode_histori)
+        filter_row.addWidget(self.txt_search, 1)
+        layout.addLayout(filter_row)
 
         self.list_histori = QTreeWidget()
         self.list_histori.setColumnCount(2)
@@ -845,8 +881,154 @@ class TabResi(QWidget):
         self.list_histori.customContextMenuRequested.connect(
             self._tampilkan_context_menu_histori
         )
-        layout.addLayout(header)
-        layout.addWidget(self.list_histori)
+        layout.addWidget(self.list_histori, 1)
+
+    def mulai_ekspor_resi_kuartalan(self):
+        """Ekspor arsip Resi per kuartal melalui dialog opsi khusus Resi."""
+        if self._resi_export_manager.is_running:
+            QMessageBox.information(
+                self,
+                "Ekspor Sedang Berjalan",
+                "Ekspor Resi sedang diproses. Tunggu sampai selesai atau batalkan proses yang berjalan.",
+            )
+            return
+
+        cabang = self._kode_cabang_aktif()
+        try:
+            daftar_provinsi = ambil_provinsi_resi_ekspor(cabang)
+        except Exception as error:
+            logger.exception("Gagal membaca daftar provinsi untuk ekspor Resi.")
+            QMessageBox.critical(
+                self, "Ekspor Resi", f"Gagal membaca provinsi dari database:\n{error}"
+            )
+            return
+
+        if not daftar_provinsi:
+            QMessageBox.information(
+                self,
+                "Ekspor Resi",
+                "Belum ada Resi resmi dengan provinsi tujuan pada cabang aktif.",
+            )
+            return
+
+        # Tahun disiapkan per provinsi agar pilihan tahun selalu sesuai dengan
+        # data provinsi yang sedang dipilih pada dialog.
+        years_by_province = {}
+        try:
+            for provinsi in daftar_provinsi:
+                years_by_province[str(provinsi).strip().upper()] = [
+                    str(year)
+                    for year in (ambil_tahun_resi_ekspor(cabang, provinsi) or [])
+                ]
+        except Exception as error:
+            logger.exception("Gagal membaca daftar tahun Resi untuk ekspor.")
+            QMessageBox.critical(
+                self, "Ekspor Resi", f"Gagal membaca tahun Resi dari database:\n{error}"
+            )
+            return
+
+        daftar_provinsi = [
+            province for province in daftar_provinsi
+            if years_by_province.get(str(province).strip().upper())
+        ]
+        if not daftar_provinsi:
+            QMessageBox.information(
+                self, "Ekspor Resi", "Tidak ada tahun arsip yang tersedia untuk provinsi tujuan."
+            )
+            return
+
+        provinsi_form = str(self.cb_provinsi.currentText() or "").strip().upper()
+        default_documents = os.path.join(os.path.expanduser("~"), "Documents")
+        dialog = ResiExportDialog(
+            daftar_provinsi,
+            years_by_province.get(str(daftar_provinsi[0]).strip().upper(), []),
+            years_by_province=years_by_province,
+            current_province=provinsi_form,
+            default_directory=default_documents,
+            parent=self,
+        )
+        if not dialog.exec():
+            return
+        options = dialog.get_options()
+        provinsi = options["provinsi"]
+        tahun = options["tahun"]
+        direktori = options["direktori"]
+
+        try:
+            periods = buat_periode_kuartal_resi(tahun)
+        except ValueError as error:
+            QMessageBox.warning(self, "Ekspor Resi", str(error))
+            return
+        if not periods:
+            QMessageBox.information(
+                self, "Ekspor Resi", "Tidak ada periode kuartal yang tersedia untuk tahun tersebut."
+            )
+            return
+
+        file_target = [
+            os.path.join(
+                direktori,
+                buat_nama_file_arsip_resi(cabang, provinsi, tahun, item["kuartal"]),
+            )
+            for item in periods
+        ]
+        if not ExportDialogs.konfirmasi_timpa(
+            self, file_target, title="Timpa Arsip Resi yang Ada?"
+        ):
+            return
+
+        exporter = ResiExporter(
+            jalankan_ekspor_resi_kuartalan,
+            cabang,
+            provinsi,
+            tahun,
+            direktori,
+        )
+        worker = ExportWorker(exporter.export)
+        self._resi_export_manager.start(
+            worker,
+            title="Ekspor Arsip Resi",
+            initial_message=f"Menyiapkan arsip Resi {provinsi}...",
+            maximum=0,
+            cancellable=True,
+            on_success=self._ekspor_resi_selesai,
+            on_error=self._ekspor_resi_gagal,
+        )
+
+    def _ekspor_resi_selesai(self, result):
+        files = list((result or {}).get("files") or [])
+        total_resi = int((result or {}).get("total_resi") or 0)
+        provinsi = str((result or {}).get("provinsi") or "").strip()
+        empty_quarters = list((result or {}).get("empty_quarters") or [])
+        cancelled = bool((result or {}).get("cancelled"))
+
+        if not files:
+            pesan = (
+                "Ekspor dibatalkan sebelum ada workbook yang selesai."
+                if cancelled else
+                "Tidak ada Resi pada periode kuartal yang dipilih. Tidak ada workbook yang dibuat."
+            )
+            QMessageBox.information(self, "Ekspor Arsip Resi", pesan)
+            return
+
+        daftar_file = "\n".join(os.path.basename(path) for path in files)
+        status = "Ekspor dibatalkan. Workbook yang selesai tetap disimpan." if cancelled else "Ekspor berhasil."
+        pesan = (
+            f"{status}\n\nProvinsi: {provinsi}\n"
+            f"Total Resi: {total_resi}\n"
+            f"Total workbook: {len(files)}\n\n{daftar_file}"
+        )
+        if empty_quarters:
+            pesan += "\n\nKuartal tanpa Resi dilewati: " + ", ".join(
+                f"Q{q}" for q in empty_quarters
+            )
+        QMessageBox.information(self, "Ekspor Arsip Resi", pesan)
+
+    def _ekspor_resi_gagal(self, pesan_error):
+        QMessageBox.critical(
+            self, "Ekspor Arsip Resi Gagal",
+            f"Ekspor Resi tidak dapat diselesaikan:\n{pesan_error}",
+        )
 
     def set_tanggal_resi(self, qdate):
         self._tanggal_transaksi = qdate
@@ -1783,21 +1965,14 @@ class TabResi(QWidget):
             total_resi = sum(parent.childCount() for parent in parents)
             if total_resi == 0:
                 keyword_aktif = bool(self.txt_search.text().strip())
-                if keyword_aktif:
-                    pesan_kosong = "Tidak ada resi cocok di tahun ini."
-                    tooltip_kosong = (
-                        "Pencarian mencakup seluruh tahun kalender berjalan. "
-                        "Periksa kembali kata kunci yang dimasukkan."
-                    )
-                else:
-                    pesan_kosong = "Tidak ada resi sesuai periode."
-                    tooltip_kosong = (
-                        "Coba ubah kata kunci pencarian atau pilih periode yang lebih luas."
-                    )
+                pesan_kosong = (
+                    "Tidak ditemukan resi yang sesuai dengan pencarian."
+                    if keyword_aktif
+                    else "Tidak ada resi pada periode terpilih."
+                )
                 tree.addTopLevelItem(QTreeWidgetItem([pesan_kosong, ""]))
-                tree.setToolTip(tooltip_kosong)
-            else:
-                tree.setToolTip("")
+            # Jangan tampilkan tooltip pada daftar saat hasil histori kosong.
+            tree.setToolTip("")
             # Draft offline dihitung sebagai item histori biasa; statusnya cukup
             # ditandai ikon pasir di depan nomor, tanpa label tambahan pada judul.
             self.lbl_histori_title.setText(f"Histori Resi ({total_resi})")

@@ -1057,13 +1057,27 @@ class TabManifest(QWidget):
         layout = QVBoxLayout(self.panel_kanan)
         layout.setContentsMargins(6, 8, 8, 8)
         layout.setSpacing(8)
-        self.lbl_history_title = QLabel("Histori Manifest")
-        layout.addWidget(self.lbl_history_title)
 
+        # Header dibuat seirama dengan panel Histori Resi.
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+        self.lbl_history_title = QLabel("Histori Manifest")
+        header.addWidget(self.lbl_history_title)
+        header.addStretch(1)
+        layout.addLayout(header)
+
+        # Filter tahun dan pencarian tetap satu baris; logika filternya tidak berubah.
         filter_layout = QHBoxLayout()
+        filter_layout.setContentsMargins(0, 0, 0, 0)
+        filter_layout.setSpacing(6)
+
         filter_layout.addWidget(QLabel("Tahun:"))
         self.cb_tahun_filter = QComboBox()
-        self.cb_tahun_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.cb_tahun_filter.setMinimumWidth(88)
+        self.cb_tahun_filter.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
         self.cb_tahun_filter.currentTextChanged.connect(self.load_histori)
         filter_layout.addWidget(self.cb_tahun_filter)
 
@@ -1078,7 +1092,7 @@ class TabManifest(QWidget):
         self.txt_cari_histori.textChanged.connect(
             self._jadwalkan_filter_histori
         )
-        filter_layout.addWidget(self.txt_cari_histori)
+        filter_layout.addWidget(self.txt_cari_histori, 1)
         layout.addLayout(filter_layout)
 
         self.list_histori = QTreeWidget()
@@ -1093,7 +1107,7 @@ class TabManifest(QWidget):
         self.list_histori.customContextMenuRequested.connect(
             self.buka_menu_klik_kanan_histori
         )
-        layout.addWidget(self.list_histori)
+        layout.addWidget(self.list_histori, 1)
 
 
     def refresh_session_ui(self, refresh_autocomplete=True):
