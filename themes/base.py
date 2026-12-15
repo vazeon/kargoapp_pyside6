@@ -43,6 +43,14 @@ def get_base_style(
     table_alternate_background = get_table_row_background(
         bool(is_dark), True
     )
+    # Hover lembut ala toolbar browser, dengan kontras yang tetap nyaman
+    # pada tema terang maupun gelap.
+    if is_dark:
+        toolbar_hover_background = "#343A40"
+        toolbar_pressed_background = "#414A54"
+    else:
+        toolbar_hover_background = "#E9EDF2"
+        toolbar_pressed_background = "#DDE3EA"
 
     return f"""
         QWidget {{
@@ -59,6 +67,13 @@ def get_base_style(
             padding-left: 5px;
         }}
 
+        /* Selector cabang dibuat sedikit lebih compact dan tetap center. */
+        QComboBox#BranchSelector {{
+            padding: 2px 10px;
+            min-height: 24px;
+            margin-right: 8px;
+        }}
+
         /*
          * Normalisasi zebra tabel setelah stylesheet theme.
          * QDarkTheme dapat mendefinisikan item:alternate dengan warna yang
@@ -69,6 +84,71 @@ def get_base_style(
         QTableWidget::item:alternate:!selected,
         QTableView::item:alternate:!selected {{
             background-color: {table_alternate_background};
+        }}
+
+        /*
+         * Tombol menu aplikasi di toolbar kanan dibuat transparan.
+         * Selector dibatasi ke objectName agar tombol lain tidak terpengaruh.
+         */
+        /* Ikon toolbar kanan diseimbangkan secara optis dan dipusatkan. */
+        QPushButton#AppMenuButton {{
+            font-size: 24pt;
+            text-align: center;
+        }}
+        QPushButton#AppTopRightIconButton {{
+            font-size: 16pt;
+            text-align: center;
+        }}
+
+        /* Tombol menu dan refresh transparan saat normal. */
+        QPushButton#AppMenuButton,
+        QPushButton#AppTopRightIconButton {{
+            background-color: transparent;
+            border: none;
+            border-radius: 8px;
+            padding: 0px;
+        }}
+
+        /* Hover lembut seperti toolbar browser; warna mengikuti tema. */
+        QPushButton#AppMenuButton:hover,
+        QPushButton#AppTopRightIconButton:hover {{
+            background-color: {toolbar_hover_background};
+            border: none;
+            border-radius: 8px;
+        }}
+
+        /* Tekanan mouse sedikit lebih tegas daripada hover. */
+        QPushButton#AppMenuButton:pressed,
+        QPushButton#AppTopRightIconButton:pressed {{
+            background-color: {toolbar_pressed_background};
+            border: none;
+            border-radius: 8px;
+        }}
+
+        /* Hilangkan frame fokus Qt tanpa menghapus indikator hover. */
+        QPushButton#AppMenuButton:focus,
+        QPushButton#AppTopRightIconButton:focus {{
+            border: none;
+            outline: none;
+        }}
+
+        QPushButton#AppMenuButton:disabled,
+        QPushButton#AppTopRightIconButton:disabled {{
+            background-color: transparent;
+            border: none;
+        }}
+
+        /* Tombol teks toolbar lain tetap mengikuti perilaku sebelumnya. */
+        QPushButton#AppTopRightTextButton,
+        QPushButton#AppTopRightTextButton:hover,
+        QPushButton#AppTopRightTextButton:pressed,
+        QPushButton#AppTopRightTextButton:focus,
+        QPushButton#AppTopRightTextButton:checked,
+        QPushButton#AppTopRightTextButton:disabled {{
+            background-color: transparent;
+            border: none;
+            border-radius: 0px;
+            padding: 0px;
         }}
 
         /* Satu geometry untuk seluruh subtab aplikasi. */

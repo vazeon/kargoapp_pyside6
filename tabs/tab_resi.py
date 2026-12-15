@@ -822,19 +822,13 @@ class TabResi(QWidget):
         self.btn_reset_histori.setFlat(True)
         self.btn_reset_histori.clicked.connect(self.reset_filter_histori)
 
-        self.btn_export_resi = QPushButton("Ekspor")
-        self.btn_export_resi.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_export_resi.setToolTip(
-            "Ekspor arsip per kuartal untuk satu provinsi; Resi terbaru berada di urutan sheet terdepan."
-        )
-        self.btn_export_resi.setMinimumHeight(28)
-        self.btn_export_resi.clicked.connect(self.mulai_ekspor_resi_kuartalan)
-        self._resi_export_manager.set_button(self.btn_export_resi)
+        # Akses ekspor Resi dipusatkan pada menu aplikasi (tombol tiga titik).
+        self.btn_export_resi = None
+        self._resi_export_manager.set_button(None)
 
         header.addWidget(self.lbl_histori_title)
         header.addStretch(1)
         header.addWidget(self.btn_reset_histori)
-        header.addWidget(self.btn_export_resi)
         layout.addLayout(header)
 
         # Filter periode dan pencarian sejajar, mengikuti pola panel Histori Manifest.

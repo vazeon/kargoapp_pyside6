@@ -6,7 +6,7 @@ import threading
 import time
 import traceback
 from PySide6.QtCore import QEvent, QLocale, QObject, QSettings, QTimer, Qt, Signal
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QActionGroup, QIcon, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QComboBox,
+    QMenu,
     QMessageBox,
     QMainWindow,
     QPushButton,
@@ -400,43 +401,50 @@ class MainWindow(QMainWindow):
         self.container_top_right.setObjectName("ContainerTopRight")
 
         layout = QHBoxLayout(self.container_top_right)
-        layout.setContentsMargins(0, 0, 8, 5)
-        layout.setSpacing(6)
+        # Controls dibuat rapat dan sedikit lebih turun agar sejajar dengan tab bar.
+        layout.setContentsMargins(0, 0, 6, 6)
+        layout.setSpacing(0)
 
         self.lbl_info_cabang = QLabel("")
         self.lbl_info_cabang.setObjectName("LabelCabang")
         self.lbl_info_cabang.hide()
 
         self.cmb_cabang_aktif = QComboBox(self)
+        self.cmb_cabang_aktif.setObjectName("BranchSelector")
         self.cmb_cabang_aktif.setMinimumWidth(100)
-        self.cmb_cabang_aktif.setFixedHeight(TOP_RIGHT_CONTROL_HEIGHT)
+        self.cmb_cabang_aktif.setFixedHeight(max(24, TOP_RIGHT_CONTROL_HEIGHT - 2))
         self.cmb_cabang_aktif.setToolTip("Ganti cabang operasional tanpa logout")
         self.cmb_cabang_aktif.currentIndexChanged.connect(self._ganti_cabang_aktif)
 
-        self.btn_theme = self._buat_tombol_top_right(
-            "",
-            self.toggle_theme,
-            width=120,
-        )
         self.btn_setting = self._buat_tombol_top_right(
-            "⛭",
-            self.buka_dasbor_pengaturan,
-            size=(40, TOP_RIGHT_CONTROL_HEIGHT),
+            "⋮",
+            self._tampilkan_menu_aplikasi,
+            size=(34, 34),
         )
-        self.btn_setting.setToolTip("Pengaturan")
+        self.btn_setting.setObjectName("AppMenuButton")
+        self.btn_setting.setToolTip("Menu aplikasi")
+        self.btn_setting.setAccessibleName("Menu aplikasi")
+        # Aturan visual dipusatkan di themes/base.py; area klik dibuat ringkas.
+        self.btn_setting.setFlat(True)
+        self.btn_setting.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Ukuran glyph menu diatur terpusat melalui themes/base.py.
+        self._bangun_menu_aplikasi()
 
         self.btn_refresh_data = self._buat_tombol_top_right(
-            "🔄",
+            "↻",
             self.refresh_semua_data,
-            size=(40, TOP_RIGHT_CONTROL_HEIGHT),
+            size=(34, 34),
         )
+        self.btn_refresh_data.setObjectName("AppTopRightIconButton")
+        self.btn_refresh_data.setFlat(True)
+        self.btn_refresh_data.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh_data.setToolTip("Perbarui data terbaru dari database")
 
         layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         for widget in (
                 self.lbl_info_cabang, self.cmb_cabang_aktif,
-                self.btn_theme, self.btn_refresh_data, self.btn_setting,
+                self.btn_refresh_data, self.btn_setting,
         ):
             layout.addWidget(
                 widget,
@@ -445,6 +453,215 @@ class MainWindow(QMainWindow):
             )
 
         self.tabs.setCornerWidget(self.container_top_right, Qt.Corner.TopRightCorner)
+
+    def _bangun_menu_aplikasi(self):
+        """Bangun menu tindakan global yang dapat diperluas per modul."""
+        self.menu_aplikasi = QMenu(self)
+        self.menu_aplikasi.setObjectName("MenuAplikasi")
+        self.menu_aplikasi.setMinimumWidth(190)
+
+        self.menu_ekspor = self.menu_aplikasi.addMenu("Ekspor")
+        self.menu_ekspor.setObjectName("MenuEkspor")
+        self.menu_ekspor.setMinimumWidth(205)
+
+        self.aksi_ekspor_buku_gudang = self.menu_ekspor.addAction("Buku Gudang")
+        self.aksi_ekspor_manifest_penagihan = self.menu_ekspor.addAction(
+            "Manifest Penagihan"
+        )
+        self.aksi_ekspor_resi = self.menu_ekspor.addAction("Resi")
+
+        self.aksi_ekspor_buku_gudang.triggered.connect(
+            lambda _checked=False: self._jalankan_ekspor_modul(
+                self.tab_buku_gudang, "ekspor_excel_tahunan", "Buku Gudang"
+            )
+        )
+        self.aksi_ekspor_manifest_penagihan.triggered.connect(
+            lambda _checked=False: self._jalankan_ekspor_modul(
+                self.tab_manifest_penagihan, "ekspor_excel", "Manifest Penagihan"
+            )
+        )
+        self.aksi_ekspor_resi.triggered.connect(
+            lambda _checked=False: self._jalankan_ekspor_modul(
+                self.tab_resi_widget, "mulai_ekspor_resi_kuartalan", "Resi"
+            )
+        )
+
+        self.menu_aplikasi.addSeparator()
+
+        self.menu_tema = self.menu_aplikasi.addMenu("Tema")
+        self.menu_tema.setObjectName("MenuTema")
+        self.menu_tema.setMinimumWidth(190)
+        self.grup_aksi_tema = QActionGroup(self.menu_tema)
+        self.grup_aksi_tema.setExclusive(True)
+
+        self.aksi_tema_terang = self.menu_tema.addAction("Terang")
+        self.aksi_tema_terang.setCheckable(True)
+        self.grup_aksi_tema.addAction(self.aksi_tema_terang)
+        self.aksi_tema_terang.triggered.connect(
+            lambda checked=False: self._pilih_tema(self.THEME_LIGHT)
+            if checked else None
+        )
+
+        self.aksi_tema_gelap = self.menu_tema.addAction("Gelap")
+        self.aksi_tema_gelap.setCheckable(True)
+        self.grup_aksi_tema.addAction(self.aksi_tema_gelap)
+        self.aksi_tema_gelap.triggered.connect(
+            lambda checked=False: self._pilih_tema(self.THEME_DARK)
+            if checked else None
+        )
+        self._sinkronkan_aksi_tema()
+
+        self.menu_aplikasi.addSeparator()
+        self.aksi_pengaturan = self.menu_aplikasi.addAction("Pengaturan")
+        self.aksi_pengaturan.triggered.connect(
+            lambda _checked=False: self.buka_dasbor_pengaturan()
+        )
+        self.aksi_tentang = self.menu_aplikasi.addAction("Tentang")
+        self.aksi_tentang.triggered.connect(
+            lambda _checked=False: self.buka_dialog_tentang()
+        )
+
+    def _tampilkan_menu_aplikasi(self):
+        """Tampilkan menu global tepat di bawah tombol tiga titik."""
+        menu = getattr(self, "menu_aplikasi", None)
+        tombol = getattr(self, "btn_setting", None)
+        if menu is None or tombol is None:
+            return
+
+        self._perbarui_status_menu_ekspor()
+        menu.ensurePolished()
+        menu.popup(tombol.mapToGlobal(tombol.rect().bottomLeft()))
+
+    def _perbarui_status_menu_ekspor(self):
+        """Nonaktifkan pilihan modul yang sedang menjalankan ekspor."""
+        daftar = (
+            (self.aksi_ekspor_buku_gudang, self.tab_buku_gudang, "_export_manager"),
+            (
+                self.aksi_ekspor_manifest_penagihan,
+                self.tab_manifest_penagihan,
+                "_export_manager",
+            ),
+            (self.aksi_ekspor_resi, self.tab_resi_widget, "_resi_export_manager"),
+        )
+        for action, page, manager_name in daftar:
+            widget = self._konten_tab(page, muat=False)
+            manager = getattr(widget, manager_name, None) if widget is not None else None
+            sedang_berjalan = bool(getattr(manager, "is_running", False))
+            action.setEnabled(not sedang_berjalan)
+            action.setToolTip(
+                "Ekspor modul ini sedang berjalan." if sedang_berjalan else ""
+            )
+
+    def _jalankan_ekspor_modul(self, halaman, nama_method, label):
+        """Aktifkan modul tujuan lalu panggil dialog ekspor yang sudah tersedia."""
+        try:
+            # Ekspor adalah aksi global: jangan pindahkan tab aktif hanya untuk
+            # membuka dialog. Khusus Tab Resi, perpindahan tab menjalankan
+            # showEvent() yang juga meminta preview nomor Resi secara otomatis;
+            # preview tersebut tidak diperlukan untuk proses ekspor dan dapat
+            # memunculkan efek samping yang tidak terkait dengan dialog.
+            widget = self._konten_tab(halaman, muat=False)
+            if widget is None:
+                widget = self._konten_tab(halaman, muat=True)
+            if widget is None:
+                QMessageBox.warning(
+                    self, "Ekspor", f"Modul {label} belum siap untuk diekspor."
+                )
+                return
+
+            # Pengaman untuk pemanggilan ketika sinyal currentChanged belum
+            # menyelesaikan konfigurasi lazy tab (misalnya pemanggilan internal).
+            if isinstance(halaman, _LazyTabPage):
+                if not halaman._scrolling_configured:
+                    self._konfigurasi_scrolling_widget(widget)
+                    halaman._scrolling_configured = True
+                self._terapkan_tema_lokal(widget)
+                self._terapkan_mode_akses_widget(widget)
+
+            fungsi_ekspor = getattr(widget, nama_method, None)
+            if not callable(fungsi_ekspor):
+                QMessageBox.warning(
+                    self,
+                    "Ekspor",
+                    f"Fungsi ekspor untuk modul {label} tidak tersedia.",
+                )
+                return
+            fungsi_ekspor()
+        except Exception as error:
+            traceback.print_exc()
+            QMessageBox.critical(
+                self,
+                f"Ekspor {label}",
+                f"Tidak dapat membuka proses ekspor {label}:\n{error}",
+            )
+
+    def buka_dialog_tentang(self):
+        QMessageBox.about(
+            self,
+            "Tentang Mahkota Kargo",
+            "<h3>Mahkota Kargo</h3>"
+            "<p>Aplikasi pengelolaan operasional ekspedisi.</p>",
+        )
+
+    def _atur_style_menu_aplikasi(self, is_dark):
+        """Selaraskan popup menu dengan palette aktif aplikasi."""
+        menu = getattr(self, "menu_aplikasi", None)
+        if menu is None:
+            return
+
+        palette = get_theme_palette(bool(is_dark))
+        background = palette.color(QPalette.ColorRole.Window).name()
+        text = palette.color(QPalette.ColorRole.WindowText).name()
+        highlight = palette.color(QPalette.ColorRole.Highlight).name()
+        highlighted_text = palette.color(QPalette.ColorRole.HighlightedText).name()
+        border = palette.color(QPalette.ColorRole.Mid).name()
+        disabled_text = palette.color(
+            QPalette.ColorGroup.Disabled,
+            QPalette.ColorRole.Text,
+        ).name()
+
+        style = f"""
+            QMenu {{
+                background-color: {background};
+                color: {text};
+                border: 1px solid {border};
+                border-radius: 8px;
+                padding: 5px;
+            }}
+            QMenu::item {{
+                padding: 8px 28px 8px 12px;
+                margin: 2px 3px;
+                border-radius: 5px;
+            }}
+            QMenu::item:selected {{
+                background-color: {highlight};
+                color: {highlighted_text};
+            }}
+            QMenu::item:disabled {{
+                color: {disabled_text};
+            }}
+            QMenu::separator {{
+                height: 1px;
+                background-color: {border};
+                margin: 5px 8px;
+            }}
+        """
+        menu.setPalette(palette)
+        menu.setStyleSheet(style)
+        self.menu_ekspor.setPalette(palette)
+        self.menu_ekspor.setStyleSheet(style)
+        self.menu_tema.setPalette(palette)
+        self.menu_tema.setStyleSheet(style)
+
+    def _sinkronkan_aksi_tema(self):
+        """Tandai tema aktif pada submenu tanpa memicu pergantian tema."""
+        tema_gelap = self.current_theme == self.THEME_DARK
+        aksi_terang = getattr(self, "aksi_tema_terang", None)
+        aksi_gelap = getattr(self, "aksi_tema_gelap", None)
+        if aksi_terang is not None:
+            aksi_terang.setChecked(not tema_gelap)
+        if aksi_gelap is not None:
+            aksi_gelap.setChecked(tema_gelap)
 
     def _bangun_tab_utama(self):
         # Resi adalah tab yang dibangun langsung saat startup. Ukur terpisah
@@ -1241,7 +1458,9 @@ class MainWindow(QMainWindow):
             tooltip_setting = "Pengaturan Sistem (Owner - View-Only)"
         else:
             tooltip_setting = "Pengaturan Sistem (View-Only)"
-        self.btn_setting.setToolTip(tooltip_setting)
+        self.btn_setting.setToolTip("Menu aplikasi")
+        if hasattr(self, "aksi_pengaturan"):
+            self.aksi_pengaturan.setToolTip(tooltip_setting)
 
         self._cache_tema_tab.clear()
 
@@ -1329,44 +1548,48 @@ class MainWindow(QMainWindow):
             # Pengaturan title bar hanya kosmetik; jangan sampai mengganggu UI.
             return
 
-    @db_service.profile_performance("UI.toggle_theme", threshold=0.05)
-    def toggle_theme(self):
+    @db_service.profile_performance("UI.set_theme", threshold=0.05)
+    def _pilih_tema(self, tema):
+        """Terapkan tema yang dipilih secara eksplisit dari submenu Tema."""
+        tema = str(tema or "").strip().lower()
+        if tema not in {self.THEME_LIGHT, self.THEME_DARK}:
+            return
         if self._sedang_ganti_tema:
+            return
+        if tema == self.current_theme:
+            self._sinkronkan_aksi_tema()
             return
 
         self._sedang_ganti_tema = True
-
         try:
-            self.current_theme = (
-                self.THEME_LIGHT
-                if self.current_theme == self.THEME_DARK
-                else self.THEME_DARK
-            )
-
+            self.current_theme = tema
             with db_service.performance_timer(
                 "UI.theme.persist_settings", threshold=0.01
             ):
-                self.settings.setValue(
-                    "theme",
-                    self.current_theme,
-                )
+                self.settings.setValue("theme", self.current_theme)
                 self.settings.sync()
 
             with db_service.performance_timer(
                 "UI.theme.apply_theme_call", threshold=0.01
             ):
                 self.apply_theme(force=True)
-
-            # Theme changes only affect colors/stylesheets. UI scaling is
-            # independent and should run only when the scale/display settings
-            # change; reapplying it here needlessly recalculates widget geometry.
-
         finally:
             self._sedang_ganti_tema = False
+
+    @db_service.profile_performance("UI.toggle_theme", threshold=0.05)
+    def toggle_theme(self):
+        """Kompatibilitas untuk pemanggil lama; menu memakai pilihan eksplisit."""
+        tema_baru = (
+            self.THEME_LIGHT
+            if self.current_theme == self.THEME_DARK
+            else self.THEME_DARK
+        )
+        self._pilih_tema(tema_baru)
 
     @db_service.profile_performance("UI.apply_theme", threshold=0.05)
     def apply_theme(self, force=False):
         is_dark = self.current_theme == self.THEME_DARK
+        self._atur_style_menu_aplikasi(is_dark)
 
         with db_service.performance_timer(
             "UI.theme.apply_shell", threshold=0.01
@@ -1415,7 +1638,7 @@ class MainWindow(QMainWindow):
                 scale,
             )
 
-        self.btn_theme.setText("Mode Terang" if is_dark else "Mode Gelap")
+        self._sinkronkan_aksi_tema()
 
         # Title bar adalah area native Windows, terpisah dari stylesheet Qt.
         # Terapkan setelah window handle siap; fungsi membaca tema terbaru.

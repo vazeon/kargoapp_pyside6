@@ -1236,14 +1236,9 @@ class TabBukuGudang(QWidget):
         self.btn_reset_filter.clicked.connect(self.reset_semua_filter)
         baris_utama.addWidget(self.btn_reset_filter)
 
-        self.btn_export_excel = QPushButton("Ekspor")
-        self.btn_export_excel.setFixedSize(116, BUKU_GUDANG_HEADER_CONTROL_HEIGHT)
-        self.btn_export_excel.setToolTip(
-            "Ekspor seluruh data Buku Gudang pada tahun yang dipilih ke satu workbook."
-        )
-        self.btn_export_excel.clicked.connect(self.ekspor_excel_tahunan)
-        self._export_manager.set_button(self.btn_export_excel)
-        baris_utama.addWidget(self.btn_export_excel)
+        # Ekspor diakses melalui menu aplikasi agar toolbar modul tetap ringkas.
+        self.btn_export_excel = None
+        self._export_manager.set_button(None)
 
         baris_utama.addStretch()
 
@@ -1898,7 +1893,6 @@ class TabBukuGudang(QWidget):
         ):
             tombol_filter.setStyleSheet(styles_statis["btn_tahun"])
         self.btn_reset_filter.setStyleSheet(styles_statis["btn_reset_filter"])
-        self.btn_export_excel.setStyleSheet(styles_statis["btn_tahun"])
         terapkan_style_input_global(self, is_dark)
 
         active_widget = getattr(self, "tabs_wilayah", None)

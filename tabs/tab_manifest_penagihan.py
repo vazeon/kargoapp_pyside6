@@ -414,13 +414,9 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
         self.btn_refresh.clicked.connect(self.refresh_session_ui)
         baris_filter.addWidget(self.btn_refresh)
 
-        self.btn_export = QPushButton("Ekspor")
-        self.btn_export.setToolTip(
-            "Ekspor rekap tahunan ke satu workbook dengan worksheet per bulan."
-        )
-        self.btn_export.clicked.connect(self.ekspor_excel)
-        self._export_manager.set_button(self.btn_export)
-        baris_filter.addWidget(self.btn_export)
+        # Ekspor diakses melalui menu aplikasi agar filter tetap fokus pada data.
+        self.btn_export = None
+        self._export_manager.set_button(None)
         layout.addLayout(baris_filter)
 
         self.tabel = _TabelManifestPenagihan(self)
