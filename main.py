@@ -465,6 +465,7 @@ class MainWindow(QMainWindow):
         self.menu_ekspor.setMinimumWidth(205)
 
         self.aksi_ekspor_buku_gudang = self.menu_ekspor.addAction("Buku Gudang")
+        self.aksi_ekspor_manifest = self.menu_ekspor.addAction("Manifest")
         self.aksi_ekspor_manifest_penagihan = self.menu_ekspor.addAction(
             "Manifest Penagihan"
         )
@@ -473,6 +474,11 @@ class MainWindow(QMainWindow):
         self.aksi_ekspor_buku_gudang.triggered.connect(
             lambda _checked=False: self._jalankan_ekspor_modul(
                 self.tab_buku_gudang, "ekspor_excel_tahunan", "Buku Gudang"
+            )
+        )
+        self.aksi_ekspor_manifest.triggered.connect(
+            lambda _checked=False: self._jalankan_ekspor_modul(
+                self.tab_manifest, "ekspor_manifest_excel", "Manifest"
             )
         )
         self.aksi_ekspor_manifest_penagihan.triggered.connect(
@@ -536,6 +542,7 @@ class MainWindow(QMainWindow):
         """Nonaktifkan pilihan modul yang sedang menjalankan ekspor."""
         daftar = (
             (self.aksi_ekspor_buku_gudang, self.tab_buku_gudang, "_export_manager"),
+            (self.aksi_ekspor_manifest, self.tab_manifest, "_export_manager"),
             (
                 self.aksi_ekspor_manifest_penagihan,
                 self.tab_manifest_penagihan,

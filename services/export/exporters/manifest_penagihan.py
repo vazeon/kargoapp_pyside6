@@ -1,3 +1,4 @@
+# services/export/exporters/manifest_penagihan.py
 """Exporter workbook tahunan Manifest Penagihan."""
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ def export_manifest_penagihan(
     progress=None,
     cancelled=None,
 ):
-    """Ekspor satu workbook tahunan dengan worksheet Januari sampai periode akhir.
+    """Ekspor workbook tahunan dengan worksheet bulan terbaru di posisi pertama.
 
     Callback pengambilan dan pemformatan data disediakan oleh tab, sedangkan
     seluruh penulisan workbook dilakukan di layanan ekspor ini.
@@ -74,8 +75,9 @@ def export_manifest_penagihan(
 
         fill_header = PatternFill("solid", fgColor="F4C7F3")
         fill_group = PatternFill("solid", fgColor="DDEBF7")
-        fill_even = PatternFill("solid", fgColor="D9EAD3")
-        fill_odd = PatternFill("solid", fgColor="E2F0D9")
+        # Baris data memakai putih standar dengan zebra sangat tipis.
+        fill_even = PatternFill("solid", fgColor="FFFFFF")
+        fill_odd = PatternFill("solid", fgColor="FAFBFC")
         fill_total = PatternFill("solid", fgColor="FFF2CC")
         thin_grey = Side(style="thin", color="9A9A9A")
         border = Border(
@@ -94,16 +96,21 @@ def export_manifest_penagihan(
         jumlah_manifest_tahunan = 0
         total_tagihan_tahunan = Decimal(0)
 
-        for nomor_bulan, nama_bulan in enumerate(nama_bulan_terekspor, start=1):
+        # Buat worksheet dari bulan terbaru ke bulan paling awal agar bulan
+        # terbaru otomatis berada di posisi sheet paling depan.
+        for urutan_sheet, nomor_bulan in enumerate(
+            range(bulan_terakhir, 0, -1)
+        ):
+            nama_bulan = nama_bulan_terekspor[nomor_bulan - 1]
             if cancelled():
                 raise InterruptedError("Ekspor Manifest Penagihan dibatalkan.")
             progress(
-                nomor_bulan - 1,
+                urutan_sheet,
                 bulan_terakhir,
                 f"Mengambil data {nama_bulan} {tahun}...",
             )
 
-            sheet = workbook.active if nomor_bulan == 1 else workbook.create_sheet()
+            sheet = workbook.active if urutan_sheet == 0 else workbook.create_sheet()
             sheet.title = nama_bulan
             sheet.sheet_view.showGridLines = False
             sheet.freeze_panes = "A3"
@@ -234,11 +241,20 @@ def export_manifest_penagihan(
                         sheet.append(row_values)
                         sheet_row = sheet.max_row
                         fill = fill_even if item_index % 2 == 0 else fill_odd
-                        for cell in sheet[sheet_row]:
+                        for col_index, cell in enumerate(sheet[sheet_row], start=1):
                             cell.fill = fill
                             cell.border = border
                             cell.font = Font(color="202020")
-                            cell.alignment = Alignment(vertical="center")
+                            if col_index in (1, 2):  # KODE dan RESI
+                                cell.alignment = Alignment(
+                                    horizontal="center", vertical="center"
+                                )
+                            elif col_index in (7, 8):  # KOLI dan KG/M3
+                                cell.alignment = Alignment(
+                                    horizontal="right", vertical="center"
+                                )
+                            else:
+                                cell.alignment = Alignment(vertical="center")
                         sheet.cell(sheet_row, 8).number_format = "@"
                         sheet.cell(sheet_row, 9).number_format = '"Rp" #,##0'
 
@@ -273,7 +289,7 @@ def export_manifest_penagihan(
                 sheet.column_dimensions[get_column_letter(index)].width = width
 
             progress(
-                nomor_bulan,
+                urutan_sheet + 1,
                 bulan_terakhir,
                 f"Selesai {nama_bulan}: {jumlah_manifest_bulan} manifest · "
                 f"{jumlah_resi_bulan} resi.",

@@ -1,3 +1,4 @@
+# services/export/worker.py
 """Worker generik untuk menjalankan exporter di luar GUI thread."""
 
 from __future__ import annotations

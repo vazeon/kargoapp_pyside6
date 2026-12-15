@@ -1,3 +1,4 @@
+# services/export/exporters/buku_gudang.py
 """Exporter tahunan Buku Gudang.
 
 Modul ini tidak mengimpor tab UI. Ketergantungan skema tabel disuntikkan oleh

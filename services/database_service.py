@@ -3762,6 +3762,100 @@ def ambil_histori_manifest(kode_cabang, tahun_terpilih):
     query += " ORDER BY r1.tanggal_keluar ASC, r1.no_manifest ASC"
     return _fetchall(query, params)
 
+
+def ambil_opsi_ekspor_manifest(kode_cabang):
+    """Daftar pasangan tahun/provinsi yang memiliki Manifest pada cabang aktif."""
+    return _fetchall(
+        """
+        SELECT DISTINCT
+            SUBSTR(
+                COALESCE(NULLIF(r.tanggal_keluar, ''), NULLIF(m.tanggal, '')),
+                1, 4
+            ) AS tahun,
+            CASE
+                WHEN INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') > 0 THEN
+                    SUBSTR(
+                        UPPER(TRIM(r.kota_tujuan)),
+                        1,
+                        INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') - 1
+                    )
+                ELSE UPPER(TRIM(r.kota_tujuan))
+            END AS provinsi
+        FROM data_resi r
+        LEFT JOIN manifest m
+          ON m.id_manifest = r.no_manifest
+         AND m.kode_cabang = r.kode_cabang
+        WHERE r.kode_cabang = ?
+          AND r.no_manifest IS NOT NULL
+          AND TRIM(r.no_manifest) <> ''
+          AND TRIM(COALESCE(r.kota_tujuan, '')) <> ''
+          AND SUBSTR(
+                COALESCE(NULLIF(r.tanggal_keluar, ''), NULLIF(m.tanggal, '')),
+                1, 4
+              ) GLOB '[0-9][0-9][0-9][0-9]'
+        ORDER BY tahun DESC, provinsi COLLATE NOCASE ASC
+        """,
+        (_kode_cabang_aktif(kode_cabang),),
+    )
+
+
+def ambil_data_manifest_untuk_ekspor(kode_cabang, tahun, provinsi):
+    """Ambil detail seluruh Resi untuk satu provinsi/tahun Manifest.
+
+    Satu baris hasil adalah satu Resi. Header Manifest digabung dari tabel
+    ``manifest`` agar workbook tetap bisa dibentuk walaupun metadata lama hanya
+    tersedia pada tabel ``data_resi``.
+    """
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
+    tahun = str(tahun or '').strip()
+    provinsi = _upper(provinsi)
+    if not kode_cabang or not tahun or not provinsi:
+        return []
+
+    return _fetchall(
+        """
+        SELECT
+            r.no_manifest,
+            COALESCE(NULLIF(m.tanggal, ''), r.tanggal_keluar, ''),
+            COALESCE(r.truk, ''),
+            COALESCE(m.no_polisi, ''),
+            COALESCE(m.nama_sopir, ''),
+            COALESCE(m.nama_kapal, ''),
+            COALESCE(m.note_manifest, ''),
+            r.no_resi,
+            COALESCE(r.pengirim, ''),
+            COALESCE(r.penerima, ''),
+            COALESCE(r.kota_tujuan, ''),
+            COALESCE(r.nama_barang, ''),
+            COALESCE(r.koli, ''),
+            COALESCE(r.berat, 0),
+            COALESCE(r.cbm, 0),
+            COALESCE(r.total_ongkir, 0),
+            COALESCE(r.ket_manifest, '')
+        FROM data_resi r
+        LEFT JOIN manifest m
+          ON m.id_manifest = r.no_manifest
+         AND m.kode_cabang = r.kode_cabang
+        WHERE r.kode_cabang = ?
+          AND r.no_manifest IS NOT NULL
+          AND TRIM(r.no_manifest) <> ''
+          AND SUBSTR(
+                COALESCE(NULLIF(r.tanggal_keluar, ''), NULLIF(m.tanggal, '')),
+                1, 4
+              ) = ?
+          AND (
+                UPPER(TRIM(r.kota_tujuan)) = ?
+                OR SUBSTR(
+                    UPPER(TRIM(r.kota_tujuan)),
+                    1,
+                    LENGTH(?) + 3
+                   ) = ? || ' - '
+              )
+        ORDER BY r.no_manifest DESC, r.tanggal_masuk ASC, r.no_resi ASC
+        """,
+        (kode_cabang, tahun, provinsi, provinsi, provinsi),
+    )
+
 def _normalisasi_payload_manifest(truk_payload):
     nopol = str(truk_payload.get("no_polisi", "")).strip().upper()
     sopir = str(truk_payload.get("nama_sopir", "")).strip().upper()

@@ -1,3 +1,4 @@
+# services/export/dialog.py
 """Dialog bersama dan dialog opsi khusus masing-masing jenis ekspor."""
 
 from __future__ import annotations
@@ -118,6 +119,130 @@ class ManifestPenagihanExportDialog:
             "Simpan Rekap Tahunan Manifest Penagihan",
             f"Manifest Penagihan - {int(tahun)}.xlsx",
         )
+
+
+class ManifestExportDialog(QDialog):
+    """Dialog pemilihan tahun dan provinsi untuk ekspor Manifest Pengiriman."""
+
+    SEMUA_PROVINSI = "SEMUA PROVINSI"
+
+    def __init__(self, years_by_province, *, current_province="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Ekspor Manifest Pengiriman")
+        self.setMinimumWidth(460)
+
+        self._years_by_province = {
+            str(year).strip(): sorted(
+                {
+                    str(province).strip().upper()
+                    for province in (provinces or ())
+                    if str(province or "").strip()
+                }
+            )
+            for year, provinces in (years_by_province or {}).items()
+        }
+        self._years = sorted(
+            (year for year, provinces in self._years_by_province.items() if provinces),
+            reverse=True,
+        )
+
+        self.cb_tahun = QComboBox(self)
+        self.cb_tahun.addItems(self._years)
+        if self._years:
+            from PySide6.QtCore import QDate
+            current_year = str(QDate.currentDate().year())
+            index = self.cb_tahun.findText(current_year, Qt.MatchFlag.MatchFixedString)
+            self.cb_tahun.setCurrentIndex(index if index >= 0 else 0)
+
+        self.cb_provinsi = QComboBox(self)
+        self.cb_tahun.currentTextChanged.connect(self._perbarui_provinsi)
+        self._perbarui_provinsi(self.cb_tahun.currentText())
+        current = str(current_province or "").strip().upper()
+        index = self.cb_provinsi.findText(current, Qt.MatchFlag.MatchFixedString)
+        if index >= 0:
+            self.cb_provinsi.setCurrentIndex(index)
+
+        self.edit_folder = QLineEdit(self)
+        folder = os.path.join(os.path.expanduser("~"), "Documents")
+        if not os.path.isdir(folder):
+            folder = os.path.expanduser("~")
+        self.edit_folder.setText(folder)
+        self.edit_folder.setReadOnly(True)
+
+        btn_browse = QPushButton("Pilih...", self)
+        btn_browse.clicked.connect(self._pilih_folder)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self.edit_folder, 1)
+        folder_row.addWidget(btn_browse)
+
+        form = QFormLayout()
+        form.addRow("Tahun Manifest", self.cb_tahun)
+        form.addRow("Wilayah provinsi", self.cb_provinsi)
+        form.addRow("Folder penyimpanan", folder_row)
+
+        note = QLabel(
+            "Satu workbook dibuat untuk setiap provinsi. Setiap sheet berisi satu "
+            "nomor Manifest; sheet pertama dimulai dari nomor urut terbaru.",
+            self,
+        )
+        note.setWordWrap(True)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Ekspor")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Batal")
+        buttons.accepted.connect(self._validasi_dan_terima)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(note)
+        layout.addWidget(buttons)
+
+    def _perbarui_provinsi(self, tahun):
+        provinces = self._years_by_province.get(str(tahun or "").strip(), [])
+        previous = self.cb_provinsi.currentText() if hasattr(self, "cb_provinsi") else ""
+        self.cb_provinsi.blockSignals(True)
+        self.cb_provinsi.clear()
+        self.cb_provinsi.addItem(self.SEMUA_PROVINSI)
+        self.cb_provinsi.addItems(provinces)
+        index = self.cb_provinsi.findText(previous, Qt.MatchFlag.MatchFixedString)
+        if index >= 0:
+            self.cb_provinsi.setCurrentIndex(index)
+        else:
+            self.cb_provinsi.setCurrentIndex(0)
+        self.cb_provinsi.blockSignals(False)
+
+    def _pilih_folder(self):
+        folder = ExportDialogs.pilih_folder(
+            self, "Pilih Folder Hasil Ekspor Manifest", self.edit_folder.text()
+        )
+        if folder:
+            self.edit_folder.setText(folder)
+
+    def _validasi_dan_terima(self):
+        if not self.cb_tahun.currentText().strip():
+            QMessageBox.warning(self, "Ekspor Manifest", "Tidak ada tahun Manifest untuk diekspor.")
+            return
+        if not self.cb_provinsi.currentText().strip():
+            QMessageBox.warning(self, "Ekspor Manifest", "Pilih wilayah provinsi.")
+            return
+        folder = self.edit_folder.text().strip()
+        if not folder or not os.path.isdir(folder):
+            QMessageBox.warning(
+                self, "Ekspor Manifest", "Folder penyimpanan tidak ditemukan. Pilih folder lain."
+            )
+            return
+        self.accept()
+
+    def get_options(self):
+        return {
+            "tahun": int(self.cb_tahun.currentText()),
+            "provinsi": self.cb_provinsi.currentText().strip().upper(),
+            "direktori": self.edit_folder.text().strip(),
+        }
 
 
 class ResiExportDialog(QDialog):

@@ -1,4 +1,5 @@
 #tabs/tab_manifest.py
+import os
 import re
 from PySide6.QtCore import (
     QAbstractTableModel,
@@ -9,6 +10,7 @@ from PySide6.QtCore import (
     QStringListModel,
     QTimer,
     Qt,
+    Slot,
 )
 from PySide6.QtGui import QBrush, QPalette
 from PySide6.QtWidgets import (
@@ -42,6 +44,10 @@ from delegates.status_delegate import (
 )
 
 import services.database_service as db_service
+from services.export.dialogs import ExportDialogs, ManifestExportDialog
+from services.export.manager import ExportManager
+from services.export.worker import ExportWorker
+from services.export.exporters.manifest import ManifestExporter
 from utils.number_preview_worker import NumberPreviewWorker
 from utils.input_style_helper import (
     atur_tinggi_input,
@@ -636,6 +642,7 @@ class TabManifest(QWidget):
         )
 
         self._kapal_master_by_key = {}
+        self._export_manager = ExportManager(self)
 
         self._ALIGNMENT_RESI_MANIFEST = tuple(
             (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -1065,6 +1072,8 @@ class TabManifest(QWidget):
         self.lbl_history_title = QLabel("Histori Manifest")
         header.addWidget(self.lbl_history_title)
         header.addStretch(1)
+        # Akses ekspor Manifest dipusatkan pada menu aplikasi (tombol tiga titik).
+        self._export_manager.set_button(None)
         layout.addLayout(header)
 
         # Filter tahun dan pencarian tetap satu baris; logika filternya tidak berubah.
@@ -1741,6 +1750,152 @@ class TabManifest(QWidget):
         finally:
             self.list_histori.setUpdatesEnabled(True)
             self.list_histori.viewport().update()
+
+    def ekspor_manifest_excel(self):
+        """Ekspor Manifest berdasarkan tahun dan provinsi pada cabang aktif."""
+        if self._export_manager.is_running:
+            QMessageBox.information(
+                self, "Ekspor Manifest", "Ekspor Manifest sedang berjalan."
+            )
+            return
+
+        kode_cabang = self._kode_cabang_aktif()
+        try:
+            option_rows = db_service.ambil_opsi_ekspor_manifest(kode_cabang) or []
+            years_by_province = {}
+            for row in option_rows:
+                if not row or len(row) < 2:
+                    continue
+                year = str(row[0] or "").strip()
+                province = str(row[1] or "").strip().upper()
+                if year.isdigit() and province:
+                    years_by_province.setdefault(year, set()).add(province)
+            years_by_province = {
+                year: sorted(provinces)
+                for year, provinces in years_by_province.items()
+                if provinces
+            }
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Ekspor Manifest",
+                f"Gagal memuat daftar tahun dan provinsi Manifest:\n{exc}",
+            )
+            return
+
+        if not years_by_province:
+            QMessageBox.information(
+                self,
+                "Ekspor Manifest",
+                "Belum ada data Manifest pada cabang aktif yang dapat diekspor.",
+            )
+            return
+
+        current_province = str(
+            self.cb_filter_wilayah.currentText() or ""
+        ).strip().upper()
+        dialog = ManifestExportDialog(
+            years_by_province,
+            current_province=current_province,
+            parent=self,
+        )
+        if not dialog.exec():
+            return
+
+        options = dialog.get_options()
+        tahun = options["tahun"]
+        pilihan_provinsi = options["provinsi"]
+        direktori = options["direktori"]
+        available_provinces = years_by_province.get(str(tahun), [])
+        if pilihan_provinsi == ManifestExportDialog.SEMUA_PROVINSI:
+            provinsi_list = list(available_provinces)
+        else:
+            provinsi_list = [pilihan_provinsi] if pilihan_provinsi in available_provinces else []
+
+        if not provinsi_list:
+            QMessageBox.information(
+                self,
+                "Ekspor Manifest",
+                "Tidak ada Manifest pada provinsi dan tahun yang dipilih.",
+            )
+            return
+
+        file_targets = [
+            ManifestExporter.path_output(direktori, provinsi, tahun)
+            for provinsi in provinsi_list
+        ]
+        if not ExportDialogs.konfirmasi_timpa(
+            self,
+            file_targets,
+            title="Timpa File Ekspor Manifest?",
+        ):
+            return
+
+        try:
+            exporter = ManifestExporter(
+                kode_cabang,
+                tahun,
+                provinsi_list,
+                direktori,
+                db_service=db_service,
+                nama_perusahaan=DATA_CLIENT.get("nama_perusahaan", "EKSPEDISI"),
+            )
+            worker = ExportWorker(exporter.export)
+            started = self._export_manager.start(
+                worker,
+                title="Ekspor Manifest Pengiriman",
+                initial_message="Menyiapkan workbook Manifest...",
+                maximum=len(provinsi_list),
+                cancellable=False,
+                on_success=self._ekspor_manifest_selesai,
+                on_error=self._ekspor_manifest_gagal,
+            )
+            if not started:
+                QMessageBox.information(
+                    self, "Ekspor Manifest", "Ekspor Manifest sedang berjalan."
+                )
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Ekspor Manifest",
+                f"Gagal menyiapkan ekspor Manifest:\n{exc}",
+            )
+
+    @Slot(object)
+    def _ekspor_manifest_selesai(self, result):
+        result = dict(result or {})
+        files = list(result.get("files") or [])
+        skipped = list(result.get("skipped") or [])
+        cancelled = bool(result.get("cancelled"))
+        if not files:
+            message = (
+                "Ekspor dibatalkan sebelum workbook selesai dibuat."
+                if cancelled
+                else "Tidak ada data Manifest untuk dibuat menjadi workbook."
+            )
+            if skipped:
+                message += "\nProvinsi tanpa data: " + ", ".join(skipped)
+            QMessageBox.information(self, "Ekspor Manifest", message)
+            return
+
+        daftar_file = "\n".join(os.path.basename(path) for path in files)
+        status = "Ekspor selesai." if not cancelled else "Ekspor dihentikan. File yang sudah selesai tetap disimpan."
+        if skipped:
+            status += "\nProvinsi tanpa data: " + ", ".join(skipped)
+        QMessageBox.information(
+            self,
+            "Ekspor Manifest",
+            f"{status}\n\n"
+            f"Tahun: {result.get('tahun', '')}\n"
+            f"Provinsi: {len(files)} workbook\n"
+            f"Manifest: {int(result.get('manifest') or 0):,}\n"
+            f"Resi: {int(result.get('resi') or 0):,}\n\n"
+            f"{daftar_file}",
+        )
+
+    @Slot(str)
+    def _ekspor_manifest_gagal(self, message):
+        QMessageBox.critical(self, "Ekspor Manifest Gagal", str(message or "Ekspor gagal."))
 
     def _sinkronkan_font_item_histori(self, is_dark):
         """Menyamakan font tanggal histori setelah tema atau zoom berubah."""
