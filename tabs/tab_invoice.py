@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
 
 from copy import deepcopy
@@ -40,6 +41,10 @@ from PySide6.QtWidgets import (
 from config import CURRENT_SESSION, muat_pengaturan_sistem
 import services.database_service as db_service
 import services.numbering_service as numbering_service
+from services.export.dialogs import ExportDialogs, InvoiceExportDialog
+from services.export.manager import ExportManager
+from services.export.worker import ExportWorker
+from services.export.exporters.invoice import InvoiceExporter
 
 from themes.modules.invoice import get_invoice_dialog_styles, get_invoice_styles
 from utils.input_style_helper import atur_tinggi_input, terapkan_style_input_global
@@ -1372,6 +1377,7 @@ class TabInvoice(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._export_manager = ExportManager(self)
         self.no_invoice_aktif = None
         self._preview_no_invoice_generation = 0
         self._timer_preview_no_invoice = QTimer(self)
@@ -5533,6 +5539,140 @@ class TabInvoice(QWidget):
             if column == self.KOL_HISTORI_NO_WORKBOOK:
                 item.setData(Qt.ItemDataRole.UserRole, workbook_id)
             tabel.setItem(row, column, item)
+
+    def mulai_ekspor_invoice(self):
+        """Buka opsi ekspor arsip Invoice dari menu aplikasi."""
+        if self._export_manager.is_running:
+            QMessageBox.information(
+                self, "Ekspor Invoice", "Ekspor Invoice sedang berjalan."
+            )
+            return
+
+        try:
+            customers = InvoiceExporter.ambil_daftar_customer(db_service)
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "Ekspor Invoice",
+                f"Gagal memuat daftar customer Invoice dari database:\n{error}",
+            )
+            return
+
+        if not customers:
+            QMessageBox.information(
+                self,
+                "Ekspor Invoice",
+                "Belum ada Invoice tersimpan yang dapat diekspor.",
+            )
+            return
+
+        default_documents = os.path.join(os.path.expanduser("~"), "Documents")
+        dialog = InvoiceExportDialog(
+            customers,
+            default_directory=default_documents,
+            parent=self,
+        )
+        if not dialog.exec():
+            return
+
+        options = dialog.get_options()
+        selected_customer = options["customer"]
+        directory = options["direktori"]
+        if selected_customer == InvoiceExportDialog.SEMUA_CUSTOMER:
+            export_customers = list(customers)
+        else:
+            selected_customer = str(selected_customer or "").strip().upper()
+            export_customers = [selected_customer] if selected_customer in customers else []
+
+        if not export_customers:
+            QMessageBox.information(
+                self,
+                "Ekspor Invoice",
+                "Customer yang dipilih tidak memiliki Invoice untuk diekspor.",
+            )
+            return
+
+        file_targets = [
+            InvoiceExporter.path_output(directory, customer)
+            for customer in export_customers
+        ]
+        if not ExportDialogs.konfirmasi_timpa(
+            self,
+            file_targets,
+            title="Timpa Arsip Invoice yang Ada?",
+        ):
+            return
+
+        try:
+            exporter = InvoiceExporter(
+                db_service,
+                directory,
+                customers=export_customers,
+                template_defaults=deepcopy(self.template_configs),
+                company_info=self._muat_data_perusahaan(),
+            )
+            worker = ExportWorker(exporter.export)
+            self._export_manager.start(
+                worker,
+                title="Ekspor Arsip Invoice",
+                initial_message="Menyiapkan arsip Invoice...",
+                maximum=0,
+                cancellable=True,
+                on_success=self._ekspor_invoice_selesai,
+                on_error=self._ekspor_invoice_gagal,
+            )
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "Ekspor Invoice",
+                f"Gagal menyiapkan ekspor Invoice:\n{error}",
+            )
+
+    def _ekspor_invoice_selesai(self, result):
+        result = dict(result or {})
+        files = list(result.get("files") or [])
+        skipped = list(result.get("skipped_customers") or [])
+        invoices = int(result.get("invoices") or 0)
+        cancelled = bool(result.get("cancelled"))
+
+        if not files:
+            message = (
+                "Ekspor dibatalkan sebelum workbook selesai dibuat."
+                if cancelled
+                else "Tidak ada Invoice tersimpan untuk customer yang dipilih."
+            )
+            if skipped:
+                message += "\nCustomer tanpa Invoice: " + ", ".join(skipped)
+            QMessageBox.information(self, "Ekspor Arsip Invoice", message)
+            return
+
+        status = (
+            "Ekspor berhasil."
+            if not cancelled
+            else "Ekspor dihentikan. Workbook yang sudah selesai tetap disimpan."
+        )
+        file_names = [os.path.basename(path) for path in files]
+        if len(file_names) > 20:
+            daftar_file = "\n".join(file_names[:20])
+            daftar_file += f"\n...dan {len(file_names) - 20} workbook lainnya."
+        else:
+            daftar_file = "\n".join(file_names)
+        message = (
+            f"{status}\n\n"
+            f"Total customer/workbook: {len(files)}\n"
+            f"Total Invoice: {invoices:,}\n\n"
+            f"{daftar_file}"
+        )
+        if skipped:
+            message += "\n\nCustomer tanpa Invoice: " + ", ".join(skipped)
+        QMessageBox.information(self, "Ekspor Arsip Invoice", message)
+
+    def _ekspor_invoice_gagal(self, message):
+        QMessageBox.critical(
+            self,
+            "Ekspor Invoice Gagal",
+            str(message or "Ekspor Invoice tidak dapat diselesaikan."),
+        )
 
     @db_service.profile_performance("Invoice.load_history", threshold=0.05)
     def load_histori_invoice(self):

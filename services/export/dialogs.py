@@ -361,3 +361,88 @@ class ResiExportDialog(QDialog):
             "tahun": int(self.cb_tahun.currentText()),
             "direktori": self.edit_folder.text().strip(),
         }
+
+
+class InvoiceExportDialog(QDialog):
+    """Dialog pemilihan customer atau ekspor seluruh arsip Invoice."""
+
+    SEMUA_CUSTOMER = "__SEMUA_CUSTOMER__"
+
+    def __init__(self, customers, *, default_directory=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Ekspor Arsip Invoice")
+        self.setMinimumWidth(460)
+
+        self.cb_customer = QComboBox(self)
+        self.cb_customer.addItem("Pilih customer...", "")
+        for customer in sorted(
+            {str(item or "").strip().upper() for item in (customers or ()) if str(item or "").strip()}
+        ):
+            self.cb_customer.addItem(customer, customer)
+        self.cb_customer.addItem("SEMUA CUSTOMER", self.SEMUA_CUSTOMER)
+
+        self.edit_folder = QLineEdit(self)
+        folder = str(default_directory or "")
+        if not folder or not os.path.isdir(folder):
+            folder = os.path.join(os.path.expanduser("~"), "Documents")
+        if not os.path.isdir(folder):
+            folder = os.path.expanduser("~")
+        self.edit_folder.setText(folder)
+        self.edit_folder.setReadOnly(True)
+
+        btn_browse = QPushButton("Pilih...", self)
+        btn_browse.clicked.connect(self._pilih_folder)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self.edit_folder, 1)
+        folder_row.addWidget(btn_browse)
+
+        form = QFormLayout()
+        form.addRow("Customer", self.cb_customer)
+        form.addRow("Folder penyimpanan", folder_row)
+
+        note = QLabel(
+            "Setiap customer menghasilkan satu workbook. Setiap sheet berisi satu "
+            "nomor Invoice, dengan Invoice terbaru berada di posisi paling depan.",
+            self,
+        )
+        note.setWordWrap(True)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Ekspor")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Batal")
+        buttons.accepted.connect(self._validasi_dan_terima)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(note)
+        layout.addWidget(buttons)
+
+    def _pilih_folder(self):
+        folder = ExportDialogs.pilih_folder(
+            self, "Pilih Folder Hasil Ekspor Invoice", self.edit_folder.text()
+        )
+        if folder:
+            self.edit_folder.setText(folder)
+
+    def _validasi_dan_terima(self):
+        if self.cb_customer.currentData() in (None, ""):
+            QMessageBox.warning(self, "Ekspor Invoice", "Pilih satu customer atau SEMUA CUSTOMER.")
+            self.cb_customer.setFocus()
+            return
+        folder = self.edit_folder.text().strip()
+        if not folder or not os.path.isdir(folder):
+            QMessageBox.warning(
+                self, "Ekspor Invoice", "Folder penyimpanan tidak ditemukan. Pilih folder lain."
+            )
+            return
+        self.accept()
+
+    def get_options(self):
+        return {
+            "customer": self.cb_customer.currentData(),
+            "direktori": self.edit_folder.text().strip(),
+        }

@@ -52,17 +52,16 @@ from PySide6.QtWidgets import (
 
 from config import CURRENT_SESSION
 import services.database_service as db_service
-from services.resi_export_service import (
+from services.export.dialogs import ExportDialogs, ResiExportDialog
+from services.export.manager import ExportManager
+from services.export.worker import ExportWorker
+from services.export.exporters.resi import (
+    ResiExporter,
     ambil_provinsi_tersedia as ambil_provinsi_resi_ekspor,
     ambil_tahun_tersedia as ambil_tahun_resi_ekspor,
     buat_nama_file_arsip as buat_nama_file_arsip_resi,
     buat_periode_kuartal as buat_periode_kuartal_resi,
-    ekspor_resi_kuartalan as jalankan_ekspor_resi_kuartalan,
 )
-from services.export.dialogs import ExportDialogs, ResiExportDialog
-from services.export.manager import ExportManager
-from services.export.worker import ExportWorker
-from services.export.exporters.resi import ResiExporter
 
 from themes.components.notification import FADE_NOTIFICATION_STYLE
 from themes.components.table import get_table_input_styles
@@ -971,13 +970,7 @@ class TabResi(QWidget):
         ):
             return
 
-        exporter = ResiExporter(
-            jalankan_ekspor_resi_kuartalan,
-            cabang,
-            provinsi,
-            tahun,
-            direktori,
-        )
+        exporter = ResiExporter(cabang, provinsi, tahun, direktori)
         worker = ExportWorker(exporter.export)
         self._resi_export_manager.start(
             worker,

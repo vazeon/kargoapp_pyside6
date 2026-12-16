@@ -464,13 +464,21 @@ class MainWindow(QMainWindow):
         self.menu_ekspor.setObjectName("MenuEkspor")
         self.menu_ekspor.setMinimumWidth(205)
 
+        # Urutan menu mengikuti alur modul yang ditetapkan: Resi, Buku Gudang,
+        # Manifest, Manifest Penagihan, lalu Invoice.
+        self.aksi_ekspor_resi = self.menu_ekspor.addAction("Resi")
         self.aksi_ekspor_buku_gudang = self.menu_ekspor.addAction("Buku Gudang")
         self.aksi_ekspor_manifest = self.menu_ekspor.addAction("Manifest")
         self.aksi_ekspor_manifest_penagihan = self.menu_ekspor.addAction(
             "Manifest Penagihan"
         )
-        self.aksi_ekspor_resi = self.menu_ekspor.addAction("Resi")
+        self.aksi_ekspor_invoice = self.menu_ekspor.addAction("Invoice")
 
+        self.aksi_ekspor_resi.triggered.connect(
+            lambda _checked=False: self._jalankan_ekspor_modul(
+                self.tab_resi_widget, "mulai_ekspor_resi_kuartalan", "Resi"
+            )
+        )
         self.aksi_ekspor_buku_gudang.triggered.connect(
             lambda _checked=False: self._jalankan_ekspor_modul(
                 self.tab_buku_gudang, "ekspor_excel_tahunan", "Buku Gudang"
@@ -486,9 +494,9 @@ class MainWindow(QMainWindow):
                 self.tab_manifest_penagihan, "ekspor_excel", "Manifest Penagihan"
             )
         )
-        self.aksi_ekspor_resi.triggered.connect(
+        self.aksi_ekspor_invoice.triggered.connect(
             lambda _checked=False: self._jalankan_ekspor_modul(
-                self.tab_resi_widget, "mulai_ekspor_resi_kuartalan", "Resi"
+                self.tab_invoice, "mulai_ekspor_invoice", "Invoice"
             )
         )
 
@@ -541,6 +549,7 @@ class MainWindow(QMainWindow):
     def _perbarui_status_menu_ekspor(self):
         """Nonaktifkan pilihan modul yang sedang menjalankan ekspor."""
         daftar = (
+            (self.aksi_ekspor_resi, self.tab_resi_widget, "_resi_export_manager"),
             (self.aksi_ekspor_buku_gudang, self.tab_buku_gudang, "_export_manager"),
             (self.aksi_ekspor_manifest, self.tab_manifest, "_export_manager"),
             (
@@ -548,7 +557,7 @@ class MainWindow(QMainWindow):
                 self.tab_manifest_penagihan,
                 "_export_manager",
             ),
-            (self.aksi_ekspor_resi, self.tab_resi_widget, "_resi_export_manager"),
+            (self.aksi_ekspor_invoice, self.tab_invoice, "_export_manager"),
         )
         for action, page, manager_name in daftar:
             widget = self._konten_tab(page, muat=False)
