@@ -37,6 +37,7 @@ from utils.ui_metrics import (
     dapatkan_ui_scale,
 )
 from utils.ui_scaler import ResponsiveUIScaler
+from utils.tooltip_helper import apply_tooltip_style, set_tooltip
 
 from config import (
     DATA_CLIENT,
@@ -320,6 +321,7 @@ class MainWindow(QMainWindow):
             ThemeManager.apply_theme(app, is_dark, scale)
 
         app.setPalette(get_theme_palette(self.current_theme == self.THEME_DARK))
+        apply_tooltip_style(self.current_theme == self.THEME_DARK)
 
     def _saat_ui_scale_berubah(self, scale):
         """Sinkronkan stylesheet/theme saat window berpindah screen/density."""
@@ -413,7 +415,7 @@ class MainWindow(QMainWindow):
         self.cmb_cabang_aktif.setObjectName("BranchSelector")
         self.cmb_cabang_aktif.setMinimumWidth(100)
         self.cmb_cabang_aktif.setFixedHeight(max(24, TOP_RIGHT_CONTROL_HEIGHT - 2))
-        self.cmb_cabang_aktif.setToolTip("Ganti cabang operasional tanpa logout")
+        set_tooltip(self.cmb_cabang_aktif, "Ganti cabang operasional tanpa logout")
         self.cmb_cabang_aktif.currentIndexChanged.connect(self._ganti_cabang_aktif)
 
         self.btn_setting = self._buat_tombol_top_right(
@@ -422,7 +424,7 @@ class MainWindow(QMainWindow):
             size=(34, 34),
         )
         self.btn_setting.setObjectName("AppMenuButton")
-        self.btn_setting.setToolTip("Menu aplikasi")
+        set_tooltip(self.btn_setting, "Menu aplikasi")
         self.btn_setting.setAccessibleName("Menu aplikasi")
         # Aturan visual dipusatkan di themes/base.py; area klik dibuat ringkas.
         self.btn_setting.setFlat(True)
@@ -438,7 +440,7 @@ class MainWindow(QMainWindow):
         self.btn_refresh_data.setObjectName("AppTopRightIconButton")
         self.btn_refresh_data.setFlat(True)
         self.btn_refresh_data.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh_data.setToolTip("Perbarui data terbaru dari database")
+        set_tooltip(self.btn_refresh_data, "Perbarui data terbaru dari database")
 
         layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
@@ -500,6 +502,16 @@ class MainWindow(QMainWindow):
             )
         )
 
+        self.menu_impor = self.menu_aplikasi.addMenu("Impor Data")
+        self.menu_impor.setObjectName("MenuImpor")
+        self.menu_impor.setMinimumWidth(205)
+        self.aksi_impor_resi = self.menu_impor.addAction("Resi")
+        self.aksi_impor_resi.triggered.connect(
+            lambda _checked=False: self._jalankan_import_modul(
+                self.tab_resi_widget, "mulai_import_data_resi_excel", "Resi"
+            )
+        )
+
         self.menu_aplikasi.addSeparator()
 
         self.menu_tema = self.menu_aplikasi.addMenu("Tema")
@@ -547,7 +559,7 @@ class MainWindow(QMainWindow):
         menu.popup(tombol.mapToGlobal(tombol.rect().bottomLeft()))
 
     def _perbarui_status_menu_ekspor(self):
-        """Nonaktifkan pilihan modul yang sedang menjalankan ekspor."""
+        """Nonaktifkan aksi ekspor/impor saat proses modul masih berjalan."""
         daftar = (
             (self.aksi_ekspor_resi, self.tab_resi_widget, "_resi_export_manager"),
             (self.aksi_ekspor_buku_gudang, self.tab_buku_gudang, "_export_manager"),
@@ -563,10 +575,30 @@ class MainWindow(QMainWindow):
             widget = self._konten_tab(page, muat=False)
             manager = getattr(widget, manager_name, None) if widget is not None else None
             sedang_berjalan = bool(getattr(manager, "is_running", False))
+            if page is self.tab_resi_widget and widget is not None:
+                import_manager = getattr(widget, "_resi_import_manager", None)
+                sedang_berjalan = sedang_berjalan or bool(
+                    getattr(import_manager, "is_running", False)
+                )
             action.setEnabled(not sedang_berjalan)
-            action.setToolTip(
-                "Ekspor modul ini sedang berjalan." if sedang_berjalan else ""
+            set_tooltip(
+                action,
+                "Proses Resi sedang berjalan." if sedang_berjalan and page is self.tab_resi_widget else
+                "Ekspor modul ini sedang berjalan." if sedang_berjalan else "",
             )
+
+        halaman_resi = self._konten_tab(self.tab_resi_widget, muat=False)
+        manager_ekspor = getattr(halaman_resi, "_resi_export_manager", None) if halaman_resi is not None else None
+        manager_impor = getattr(halaman_resi, "_resi_import_manager", None) if halaman_resi is not None else None
+        impor_berjalan = bool(
+            getattr(manager_impor, "is_running", False)
+            or getattr(manager_ekspor, "is_running", False)
+        )
+        self.aksi_impor_resi.setEnabled(not impor_berjalan)
+        set_tooltip(
+            self.aksi_impor_resi,
+            "Proses Resi sedang berjalan." if impor_berjalan else "",
+        )
 
     def _jalankan_ekspor_modul(self, halaman, nama_method, label):
         """Aktifkan modul tujuan lalu panggil dialog ekspor yang sudah tersedia."""
@@ -609,6 +641,42 @@ class MainWindow(QMainWindow):
                 self,
                 f"Ekspor {label}",
                 f"Tidak dapat membuka proses ekspor {label}:\n{error}",
+            )
+
+    def _jalankan_import_modul(self, halaman, nama_method, label):
+        """Aktifkan modul tujuan lalu buka alur import modul terkait."""
+        try:
+            widget = self._konten_tab(halaman, muat=False)
+            if widget is None:
+                widget = self._konten_tab(halaman, muat=True)
+            if widget is None:
+                QMessageBox.warning(
+                    self, "Impor Data", f"Modul {label} belum siap untuk diimpor."
+                )
+                return
+
+            if isinstance(halaman, _LazyTabPage):
+                if not halaman._scrolling_configured:
+                    self._konfigurasi_scrolling_widget(widget)
+                    halaman._scrolling_configured = True
+                self._terapkan_tema_lokal(widget)
+                self._terapkan_mode_akses_widget(widget)
+
+            fungsi_import = getattr(widget, nama_method, None)
+            if not callable(fungsi_import):
+                QMessageBox.warning(
+                    self,
+                    "Impor Data",
+                    f"Fungsi import untuk modul {label} belum tersedia.",
+                )
+                return
+            fungsi_import()
+        except Exception as error:
+            traceback.print_exc()
+            QMessageBox.critical(
+                self,
+                f"Impor {label} Gagal",
+                f"Tidak dapat membuka proses import {label}:\n{error}",
             )
 
     def buka_dialog_tentang(self):
@@ -1465,7 +1533,7 @@ class MainWindow(QMainWindow):
         # Status akses tidak ditampilkan di header. Mode FULL/VIEW ONLY
         # tetap dipakai secara internal untuk mengunci/membuka operasi tulis.
         self.lbl_info_cabang.clear()
-        self.lbl_info_cabang.setToolTip("")
+        set_tooltip(self.lbl_info_cabang, "")
 
         role_aktif = str(CURRENT_SESSION.get('role', '')).strip().upper()
         if role_aktif in {"SUPER", "SUPER_ADMIN"}:
@@ -1474,9 +1542,9 @@ class MainWindow(QMainWindow):
             tooltip_setting = "Pengaturan Sistem (Owner - View-Only)"
         else:
             tooltip_setting = "Pengaturan Sistem (View-Only)"
-        self.btn_setting.setToolTip("Menu aplikasi")
+        set_tooltip(self.btn_setting, "Menu aplikasi")
         if hasattr(self, "aksi_pengaturan"):
-            self.aksi_pengaturan.setToolTip(tooltip_setting)
+            set_tooltip(self.aksi_pengaturan, tooltip_setting)
 
         self._cache_tema_tab.clear()
 
@@ -1654,6 +1722,9 @@ class MainWindow(QMainWindow):
                 scale,
             )
 
+        # ThemeManager dapat menerapkan ulang stylesheet shell. Pasang standar
+        # tooltip setelah stylesheet dan palette aplikasi selesai diperbarui.
+        apply_tooltip_style(is_dark)
         self._sinkronkan_aksi_tema()
 
         # Title bar adalah area native Windows, terpisah dari stylesheet Qt.

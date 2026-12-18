@@ -170,7 +170,7 @@ def ambil_data_resi_kuartal(
                 r.status_resi, r.truk, r.ket_buku_gudang,
                 r.no_manifest, r.ket_manifest, r.rincian_json,
                 r.tanggal_pembayaran_resi, r.created_by_name,
-                r.updated_by_name,
+                r.updated_by_name, r.revision,
                 d.nama_barang AS detail_nama_barang,
                 d.koli AS detail_koli,
                 d.berat AS detail_berat,
@@ -215,7 +215,7 @@ def ambil_data_resi_kuartal(
                         "jenis_pajak", "total_ongkir", "pembayaran", "status_resi",
                         "truk", "ket_buku_gudang", "no_manifest", "ket_manifest",
                         "rincian_json", "tanggal_pembayaran_resi",
-                        "created_by_name", "updated_by_name",
+                        "created_by_name", "updated_by_name", "revision",
                     )
                 }
                 current["details"] = []
@@ -226,6 +226,7 @@ def ambil_data_resi_kuartal(
                     "qty": row["detail_koli"],
                     "berat": row["detail_berat"],
                     "cbm": row["detail_cbm"],
+                    "id_detail": row["detail_id"],
                 }
                 if _detail_berisi_data(detail):
                     current["details"].append(detail)
@@ -394,7 +395,8 @@ def _buat_workbook_kuartal(records, tahun, kuartal, kode_cabang, provinsi, targe
     index["A1"].alignment = center
     index.row_dimensions[1].height = 28
     index.merge_cells("A2:M2")
-    index["A2"] = f"Cabang: {kode_cabang} · Provinsi: {provinsi} · Total Resi: {len(records)}"
+    actual_count = sum(1 for item in records if not item.get("_is_template"))
+    index["A2"] = f"Cabang: {kode_cabang} · Provinsi: {provinsi} · Total Resi: {actual_count}"
     index["A2"].font = Font(size=10, italic=True, color=text_color)
     index["A2"].alignment = left
 
@@ -412,13 +414,18 @@ def _buat_workbook_kuartal(records, tahun, kuartal, kode_cabang, provinsi, targe
     for col, width in enumerate(widths, start=1):
         index.column_dimensions[chr(64 + col)].width = width
 
-    used_names = {"index"}
+    used_names = {"index", "template_resi"}
+    index_position = 0
     for position, record in enumerate(records, start=1):
         if batalkan and batalkan():
             break
+        if record.get("_is_template"):
+            record["_sheet_name"] = "TEMPLATE_RESI"
+            continue
         nama_sheet = _buat_nama_sheet(record.get("no_resi"), used_names)
         record["_sheet_name"] = nama_sheet
-        row_no = position + 4
+        index_position += 1
+        row_no = index_position + 4
         index_values = [
             position,
             str(record.get("no_resi") or ""),
@@ -576,10 +583,17 @@ def _buat_workbook_kuartal(records, tahun, kuartal, kode_cabang, provinsi, targe
         ws.sheet_view.showGridLines = True
         ws.sheet_view.zoomScale = 85
         ws.sheet_properties.pageSetUpPr.fitToPage = True
+        # Formulir Resi menggunakan NCR 9 1/2 x 11 inci (2 rangkap).
+        # Ukuran fisik disimpan sebagai custom paper size; orientasi landscape
+        # mengikuti layout nota yang lebar.
         ws.page_setup.orientation = "landscape"
-        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.page_setup.paperSize = 256  # User-defined paper size.
+        ws.page_setup.paperWidth = "9.5in"
+        ws.page_setup.paperHeight = "11in"
         ws.page_setup.fitToWidth = 1
-        ws.page_setup.fitToHeight = 1
+        # Biarkan tinggi bertambah menjadi beberapa halaman bila detail banyak.
+        ws.page_setup.fitToHeight = 0
+        ws.print_title_rows = "12:12"
         ws.page_margins = PageMargins(left=0.22, right=0.22, top=0.28, bottom=0.28, header=0.1, footer=0.1)
         ws.print_options.gridLines = False
         ws.print_options.horizontalCentered = True
@@ -670,7 +684,7 @@ def _buat_workbook_kuartal(records, tahun, kuartal, kode_cabang, provinsi, targe
                        "O{row}:Q{row}", "R{row}:T{row}")
         for detail_index in range(body_count):
             row_no = body_start + detail_index
-            ws.row_dimensions[row_no].height = 31
+            ws.row_dimensions[row_no].height = 15  # Default Excel (15 pt), bukan 31 pt.
             detail = detail_rows[detail_index] if detail_index < len(detail_rows) else {}
             raw_qty = detail.get("qty")
             qty_value = _angka_excel(raw_qty)
@@ -761,10 +775,15 @@ def _buat_workbook_kuartal(records, tahun, kuartal, kode_cabang, provinsi, targe
                          font=rekening_font, alignment=left_top_wrap)
 
         ws.print_area = f"A1:T{signature_end}"
+        if record.get("_is_template"):
+            ws.sheet_state = "hidden"
 
     if batalkan and batalkan():
         workbook.close()
         return False
+
+    from services.data_exchange.resi import tambahkan_metadata_workbook_resi
+    tambahkan_metadata_workbook_resi(workbook, records, kode_cabang)
 
     Path(target_path).parent.mkdir(parents=True, exist_ok=True)
     workbook.save(target_path)
@@ -837,6 +856,7 @@ def ekspor_resi_kuartalan(
     hasil = {
         "files": [], "total_resi": 0, "empty_quarters": [],
         "cancelled": False, "provinsi": wilayah,
+        "smart_merge_ready": True,
     }
 
     for period in periods:
@@ -854,13 +874,31 @@ def ekspor_resi_kuartalan(
             continue
 
         target = target_dir / buat_nama_file_arsip(kode_cabang, wilayah, tahun, q)
+        template_record = {
+            "_is_template": True,
+            "no_resi": "",
+            "tanggal_masuk": "",
+            "tanggal_keluar": "",
+            "pengirim": "", "hp_pengirim": "", "alamat_pengirim": "", "kota_asal": "",
+            "penerima": "", "hp_penerima": "", "alamat_penerima": "",
+            "kota_tujuan": f"{wilayah} - ",
+            "nama_barang": "", "koli": 0, "berat": 0, "cbm": 0,
+            "ongkir_per_kg": 0, "ongkir_per_cbm": 0, "subtotal_ongkir": 0,
+            "jenis_pajak": "NONPAJAK", "total_ongkir": 0, "pembayaran": "",
+            "status_resi": "DI GUDANG", "truk": "", "ket_buku_gudang": "",
+            "no_manifest": "", "ket_manifest": "", "rincian_json": "[]",
+            "created_by_name": "ADMIN", "created_by_username": "ADMIN",
+            "updated_by_name": "", "revision": 0,
+            "details": [{}, {}, {}, {}],
+        }
+        records_to_render = list(records) + [template_record]
         temp_fd, temp_path = tempfile.mkstemp(
             prefix=f".Arsip_Resi_{tahun}_Q{q}_", suffix=".tmp.xlsx", dir=str(target_dir)
         )
         os.close(temp_fd)
         try:
             sukses = _buat_workbook_kuartal(
-                records, tahun, q, kode_cabang, wilayah, temp_path,
+                records_to_render, tahun, q, kode_cabang, wilayah, temp_path,
                 lapor=lapor, batalkan=batalkan,
             )
             if not sukses or (batalkan and batalkan()):

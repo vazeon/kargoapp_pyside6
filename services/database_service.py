@@ -2490,8 +2490,406 @@ def simpan_transaksi_resi(data, *, return_final_number=False, return_status=Fals
     finally:
         _close(conn)
 
+
+def _buat_backup_db_sebelum_import_resi():
+    """Buat snapshot SQLite konsisten sebelum transaksi import Resi."""
+    db_path = str(CURRENT_SESSION.get("db_name") or "database_cargo.db").strip()
+    if not db_path or db_path == ":memory:":
+        return ""
+
+    sumber_path = os.path.abspath(os.path.expanduser(db_path))
+    if not os.path.isfile(sumber_path):
+        raise FileNotFoundError(
+            f"Database aktif tidak ditemukan untuk backup sebelum import: {sumber_path}"
+        )
+
+    folder_backup = os.path.join(os.path.dirname(sumber_path), "backup_import")
+    os.makedirs(folder_backup, exist_ok=True)
+    nama_db = os.path.splitext(os.path.basename(sumber_path))[0] or "database_cargo"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    backup_path = os.path.join(
+        folder_backup,
+        f"{nama_db}_sebelum_import_resi_{timestamp}.sqlite3",
+    )
+
+    source_conn = None
+    backup_conn = None
+    try:
+        source_conn = sqlite3.connect(sumber_path, timeout=20.0)
+        backup_conn = sqlite3.connect(backup_path, timeout=20.0)
+        source_conn.backup(backup_conn, pages=1000, sleep=0.05)
+        backup_conn.commit()
+        return backup_path
+    except Exception:
+        if backup_conn:
+            backup_conn.rollback()
+        try:
+            if os.path.exists(backup_path):
+                os.remove(backup_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        if backup_conn:
+            backup_conn.close()
+        if source_conn:
+            source_conn.close()
+
+
+def _naikkan_counter_resi_import_cursor(cursor, no_resi, data, kode_cabang):
+    """Naikkan high-water counter lokal bila nomor impor cocok dengan seri aktif.
+
+    Counter lokal disinkronkan melalui outbox yang sudah ada. Tidak ada alokasi
+    nomor baru atau panggilan RPC selama proses import.
+    """
+    nomor = str(no_resi or "").strip().upper()
+    cabang = str(kode_cabang or "").strip().upper()
+    tujuan = str(data.get("kota_tujuan") or "").strip().upper()
+    wilayah = tujuan.split(" - ", 1)[0].strip() if tujuan else ""
+    if not nomor or not cabang:
+        return False
+
+    try:
+        suffix = str(get_setting("kode_akhiran_pajak") or "-P").strip().upper()
+        nomor_dasar = nomor[:-len(suffix)] if suffix and nomor.endswith(suffix) else nomor
+        match = re.fullmatch(r"(.+)-(\d+)", nomor_dasar)
+        if not match:
+            return False
+        series = match.group(1).strip().upper()
+        sequence = int(match.group(2))
+        if not series or sequence < 1:
+            return False
+
+        # Utamakan seri yang benar-benar tercantum pada nomor Resi dan aktif
+        # untuk cabang ini. Ini lebih andal daripada menebak prefix dari teks
+        # kota tujuan, yang kadang hanya berisi nama kota tanpa provinsi.
+        counter_branch = cabang
+        counter_row = cursor.execute(
+            """
+            SELECT starting_count, padding
+            FROM numbering_counters
+            WHERE kode_cabang = ? AND document_type = 'RESI'
+              AND UPPER(series_code) = ? AND COALESCE(aktif, 0) = 1
+              AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            (counter_branch, series),
+        ).fetchone()
+        if counter_row:
+            default_start = int(counter_row[0] or 0)
+            default_padding = int(counter_row[1] or numbering_service.DEFAULT_PADDING["RESI"])
+        else:
+            counter_branch, configured_series, default_start, default_padding = (
+                numbering_service.resolve_series(cursor, "RESI", cabang, wilayah)
+            )
+            if str(configured_series or "").strip().upper() != series:
+                return False
+
+        _start, current, _padding, _active = numbering_service._ensure_counter(
+            cursor, counter_branch, "RESI", series, default_start, default_padding
+        )
+        if sequence > int(current or 0):
+            cursor.execute(
+                """
+                UPDATE numbering_counters
+                SET current_count = MAX(COALESCE(current_count, 0), ?),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE kode_cabang = ? AND document_type = 'RESI'
+                  AND series_code = ? AND COALESCE(aktif, 0) = 1
+                  AND deleted_at IS NULL
+                """,
+                (sequence, counter_branch, series),
+            )
+            return cursor.rowcount == 1
+        return True
+    except Exception:
+        logger.exception(
+            "[Import Resi] Gagal menyesuaikan counter untuk nomor %s; seluruh batch harus dibatalkan.",
+            nomor,
+        )
+        raise
+
+
+def impor_transaksi_resi_batch(
+    records,
+    kode_cabang,
+    *,
+    progress=None,
+    cancelled=None,
+):
+    """Tambahkan banyak Resi baru secara atomic melalui jalur simpan resmi.
+
+    Record yang telah ada tidak diubah. Jika satu operasi insert gagal atau
+    worker dibatalkan, seluruh batch di-rollback sehingga tidak ada import
+    setengah jalan.
+    """
+    progress = progress or (lambda *_args: None)
+    cancelled = cancelled or (lambda: False)
+    cabang = str(kode_cabang or "").strip().upper()
+    items = list(records or [])
+    if not cabang:
+        raise ValueError("Kode cabang aktif tidak tersedia.")
+    if not items:
+        return {
+            "cancelled": False,
+            "imported": 0,
+            "skipped_existing": 0,
+            "skipped_conflict": 0,
+            "backup_path": "",
+            "counter_updated": 0,
+            "counter_not_updated": 0,
+        }
+
+    _pastikan_boleh_tulis_cabang(cabang)
+    for index, data in enumerate(items, start=1):
+        if not isinstance(data, dict):
+            raise ValueError(f"Data Resi pada urutan {index} tidak valid.")
+        nomor = str(data.get("no_resi") or "").strip().upper()
+        tanggal = str(data.get("tanggal_masuk") or "").strip()
+        if not nomor:
+            raise ValueError(f"Nomor Resi pada urutan {index} kosong.")
+        if not tanggal:
+            raise ValueError(f"Tanggal masuk Resi {nomor} kosong.")
+
+    # Pemeriksaan awal menghindari backup penuh bila semua nomor ternyata
+    # sudah ada. Pemeriksaan yang sama tetap diulang di dalam write-lock.
+    kandidat_baru = 0
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        nomor_diproses = set()
+        for data in items:
+            nomor = str(data.get("no_resi") or "").strip().upper()
+            if nomor in nomor_diproses:
+                continue
+            nomor_diproses.add(nomor)
+            existing = cursor.execute(
+                "SELECT kode_cabang FROM data_resi WHERE UPPER(TRIM(no_resi)) = ? LIMIT 1",
+                (nomor,),
+            ).fetchone()
+            if existing:
+                continue
+            if _cari_varian_resi_lokal_cursor(cursor, nomor, cabang):
+                continue
+            kandidat_baru += 1
+    finally:
+        conn.close()
+
+    if cancelled():
+        return {
+            "cancelled": True,
+            "imported": 0,
+            "skipped_existing": 0,
+            "skipped_conflict": 0,
+            "backup_path": "",
+            "counter_updated": 0,
+            "counter_not_updated": 0,
+        }
+
+    backup_path = _buat_backup_db_sebelum_import_resi() if kandidat_baru else ""
+
+    conn = None
+    imported = 0
+    skipped_existing = 0
+    skipped_conflict = 0
+    counter_updated = 0
+    counter_not_updated = 0
+    nomor_diproses = set()
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        total = len(items)
+        for index, source_data in enumerate(items, start=1):
+            if cancelled():
+                conn.rollback()
+                return {
+                    "cancelled": True,
+                    "imported": 0,
+                    "skipped_existing": skipped_existing,
+                    "skipped_conflict": skipped_conflict,
+                    "backup_path": backup_path,
+                    "counter_updated": 0,
+                    "counter_not_updated": 0,
+                }
+
+            data = dict(source_data)
+            nomor = str(data.get("no_resi") or "").strip().upper()
+            if nomor in nomor_diproses:
+                skipped_existing += 1
+                continue
+            nomor_diproses.add(nomor)
+
+            existing = cursor.execute(
+                "SELECT kode_cabang FROM data_resi WHERE UPPER(TRIM(no_resi)) = ? LIMIT 1",
+                (nomor,),
+            ).fetchone()
+            if existing:
+                existing_branch = str(existing[0] or "").strip().upper()
+                if existing_branch == cabang:
+                    skipped_existing += 1
+                else:
+                    skipped_conflict += 1
+                continue
+
+            variants = _cari_varian_resi_lokal_cursor(cursor, nomor, cabang)
+            if variants:
+                skipped_conflict += 1
+                continue
+
+            data["kode_cabang"] = cabang
+            data["no_resi"] = nomor
+            data["jenis_pajak"] = (
+                str(data.get("jenis_pajak") or "NONPAJAK").strip().upper()
+                or "NONPAJAK"
+            )
+            data["pembayaran"] = normalisasi_metode_pembayaran(
+                data.get("pembayaran"), default=""
+            )
+            data["rincian"] = list(data.get("rincian") or [])
+            data["rincian_json"] = json.dumps(
+                data["rincian"], ensure_ascii=False
+            )
+
+            _insert_resi_baru(cursor, data, nomor, cabang)
+            _ganti_rincian_resi(cursor, nomor, data)
+            _sinkronkan_ringkasan_resi_dari_detail(cursor, nomor, cabang)
+            _upsert_buku_gudang_resi(cursor, data, nomor, cabang)
+            _upsert_master_pengirim_resi(cursor, data, cabang)
+            _upsert_master_penerima_resi(cursor, data, cabang)
+
+            if _naikkan_counter_resi_import_cursor(cursor, nomor, data, cabang):
+                counter_updated += 1
+            else:
+                counter_not_updated += 1
+            imported += 1
+            progress(index, total, f"Mengimpor Resi {index}/{total}: {nomor}")
+
+        if cancelled():
+            conn.rollback()
+            return {
+                "cancelled": True,
+                "imported": 0,
+                "skipped_existing": skipped_existing,
+                "skipped_conflict": skipped_conflict,
+                "backup_path": backup_path,
+                "counter_updated": 0,
+                "counter_not_updated": 0,
+            }
+
+        conn.commit()
+        return {
+            "cancelled": False,
+            "imported": imported,
+            "skipped_existing": skipped_existing,
+            "skipped_conflict": skipped_conflict,
+            "backup_path": backup_path,
+            "counter_updated": counter_updated,
+            "counter_not_updated": counter_not_updated,
+        }
+    except Exception:
+        _rollback(conn)
+        raise
+    finally:
+        _close(conn)
+
+def _terapkan_operasi_detail_resi_cursor(cursor, no_resi, operations):
+    """Terapkan perubahan detail terpilih dengan mempertahankan ID_DETAIL lama."""
+    nomor = str(no_resi or "").strip().upper()
+    operations = operations or {}
+    updater = _audit_actor_values()
+    creator = _audit_actor_values()
+
+    for entry in operations.get("update") or []:
+        detail_id = int(entry.get("id_detail") or 0)
+        item = dict(entry.get("item") or {})
+        if detail_id < 1 or not str(item.get("nama") or "").strip():
+            raise ValueError(f"Perubahan detail Resi {nomor} tidak valid.")
+        cursor.execute(
+            """
+            UPDATE data_resi_detail
+            SET nama_barang = ?, koli = ?, berat = ?, cbm = ?,
+                sync_id = COALESCE(NULLIF(sync_id, ''), ?),
+                updated_by_user_id = ?, updated_by_username = ?, updated_by_name = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id_detail = ? AND no_resi = ? AND deleted_at IS NULL
+            """,
+            (
+                str(item.get("nama") or "").strip().upper(),
+                str(item.get("qty") or "").strip(),
+                float(item.get("berat") or 0),
+                float(item.get("cbm") or 0),
+                str(uuid.uuid4()), *updater, detail_id, nomor,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise KesalahanTransaksiResi(
+                KODE_RESI_KONFLIK,
+                f"Detail {detail_id} pada Resi {nomor} berubah atau tidak lagi aktif. Preview ulang sebelum import.",
+            )
+
+    for detail_id_raw in operations.get("delete") or []:
+        detail_id = int(detail_id_raw or 0)
+        if detail_id < 1:
+            raise ValueError(f"ID_DETAIL untuk penghapusan Resi {nomor} tidak valid.")
+        cursor.execute(
+            """
+            UPDATE data_resi_detail
+            SET deleted_at = CURRENT_TIMESTAMP,
+                updated_by_user_id = ?, updated_by_username = ?, updated_by_name = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id_detail = ? AND no_resi = ? AND deleted_at IS NULL
+            """,
+            (*updater, detail_id, nomor),
+        )
+        if cursor.rowcount != 1:
+            raise KesalahanTransaksiResi(
+                KODE_RESI_KONFLIK,
+                f"Detail {detail_id} pada Resi {nomor} sudah berubah atau dihapus. Preview ulang sebelum import.",
+            )
+
+    for item_raw in operations.get("add") or []:
+        item = dict(item_raw or {})
+        nama = str(item.get("nama") or "").strip().upper()
+        if not nama:
+            raise ValueError(f"Nama barang baru pada Resi {nomor} wajib diisi.")
+        row = cursor.execute(
+            "SELECT COALESCE(MAX(urutan), 0) FROM data_resi_detail WHERE no_resi = ?",
+            (nomor,),
+        ).fetchone()
+        urutan = int(row[0] or 0) + 1
+        cursor.execute(
+            """
+            INSERT INTO data_resi_detail (
+                no_resi, urutan, nama_barang, koli, berat, cbm, sync_id,
+                created_by_user_id, created_by_username, created_by_name,
+                updated_by_user_id, updated_by_username, updated_by_name,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """,
+            (
+                nomor, urutan, nama, str(item.get("qty") or "").strip(),
+                float(item.get("berat") or 0), float(item.get("cbm") or 0),
+                str(uuid.uuid4()), *creator, *updater,
+            ),
+        )
+
+    if operations.get("delete"):
+        active_count = cursor.execute(
+            "SELECT COUNT(*) FROM data_resi_detail WHERE no_resi = ? AND deleted_at IS NULL",
+            (nomor,),
+        ).fetchone()[0]
+        if int(active_count or 0) < 1:
+            raise ValueError(
+                f"Resi {nomor} harus memiliki minimal satu detail barang aktif. "
+                "Penghapusan seluruh detail dibatalkan."
+            )
+
+
 def _update_transaksi_resi_cursor(
-    cursor, data, no_resi_lama, no_resi_baru, kode_cabang, jenis_pajak
+    cursor, data, no_resi_lama, no_resi_baru, kode_cabang, jenis_pajak, *,
+    detail_operations=None, audit_source="TAB_RESI",
 ):
     """Jalankan isi transaksi edit Resi memakai cursor aktif."""
     row_lama = cursor.execute(
@@ -2599,7 +2997,10 @@ def _update_transaksi_resi_cursor(
             KODE_DB_ERROR, f"Resi {no_resi} tidak berhasil diperbarui."
         )
 
-    _ganti_rincian_resi(cursor, no_resi, data)
+    if detail_operations is None:
+        _ganti_rincian_resi(cursor, no_resi, data)
+    else:
+        _terapkan_operasi_detail_resi_cursor(cursor, no_resi, detail_operations)
     _sinkronkan_ringkasan_resi_dari_detail(cursor, no_resi, kode_cabang)
     # `id_gudang` adalah business key turunan dari nomor Resi aktif.
     # Jangan hanya memperbarui tanggal: bila row lokal sudah pernah masuk
@@ -2633,7 +3034,7 @@ def _update_transaksi_resi_cursor(
         kode_cabang=kode_cabang,
         no_resi_lama=no_resi_lama,
         no_resi_baru=no_resi,
-        sumber="TAB_RESI",
+        sumber=audit_source,
         snapshot_lama=snapshot_audit_lama,
         snapshot_baru=snapshot_audit_baru,
     )
@@ -2720,6 +3121,240 @@ def update_transaksi_resi(data):
         _close(conn)
 
 # ==============================================================================
+
+def impor_transaksi_resi_smart_merge_batch(
+    records_new,
+    records_update,
+    kode_cabang,
+    *,
+    progress=None,
+    cancelled=None,
+):
+    """Impor Resi baru dan update terpilih secara atomic.
+
+    Update memakai revision check dan helper edit Resi existing. Detail lama
+    diperbarui/dihapus berdasarkan ID_DETAIL agar identitas sync tidak berubah.
+    Jika database berubah setelah preview, seluruh batch dibatalkan.
+    """
+    progress = progress or (lambda *_args: None)
+    cancelled = cancelled or (lambda: False)
+    cabang = str(kode_cabang or "").strip().upper()
+    new_items = [dict(item or {}) for item in (records_new or [])]
+    update_items = [dict(item or {}) for item in (records_update or [])]
+    if not cabang:
+        raise ValueError("Kode cabang aktif tidak tersedia.")
+    if not new_items and not update_items:
+        return {
+            "cancelled": False, "imported": 0, "updated": 0,
+            "details_updated": 0, "details_added": 0, "details_deleted": 0,
+            "backup_path": "", "counter_updated": 0, "counter_not_updated": 0,
+        }
+
+    _pastikan_boleh_tulis_cabang(cabang)
+    allowed_header_fields = {
+        "tanggal_masuk", "pengirim", "hp_pengirim", "alamat_pengirim",
+        "kota_asal", "penerima", "hp_penerima", "alamat_penerima",
+        "kota_tujuan", "ongkir_per_kg", "ongkir_per_cbm",
+        "subtotal_ongkir", "total_ongkir", "pembayaran",
+    }
+    seen_numbers = set()
+    for index, data in enumerate(new_items, start=1):
+        number = str(data.get("no_resi") or "").strip().upper()
+        if not number or not str(data.get("tanggal_masuk") or "").strip():
+            raise ValueError(f"Nomor dan tanggal Resi pada data baru urutan {index} wajib diisi.")
+        if number in seen_numbers:
+            raise ValueError(f"Nomor Resi {number} muncul lebih dari sekali dalam rencana import.")
+        seen_numbers.add(number)
+        if not list(data.get("rincian") or []):
+            raise ValueError(f"Resi baru {number} wajib memiliki minimal satu detail barang.")
+
+    for index, plan in enumerate(update_items, start=1):
+        number = str(plan.get("no_resi") or "").strip().upper()
+        if not number:
+            raise ValueError(f"Nomor Resi pada rencana update urutan {index} kosong.")
+        if number in seen_numbers:
+            raise ValueError(f"Nomor Resi {number} tercantum lebih dari sekali dalam rencana import.")
+        seen_numbers.add(number)
+        try:
+            int(plan.get("expected_revision"))
+        except (TypeError, ValueError):
+            raise ValueError(f"Revision Resi {number} tidak valid.")
+        updates = dict(plan.get("header_updates") or {})
+        unexpected = set(updates).difference(allowed_header_fields)
+        if unexpected:
+            raise ValueError(
+                f"Field update tidak diizinkan pada Resi {number}: {', '.join(sorted(unexpected))}."
+            )
+        ops = plan.get("detail_ops") or {}
+        if not isinstance(ops, dict):
+            raise ValueError(f"Operasi detail Resi {number} tidak valid.")
+        for key in ("update", "add", "delete"):
+            if not isinstance(ops.get(key, []), list):
+                raise ValueError(f"Daftar operasi detail {key} pada Resi {number} tidak valid.")
+
+    if cancelled():
+        return {
+            "cancelled": True, "imported": 0, "updated": 0,
+            "details_updated": 0, "details_added": 0, "details_deleted": 0,
+            "backup_path": "", "counter_updated": 0, "counter_not_updated": 0,
+        }
+
+    backup_path = _buat_backup_db_sebelum_import_resi()
+    conn = None
+    imported = 0
+    updated = 0
+    details_updated = 0
+    details_added = 0
+    details_deleted = 0
+    counter_updated = 0
+    counter_not_updated = 0
+    total = len(new_items) + len(update_items)
+    try:
+        conn = get_db_connection()
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        sequence = 0
+        for source_data in new_items:
+            sequence += 1
+            if cancelled():
+                conn.rollback()
+                return {
+                    "cancelled": True, "imported": 0, "updated": 0,
+                    "details_updated": 0, "details_added": 0, "details_deleted": 0,
+                    "backup_path": backup_path, "counter_updated": 0,
+                    "counter_not_updated": 0,
+                }
+
+            data = dict(source_data)
+            number = str(data.get("no_resi") or "").strip().upper()
+            existing = cursor.execute(
+                "SELECT kode_cabang, deleted_at FROM data_resi WHERE UPPER(TRIM(no_resi)) = ? LIMIT 1",
+                (number,),
+            ).fetchone()
+            if existing:
+                raise KesalahanTransaksiResi(
+                    KODE_RESI_KONFLIK,
+                    f"Resi baru {number} sudah muncul di database sejak preview. Seluruh import dibatalkan; jalankan preview kembali.",
+                )
+            variants = _cari_varian_resi_lokal_cursor(cursor, number, cabang)
+            if variants:
+                raise KesalahanTransaksiResi(
+                    KODE_RESI_KONFLIK,
+                    f"Nomor dasar Resi {number} sudah dipakai varian lain: {', '.join(variants)}. Seluruh import dibatalkan.",
+                )
+
+            data["kode_cabang"] = cabang
+            data["no_resi"] = number
+            data["jenis_pajak"] = (
+                str(data.get("jenis_pajak") or "NONPAJAK").strip().upper() or "NONPAJAK"
+            )
+            data["pembayaran"] = normalisasi_metode_pembayaran(
+                data.get("pembayaran"), default=""
+            )
+            data["rincian"] = list(data.get("rincian") or [])
+            if not data["rincian"]:
+                raise ValueError(f"Resi baru {number} tidak memiliki detail barang.")
+            data["rincian_json"] = json.dumps(data["rincian"], ensure_ascii=False)
+
+            _insert_resi_baru(cursor, data, number, cabang)
+            _ganti_rincian_resi(cursor, number, data)
+            _sinkronkan_ringkasan_resi_dari_detail(cursor, number, cabang)
+            _upsert_buku_gudang_resi(cursor, data, number, cabang)
+            _upsert_master_pengirim_resi(cursor, data, cabang)
+            _upsert_master_penerima_resi(cursor, data, cabang)
+            if _naikkan_counter_resi_import_cursor(cursor, number, data, cabang):
+                counter_updated += 1
+            else:
+                counter_not_updated += 1
+            imported += 1
+            progress(sequence, total, f"Menambahkan Resi {number} ({sequence}/{total})...")
+
+        for plan in update_items:
+            sequence += 1
+            if cancelled():
+                conn.rollback()
+                return {
+                    "cancelled": True, "imported": 0, "updated": 0,
+                    "details_updated": 0, "details_added": 0, "details_deleted": 0,
+                    "backup_path": backup_path, "counter_updated": 0,
+                    "counter_not_updated": 0,
+                }
+
+            number = str(plan.get("no_resi") or "").strip().upper()
+            row = cursor.execute(
+                "SELECT * FROM data_resi WHERE UPPER(TRIM(no_resi)) = ? LIMIT 1",
+                (number,),
+            ).fetchone()
+            if row is None or str(row["kode_cabang"] or "").strip().upper() != cabang or str(row["deleted_at"] or "").strip():
+                raise KesalahanTransaksiResi(
+                    KODE_RESI_KONFLIK,
+                    f"Resi {number} tidak lagi aktif pada cabang {cabang}. Seluruh import dibatalkan; jalankan preview kembali.",
+                )
+            expected_revision = int(plan.get("expected_revision"))
+            current_revision = int(row["revision"] or 0)
+            if current_revision != expected_revision:
+                raise KesalahanTransaksiResi(
+                    KODE_RESI_KONFLIK,
+                    f"Resi {number} berubah setelah preview (revision {expected_revision} menjadi {current_revision}). Seluruh import dibatalkan; jalankan preview kembali.",
+                )
+
+            data = dict(row)
+            data.update(dict(plan.get("header_updates") or {}))
+            data["no_resi"] = number
+            data["kode_cabang"] = cabang
+            data["revision"] = expected_revision
+            data["rincian"] = _ambil_rincian_resi_cursor(cursor, number)
+            data["rincian_json"] = json.dumps(data["rincian"], ensure_ascii=False)
+            ops = plan.get("detail_ops") or {"update": [], "add": [], "delete": []}
+            jenis_pajak = str(row["jenis_pajak"] or "NONPAJAK").strip().upper()
+            _updated_number, _old_revision, error = _update_transaksi_resi_cursor(
+                cursor,
+                data,
+                number,
+                number,
+                cabang,
+                jenis_pajak,
+                detail_operations=ops,
+                audit_source="IMPORT_RESI",
+            )
+            if error is not None:
+                raise error
+
+            updated += 1
+            details_updated += len(ops.get("update") or [])
+            details_added += len(ops.get("add") or [])
+            details_deleted += len(ops.get("delete") or [])
+            progress(sequence, total, f"Memperbarui Resi {number} ({sequence}/{total})...")
+
+        if cancelled():
+            conn.rollback()
+            return {
+                "cancelled": True, "imported": 0, "updated": 0,
+                "details_updated": 0, "details_added": 0, "details_deleted": 0,
+                "backup_path": backup_path, "counter_updated": 0,
+                "counter_not_updated": 0,
+            }
+
+        conn.commit()
+        return {
+            "cancelled": False,
+            "imported": imported,
+            "updated": updated,
+            "details_updated": details_updated,
+            "details_added": details_added,
+            "details_deleted": details_deleted,
+            "backup_path": backup_path,
+            "counter_updated": counter_updated,
+            "counter_not_updated": counter_not_updated,
+        }
+    except Exception:
+        _rollback(conn)
+        raise
+    finally:
+        _close(conn)
+
 # 04. BUKU GUDANG — MONITORING RESI MASUK & KELUAR
 # ==============================================================================
 

@@ -4124,11 +4124,6 @@ def sync_generic_masters() -> Dict[str, int]:
         columns="nama_kapal,tujuan,ket_kapal,foto_kapal,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name",
         page_size=500,
     )
-    buku_gudang = _fetch_all(
-        "buku_gudang",
-        columns="id_gudang,kode_cabang,tanggal,no_resi,jenis,status_resi,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name",
-        page_size=500,
-    )
     manifest_rows = _fetch_all(
         "manifest",
         columns="id_manifest,kode_cabang,tanggal,no_polisi,nama_sopir,nama_kapal,note_manifest,status_manifest,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name",
@@ -4137,6 +4132,7 @@ def sync_generic_masters() -> Dict[str, int]:
 
     conn = _connect()
     _ensure_buku_gudang_local_schema(conn)
+    # buku_gudang ditarik satu kali bersama snapshot operasional, bukan di sini.
     counts = {"numbering": 0, "numbering_counters": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "buku_gudang": 0, "manifest": 0}
     try:
         _set_suppress(conn, True)
@@ -4145,7 +4141,6 @@ def sync_generic_masters() -> Dict[str, int]:
             "master_pengirim": pengirim,
             "truk": truk,
             "kapal": kapal,
-            "buku_gudang": buku_gudang,
             "manifest": manifest_rows,
         })
         if repaired["queued"] or repaired["conflicts"]:
@@ -4177,11 +4172,6 @@ def sync_generic_masters() -> Dict[str, int]:
             if key and _local_has_pending_or_conflict(conn, "kapal", key):
                 continue
             if _apply_remote_kapal(conn, row, force=False): counts["kapal"] += 1
-        for row in buku_gudang:
-            key = str(row.get("sync_id") or "").strip()
-            if key and _local_has_pending_or_conflict(conn, "buku_gudang", key):
-                continue
-            if _apply_remote_buku_gudang(conn, row, force=False): counts["buku_gudang"] += 1
         for row in manifest_rows:
             key = str(row.get("sync_id") or "").strip()
             local_key = _manifest_local_key_by_id(conn, row)
@@ -4202,7 +4192,6 @@ def sync_generic_masters() -> Dict[str, int]:
             ("master_pengirim", pengirim),
             ("truk", truk),
             ("kapal", kapal),
-            ("buku_gudang", buku_gudang),
             ("manifest", manifest_rows),
         ):
             _reconcile_authoritative_table(conn, table_name, rows)
@@ -6130,6 +6119,38 @@ def _preflight_repair_legacy_outbox() -> Dict[str, int]:
         conn.close()
 
 
+# Incremental sync tetap berjalan setiap 15 detik. Snapshot penuh hanya menjadi
+# jalur rekonsiliasi/pemulihan berkala, bukan bagian dari setiap polling.
+_FULL_RECONCILE_INTERVAL_SECONDS = 15 * 60
+_FULL_RECONCILE_STATE_KEY = "authoritative_sync_at"
+
+
+def _full_reconcile_is_due() -> bool:
+    """Periksa apakah snapshot authoritative berkala sudah waktunya dijalankan."""
+    conn = _connect()
+    try:
+        last_value = _get_state(conn, _FULL_RECONCILE_STATE_KEY, "")
+    finally:
+        conn.close()
+
+    last_run = _parse_dt(last_value)
+    if last_run is None:
+        return True
+
+    elapsed = (datetime.now(timezone.utc) - last_run).total_seconds()
+    return elapsed >= _FULL_RECONCILE_INTERVAL_SECONDS
+
+
+def _mark_full_reconcile_complete() -> None:
+    """Simpan waktu hanya setelah seluruh rangkaian rekonsiliasi berhasil."""
+    conn = _connect()
+    try:
+        _set_state(conn, _FULL_RECONCILE_STATE_KEY, _utc_now())
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def sync_once(cancel_event=None) -> Dict[str, int]:
     _check_sync_cancelled(cancel_event)
     if not _ensure_online_session(cancel_event=cancel_event):
@@ -6180,47 +6201,52 @@ def sync_once(cancel_event=None) -> Dict[str, int]:
 
         _check_sync_cancelled(cancel_event)
         try:
-            branches = sync_all_branches()
-        except Exception as exc:
-            if _is_offline_network_error(exc):
-                raise SyncOfflineError(str(exc)) from exc
-            raise RuntimeError(f"sync_all_branches: {type(exc).__name__}: {exc}") from exc
-        _check_sync_cancelled(cancel_event)
-        try:
-            wilayah = sync_cabang_wilayah()
-        except Exception as exc:
-            if _is_offline_network_error(exc):
-                raise SyncOfflineError(str(exc)) from exc
-            raise RuntimeError(f"sync_cabang_wilayah: {type(exc).__name__}: {exc}") from exc
-        _check_sync_cancelled(cancel_event)
-        try:
-            generic = sync_generic_masters()
-        except Exception as exc:
-            if _is_offline_network_error(exc):
-                raise SyncOfflineError(str(exc)) from exc
-            raise RuntimeError(f"sync_generic_masters: {type(exc).__name__}: {exc}") from exc
-
-        _check_sync_cancelled(cancel_event)
-        try:
             pulled = pull_server_changes()
         except Exception as exc:
             if _is_offline_network_error(exc):
                 raise SyncOfflineError(str(exc)) from exc
             raise RuntimeError(f"pull_server_changes: {type(exc).__name__}: {exc}") from exc
 
-        _check_sync_cancelled(cancel_event)
-        try:
-            conn = _connect()
+        # Perubahan normal tetap tiba melalui sync_changes pada siklus 15 detik.
+        # Download seluruh tabel hanya dijalankan berkala sebagai pengaman untuk
+        # drift, hard-delete lama, serta master data yang tidak punya event stream.
+        branches = 0
+        wilayah = {"cabang_wilayah": 0}
+        generic = {
+            "numbering": 0, "numbering_counters": 0,
+            "master_penerima": 0, "master_pengirim": 0,
+            "truk": 0, "kapal": 0, "buku_gudang": 0, "manifest": 0,
+        }
+        operational_snapshot = {"buku_gudang": 0, "deleted": 0, "protected": 0}
+
+        if _full_reconcile_is_due():
+            _check_sync_cancelled(cancel_event)
             try:
-                operational_snapshot = _authoritative_reconcile_operational_snapshot(conn)
-                _set_state(conn, "authoritative_sync_at", _utc_now())
-                conn.commit()
-            finally:
-                conn.close()
-        except Exception as exc:
-            if _is_offline_network_error(exc):
-                raise SyncOfflineError(str(exc)) from exc
-            raise RuntimeError(f"authoritative_reconcile: {type(exc).__name__}: {exc}") from exc
+                branches = sync_all_branches()
+                _check_sync_cancelled(cancel_event)
+                wilayah = sync_cabang_wilayah()
+                _check_sync_cancelled(cancel_event)
+                generic = sync_generic_masters()
+                _check_sync_cancelled(cancel_event)
+
+                conn = _connect()
+                try:
+                    operational_snapshot = _authoritative_reconcile_operational_snapshot(conn)
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                # Tandai selesai hanya sesudah SEMUA snapshot berhasil. Jika ada
+                # kegagalan di tengah jalan, siklus berikutnya akan mencoba lagi.
+                _mark_full_reconcile_complete()
+                logger.info(
+                    "[SYNC] Full reconciliation selesai; jadwal berikutnya dalam %s menit.",
+                    _FULL_RECONCILE_INTERVAL_SECONDS // 60,
+                )
+            except Exception as exc:
+                if _is_offline_network_error(exc):
+                    raise SyncOfflineError(str(exc)) from exc
+                raise RuntimeError(f"periodic_full_reconcile: {type(exc).__name__}: {exc}") from exc
     except SyncCancelledError:
         raise
     except SyncOfflineError:
@@ -6255,7 +6281,7 @@ def sync_once(cancel_event=None) -> Dict[str, int]:
         "master_pengirim": int(generic.get("master_pengirim", 0)),
         "truk": int(generic.get("truk", 0)),
         "kapal": int(generic.get("kapal", 0)),
-        "buku_gudang": int(generic.get("buku_gudang", 0)),
+        "buku_gudang": int(operational_snapshot.get("buku_gudang", 0)),
         "manifest": int(generic.get("manifest", 0)),
     }
 

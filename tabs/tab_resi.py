@@ -23,7 +23,6 @@ from PySide6.QtGui import QBrush, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
-    QFileDialog,
     QInputDialog,
     QCompleter,
     QDialog,
@@ -40,7 +39,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QProgressDialog,
     QScrollArea,
     QSizePolicy,
     QSplitter,
@@ -62,6 +60,10 @@ from services.export.exporters.resi import (
     buat_nama_file_arsip as buat_nama_file_arsip_resi,
     buat_periode_kuartal as buat_periode_kuartal_resi,
 )
+from services.data_import.dialogs import DataImportDialogs
+from services.data_import.importers.resi import ResiImporter
+from services.data_import.manager import DataImportManager
+from services.data_import.worker import DataImportWorker
 
 from themes.components.notification import FADE_NOTIFICATION_STYLE
 from themes.components.table import get_table_input_styles
@@ -86,6 +88,7 @@ from utils.table_helper import atur_editor_sel, buat_tabel_item, pasang_header_w
 from utils.ui_metrics import dapatkan_ui_scale, skalakan_px
 from utils.validators import UppercaseValidator, get_decimal_validator
 from utils.widget_helpers import blokir_signal_sementara
+from utils.tooltip_helper import apply_tooltip_style, clear_tooltip, set_tooltip
 from utils.number_formatters import (
     angka_indonesia_to_decimal,
     format_input_ribuan_gaya_indonesia,
@@ -266,6 +269,10 @@ class TabResi(QWidget):
         self._history_loading = False
         self._layout_pending = set()
         self._resi_export_manager = ExportManager(self)
+        self._resi_import_manager = DataImportManager(self)
+        self._resi_importer = ResiImporter()
+        self._resi_import_preview_pending = None
+        self._resi_import_preview_branch = ""
 
         self._timer_histori = QTimer(self)
         self._timer_histori.setSingleShot(True)
@@ -485,10 +492,6 @@ class TabResi(QWidget):
         self.txt_resi_display = QLabel("GEN-RESI-CODE")
         self.txt_resi_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.txt_resi_display.setFixedWidth(200)
-        self.txt_resi_display.setToolTip(
-            "Nomor perkiraan dari counter penomoran. "
-            "Nomor final dikonfirmasi server saat Simpan."
-        )
         self.txt_resi_display.setSizePolicy(
             QSizePolicy.Policy.Fixed,
             QSizePolicy.Policy.Fixed,
@@ -678,15 +681,19 @@ class TabResi(QWidget):
         self.txt_ongkir_kg.installEventFilter(self)
         self.txt_ongkir_m3 = self._lineedit("Ongkir /m3")
         self.txt_total_ongkir = self._lineedit("Input Bisa Otomatis dan Manual")
-        self.txt_total_ongkir.setToolTip(
-            "Untuk transaksi PAJAK, angka manual dianggap subtotal sebelum PPN 1,1%."
+        set_tooltip(
+            self.txt_total_ongkir,
+            "Untuk transaksi PAJAK, angka manual dianggap subtotal sebelum PPN 1,1%.",
         )
         self.txt_total_ongkir.textEdited.connect(self._catat_subtotal_ongkir_manual)
         self.txt_total_ongkir.editingFinished.connect(self._terapkan_ppn_ke_total_manual)
 
         self.cb_pajak = QComboBox()
         self.cb_pajak.addItems(["NONPAJAK", "PAJAK (PPN 1,1%)"])
-        self.cb_pajak.setToolTip("PAJAK menambahkan PPN 1,1% ke subtotal ongkir.")
+        set_tooltip(
+            self.cb_pajak,
+            "PAJAK menambahkan PPN 1,1% ke subtotal ongkir.",
+        )
         self.cb_pajak.currentTextChanged.connect(self.otomatisasi_nomor_resi)
         self.cb_pajak.currentTextChanged.connect(
             self._perbarui_total_saat_jenis_transaksi_berubah
@@ -806,20 +813,11 @@ class TabResi(QWidget):
         layout.setContentsMargins(6, 8, 8, 8)
         layout.setSpacing(8)
 
-        # Header histori: judul dan aksi ditempatkan pada satu baris.
+        # Header histori hanya menampilkan judul; filter tidak dipersistenkan.
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(6)
         self.lbl_histori_title = QLabel("Histori Resi")
-
-        self.btn_reset_histori = QPushButton("⟳")
-        self.btn_reset_histori.setFixedSize(30, 28)
-        self.btn_reset_histori.setToolTip(
-            "Reset pencarian dan periode histori"
-        )
-        self.btn_reset_histori.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_reset_histori.setFlat(True)
-        self.btn_reset_histori.clicked.connect(self.reset_filter_histori)
 
         # Akses ekspor Resi dipusatkan pada menu aplikasi (tombol tiga titik).
         self.btn_export_resi = None
@@ -827,7 +825,6 @@ class TabResi(QWidget):
 
         header.addWidget(self.lbl_histori_title)
         header.addStretch(1)
-        header.addWidget(self.btn_reset_histori)
         layout.addLayout(header)
 
         # Filter periode dan pencarian sejajar, mengikuti pola panel Histori Manifest.
@@ -840,18 +837,25 @@ class TabResi(QWidget):
         self.cb_periode_histori.addItem("7 hari", "week")
         self.cb_periode_histori.addItem("Bulan ini", "month")
         self.cb_periode_histori.addItem("Tahun ini", "year")
+        # Default setiap aplikasi dibuka: Hari ini. Nilai filter sengaja
+        # tidak disimpan, sehingga instance baru selalu mulai dari kondisi awal.
+        self.cb_periode_histori.setCurrentIndex(0)
         # Beri ruang cukup untuk teks periode dan ikon panah combobox.
         self.cb_periode_histori.setMinimumWidth(112)
         self.cb_periode_histori.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.cb_periode_histori.setToolTip("Pilih cakupan periode histori")
+        set_tooltip(
+            self.cb_periode_histori,
+            "Pilih cakupan periode histori",
+        )
         self.cb_periode_histori.currentIndexChanged.connect(self._ubah_periode_histori)
 
         self.txt_search = self._lineedit(
             "Cari resi, pengirim, penerima...",
             pakai_tinggi_lokal=False,
         )
+        self.txt_search.clear()
         self.txt_search.textChanged.connect(self._jadwalkan_pencarian_histori)
 
         filter_row.addWidget(self.cb_periode_histori)
@@ -878,11 +882,11 @@ class TabResi(QWidget):
 
     def mulai_ekspor_resi_kuartalan(self):
         """Ekspor arsip Resi per kuartal melalui dialog opsi khusus Resi."""
-        if self._resi_export_manager.is_running:
+        if self._resi_export_manager.is_running or self._resi_import_manager.is_running:
             QMessageBox.information(
                 self,
-                "Ekspor Sedang Berjalan",
-                "Ekspor Resi sedang diproses. Tunggu sampai selesai atau batalkan proses yang berjalan.",
+                "Proses Resi Sedang Berjalan",
+                "Tunggu sampai proses ekspor atau import Resi selesai.",
             )
             return
 
@@ -1003,7 +1007,10 @@ class TabResi(QWidget):
         pesan = (
             f"{status}\n\nProvinsi: {provinsi}\n"
             f"Total Resi: {total_resi}\n"
-            f"Total workbook: {len(files)}\n\n{daftar_file}"
+            f"Total workbook: {len(files)}\n\n{daftar_file}\n\n"
+            "Workbook ini dapat langsung dipakai untuk bekerja dan dicetak. "
+            "Edit sheet nota sesuai kebutuhan, lalu gunakan menu Impor Data > Resi "
+            "untuk menerapkan perubahan melalui Smart Merge. Metadata import tersimpan tersembunyi."
         )
         if empty_quarters:
             pesan += "\n\nKuartal tanpa Resi dilewati: " + ", ".join(
@@ -1016,6 +1023,139 @@ class TabResi(QWidget):
             self, "Ekspor Arsip Resi Gagal",
             f"Ekspor Resi tidak dapat diselesaikan:\n{pesan_error}",
         )
+
+    def mulai_import_data_resi_excel(self):
+        """Mulai preview Smart Merge melalui layanan Import Manager."""
+        if self._resi_export_manager.is_running or self._resi_import_manager.is_running:
+            QMessageBox.information(
+                self,
+                "Proses Resi Sedang Berjalan",
+                "Tunggu sampai proses ekspor atau import Resi yang berjalan selesai.",
+            )
+            return
+
+        cabang = str(self._kode_cabang_aktif() or "").strip().upper()
+        default_directory = os.path.join(os.path.expanduser("~"), "Documents")
+        path = DataImportDialogs.pilih_file_excel(
+            self,
+            "Pilih Arsip Resi hasil Ekspor",
+            directory=default_directory,
+        )
+        if not path:
+            return
+
+        self._resi_import_preview_pending = None
+        self._resi_import_preview_branch = cabang
+        worker = DataImportWorker(
+            lambda _progress, _cancelled: self._resi_importer.preview(path, cabang)
+        )
+        self._resi_import_manager.start(
+            worker,
+            title="Periksa Data Resi",
+            initial_message="Membaca workbook dan membandingkan data...",
+            maximum=0,
+            cancellable=False,
+            on_success=self._simpan_preview_import_resi,
+            on_error=self._preview_import_resi_gagal,
+            on_finished=self._lanjutkan_preview_import_resi,
+        )
+
+    def _simpan_preview_import_resi(self, preview):
+        self._resi_import_preview_pending = preview or {}
+
+    def _lanjutkan_preview_import_resi(self):
+        """Tampilkan pilihan perubahan setelah worker preview benar-benar selesai."""
+        preview = self._resi_import_preview_pending
+        cabang = self._resi_import_preview_branch
+        self._resi_import_preview_pending = None
+        if preview is None:
+            return
+
+        records_new = list(preview.get("records_new") or preview.get("records_ready") or [])
+        records_update = list(preview.get("records_update") or [])
+        selected_updates = DataImportDialogs.pilih_update_resi(self, records_update)
+        if selected_updates is None:
+            return
+        if not DataImportDialogs.konfirmasi_import_resi(
+            self, preview, selected_updates, cabang
+        ):
+            return
+
+        worker = DataImportWorker(
+            lambda progress, cancelled: self._resi_importer.import_batch(
+                records_new,
+                selected_updates,
+                cabang,
+                progress=progress,
+                cancelled=cancelled,
+            )
+        )
+        total_tasks = len(records_new) + len(selected_updates)
+        self._resi_import_manager.start(
+            worker,
+            title="Impor Data Resi",
+            initial_message=(
+                f"Menyiapkan {len(records_new)} Resi baru dan "
+                f"{len(selected_updates)} update Resi lama..."
+            ),
+            maximum=total_tasks,
+            cancellable=True,
+            on_success=self._impor_data_resi_selesai,
+            on_error=self._impor_data_resi_gagal,
+        )
+
+    def _preview_import_resi_gagal(self, pesan_error):
+        QMessageBox.critical(
+            self,
+            "File Import Resi Tidak Valid",
+            "File tidak dapat dibaca atau formatnya tidak sesuai:\n"
+            f"{pesan_error}",
+        )
+
+    def _impor_data_resi_selesai(self, result):
+        result = result or {}
+        if result.get("cancelled"):
+            QMessageBox.warning(
+                self,
+                "Import Resi Dibatalkan",
+                "Import dibatalkan. Seluruh perubahan dalam batch telah di-rollback; "
+                "tidak ada Resi yang ditambahkan.\n\n"
+                f"Backup database: {result.get('backup_path') or 'Tidak dibuat'}",
+            )
+            return
+
+        imported = int(result.get("imported") or 0)
+        updated = int(result.get("updated") or 0)
+        if imported or updated:
+            self.setup_autocomplete()
+            self.load_data_resi()
+
+        pesan = (
+            "Smart Merge Data Resi selesai.\n\n"
+            f"Resi baru ditambahkan: {imported}\n"
+            f"Resi lama diperbarui: {updated}\n"
+            f"Detail diperbarui: {int(result.get('details_updated') or 0)}\n"
+            f"Detail baru ditambahkan: {int(result.get('details_added') or 0)}\n"
+            f"Detail dihapus (soft-delete): {int(result.get('details_deleted') or 0)}\n"
+            f"Counter berhasil disesuaikan: {int(result.get('counter_updated') or 0)}\n"
+            f"Counter tidak dapat dipetakan otomatis: {int(result.get('counter_not_updated') or 0)}\n\n"
+            f"Backup database: {result.get('backup_path') or 'Tidak diperlukan'}"
+        )
+        if int(result.get("counter_not_updated") or 0):
+            pesan += (
+                "\n\nPerhatian: sebagian nomor Resi tidak cocok dengan seri penomoran "
+                "aktif. Periksa pengaturan counter sebelum menerbitkan nomor baru."
+            )
+        QMessageBox.information(self, "Import Data Resi Selesai", pesan)
+
+    def _impor_data_resi_gagal(self, pesan_error):
+        QMessageBox.critical(
+            self,
+            "Import Data Resi Gagal",
+            "Import tidak diselesaikan dan transaksi database dibatalkan.\n\n"
+            f"Detail: {pesan_error}",
+        )
+
 
     def set_tanggal_resi(self, qdate):
         self._tanggal_transaksi = qdate
@@ -1069,7 +1209,7 @@ class TabResi(QWidget):
     def _buat_tombol_clear_container(self, parent, tooltip, callback):
         tombol = QToolButton(parent)
         tombol.setText("⟳")
-        tombol.setToolTip(tooltip)
+        set_tooltip(tombol, tooltip)
         tombol.setFixedSize(20, 20)
         tombol.setProperty("_ui_scaler_min_width", 20)
         tombol.setProperty("_ui_scaler_min_height", 20)
@@ -1187,6 +1327,28 @@ class TabResi(QWidget):
             self.sesuaikan_tema_lokal()
         super().changeEvent(event)
 
+    def _samakan_tampilan_editor_detail_barang(self) -> None:
+        """Jaga editor detail barang tetap mengikuti font tabel, bukan font form."""
+        table = getattr(self, "table_items", None)
+        if table is None:
+            return
+
+        font_tabel = table.font()
+        for row in range(table.rowCount()):
+            for kolom in self.KOLOM_INPUT_BARANG:
+                editor = table.cellWidget(row, kolom)
+                if editor is None:
+                    continue
+
+                # Styling input global hanya untuk form utama. Kembalikan
+                # stylesheet dasar editor tabel jika helper global mengubahnya.
+                style_dasar = getattr(editor, "_resi_detail_style_dasar", None)
+                if style_dasar is not None and editor.styleSheet() != style_dasar:
+                    editor.setStyleSheet(style_dasar)
+
+                if editor.font() != font_tabel:
+                    editor.setFont(font_tabel)
+
     def _terapkan_tema_detail_barang(
         self,
         is_dark: bool,
@@ -1229,6 +1391,10 @@ class TabResi(QWidget):
 
         self.setUpdatesEnabled(False)
         try:
+            with db_service.performance_timer(
+                "Resi.theme_step.tooltip_style", threshold=0.001
+            ):
+                apply_tooltip_style(is_dark)
             with db_service.performance_timer(
                 "Resi.theme_step.build_styles", threshold=0.001
             ):
@@ -1287,11 +1453,14 @@ class TabResi(QWidget):
             ):
                 self.date_input.update()
                 self._perbarui_style_tombol_clear(is_dark)
-                self._terapkan_style_tombol_reset_histori(is_dark)
             with db_service.performance_timer(
                 "Resi.theme_step.global_input_styles", threshold=0.001
             ):
                 terapkan_style_input_global(self, is_dark)
+            with db_service.performance_timer(
+                "Resi.theme_step.detail_editor_font", threshold=0.001
+            ):
+                self._samakan_tampilan_editor_detail_barang()
         finally:
             self.setUpdatesEnabled(True)
             self.update()
@@ -1320,16 +1489,6 @@ class TabResi(QWidget):
             ):
                 widget.setStyleSheet(qss)
 
-    def _terapkan_style_tombol_reset_histori(self, is_dark):
-        warna = "#FFFFFF" if is_dark else "#404040"
-        font_size = get_fixed_font_sizes()["title"]
-        self.btn_reset_histori.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; padding: 0px; "
-            f"margin: 0px; color: {warna}; font-size: {font_size}px; font-weight: {_FONT_WEIGHTS['medium']}; }}"
-            f"QPushButton:hover {{ background: transparent; border: none; color: {warna}; }}"
-            f"QPushButton:pressed {{ background: transparent; border: none; color: {warna}; }}"
-            f"QPushButton:disabled {{ background: transparent; border: none; }}"
-        )
 
     def _rentang_histori_aktif(self):
         mode = self.cb_periode_histori.currentData()
@@ -1639,19 +1798,6 @@ class TabResi(QWidget):
             # membaca database tidak sama dengan nama yang tidak ditemukan.
             logger.exception("Gagal menjalankan autofill penerima")
 
-    def reset_filter_histori(self):
-        self._timer_histori.stop()
-        self._read_generation["history"] += 1
-        self._read_pending["history"] = None
-        self.txt_search.blockSignals(True)
-        self.txt_search.clear()
-        self.txt_search.blockSignals(False)
-        self.cb_periode_histori.blockSignals(True)
-        self.cb_periode_histori.setCurrentIndex(0)
-        self.cb_periode_histori.blockSignals(False)
-        self.cb_periode_histori.setEnabled(True)
-        self.cb_periode_histori.setToolTip("Pilih cakupan periode histori")
-        self.load_data_resi()
 
     def _sinkronkan_font_item_histori_resi(self, is_dark):
         font_tanggal, warna_abu = get_manifest_history_date_appearance(is_dark)
@@ -1748,10 +1894,6 @@ class TabResi(QWidget):
                     nomor = str(result or "").strip().upper()
                     if nomor:
                         self.txt_resi_display.setText(nomor)
-                        self.txt_resi_display.setToolTip(
-                            "Nomor perkiraan dari counter penomoran. "
-                            "Nomor final dikonfirmasi server saat Simpan."
-                        )
             else:
                 self._isi_tree_histori(result or [])
         except Exception as error:
@@ -1779,9 +1921,6 @@ class TabResi(QWidget):
         if kind == "number_preview":
             if not self._mode_edit and not self._sedang_simpan:
                 self.txt_resi_display.setText("—")
-                self.txt_resi_display.setToolTip(
-                    "Preview nomor belum tersedia. Periksa koneksi dan konfigurasi counter."
-                )
             return
         if kind != "history":
             return
@@ -1791,8 +1930,9 @@ class TabResi(QWidget):
         self.list_histori.addTopLevelItem(
             QTreeWidgetItem(["Histori gagal dimuat. Coba lagi.", ""])
         )
-        self.list_histori.setToolTip(
-            "Ubah pencarian atau tekan RESET untuk memuat ulang."
+        set_tooltip(
+            self.list_histori,
+            "Ubah kata pencarian atau periode untuk mencoba memuat ulang.",
         )
         self.lbl_histori_title.setText("Histori Resi · Gagal")
         self._history_display_key = None
@@ -1815,12 +1955,16 @@ class TabResi(QWidget):
         self.cb_periode_histori.setEnabled(not keyword_aktif)
         if keyword_aktif:
             tahun = QDate.currentDate().year()
-            self.cb_periode_histori.setToolTip(
+            set_tooltip(
+                self.cb_periode_histori,
                 f"Pencarian aktif mencakup 1 Januari–31 Desember {tahun}. "
-                "Filter periode diabaikan sementara."
+                "Filter periode diabaikan sementara.",
             )
         else:
-            self.cb_periode_histori.setToolTip("Pilih cakupan periode histori")
+            set_tooltip(
+                self.cb_periode_histori,
+                "Pilih cakupan periode histori",
+            )
 
         # Batalkan penerapan hasil lama segera, tanpa menunggu debounce selesai.
         self._read_generation["history"] += 1
@@ -1906,10 +2050,11 @@ class TabResi(QWidget):
         child.setForeground(0, state["brush"])
         child.setData(0, Qt.ItemDataRole.UserRole, identity_key)
         if is_offline_draft:
-            child.setToolTip(
-                1,
+            set_tooltip(
+                child,
                 "Nomor ini masih perkiraan lokal dan belum diterbitkan server. "
                 "Nomor resmi dapat berubah setelah sinkronisasi.",
+                column=1,
             )
 
         # Referensi item yang perlu dipulihkan dicatat saat item dibuat, bukan
@@ -1959,7 +2104,7 @@ class TabResi(QWidget):
                 )
                 tree.addTopLevelItem(QTreeWidgetItem([pesan_kosong, ""]))
             # Jangan tampilkan tooltip pada daftar saat hasil histori kosong.
-            tree.setToolTip("")
+            clear_tooltip(tree)
             # Draft offline dihitung sebagai item histori biasa; statusnya cukup
             # ditandai ikon pasir di depan nomor, tanpa label tambahan pada judul.
             self.lbl_histori_title.setText(f"Histori Resi ({total_resi})")
@@ -2257,6 +2402,11 @@ class TabResi(QWidget):
                 widget.textChanged.connect(self.kalkulator_finansial_otomatis)
 
         atur_editor_sel(widget)
+        # Simpan style dasar dari helper editor tabel. Styling input global
+        # nantinya tidak boleh membuat baris pertama berbeda dari baris lain.
+        widget._resi_detail_style_dasar = widget.styleSheet()
+        if getattr(self, "table_items", None) is not None:
+            widget.setFont(self.table_items.font())
         widget.installEventFilter(self)
         return widget
 

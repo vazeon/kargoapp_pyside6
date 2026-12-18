@@ -80,6 +80,29 @@ def _pasang_kertas_ncr(
     )
 
 
+def _pasang_kertas_ncr_resi(
+    printer: QPrinter,
+    margin_mm: float = 2,
+) -> None:
+    """Memasang formulir Resi NCR 9 1/2 x 11 inci, 2 rangkap.
+
+    Ukuran 9,5 x 11 inci adalah ukuran fisik stok. Orientasi landscape
+    memutar area cetak agar sesuai layout nota Resi yang melebar. Keterangan
+    ': 2' berarti dua rangkap/ply pada stok NCR, bukan dua salinan cetak.
+    """
+    ncr_resi_size = QPageSize(
+        QSizeF(9.5, 11.0),
+        QPageSize.Unit.Inch,
+        "NCR 9 1/2 x 11 : 2",
+    )
+    printer.setPageSize(ncr_resi_size)
+    printer.setPageOrientation(QPageLayout.Orientation.Landscape)
+    printer.setPageMargins(
+        QMarginsF(margin_mm, margin_mm, margin_mm, margin_mm),
+        QPageLayout.Unit.Millimeter,
+    )
+
+
 def konfigurasi_printer(
     printer: QPrinter,
     jenis_dokumen: str,
@@ -113,8 +136,9 @@ def konfigurasi_printer(
             )
         return
 
-    # Resi selalu memakai nota NCR 9,5 x 5,5 inci.
-    _pasang_kertas_ncr(printer, margin_mm=2)
+    # Resi memakai formulir NCR 9 1/2 x 11 inci, 2 rangkap.
+    # Pengaturan NCR 9,5 x 5,5 inci tetap dipakai oleh Invoice/Manifest.
+    _pasang_kertas_ncr_resi(printer, margin_mm=2)
 
 
 def buat_printer(
