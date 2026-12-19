@@ -10,7 +10,7 @@ from audit_context import install_sqlite_audit_functions
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_NAME = "database_cargo.db"
-DB_SCHEMA_VERSION = 25
+DB_SCHEMA_VERSION = 28
 
 _SCHEMA_STATEMENTS = (
     """
@@ -135,23 +135,6 @@ _SCHEMA_STATEMENTS = (
             REFERENCES data_resi (no_resi)
             ON UPDATE CASCADE
             ON DELETE CASCADE
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS buku_gudang (
-        id_gudang TEXT PRIMARY KEY,
-        kode_cabang TEXT NOT NULL,
-        tanggal DATE,
-        no_resi TEXT,
-        jenis TEXT,
-        status_resi TEXT,
-        is_synced INTEGER DEFAULT 0,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (kode_cabang)
-            REFERENCES data_cabang (kode_cabang),
-        FOREIGN KEY (no_resi)
-            REFERENCES data_resi (no_resi)
     )
     """,
     """
@@ -1059,7 +1042,6 @@ def _migration_v7(cursor) -> None:
 
     numbering_defaults = {
         "RESI": ("{CABANG}-{WILAYAH}-{SEQ}", 1000, 0, 5, "NONE"),
-        "BUKU_GUDANG": ("BG-{CABANG}-{TAHUN}-{SEQ}", 1, 0, 5, "YEARLY"),
         "MANIFEST": ("MAN-{CABANG}-{TAHUN}-{SEQ}", 1, 0, 5, "YEARLY"),
         "INVOICE": ("INV-{CABANG}-{TAHUN}-{SEQ}", 1, 0, 5, "YEARLY"),
     }
@@ -1786,8 +1768,14 @@ def _migration_v12(cursor) -> None:
 
 
 def _migration_v13(cursor) -> None:
-    """Fondasi sync Buku Gudang: sync_id, soft-delete, actor snapshot, dan outbox."""
+    """Legacy migration; no-op on new databases without the retired table."""
     table = "buku_gudang"
+    exists = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        (table,),
+    ).fetchone()
+    if not exists:
+        return
     columns = {
         str(row[1]).strip()
         for row in cursor.execute(f"PRAGMA table_info({table})").fetchall()
@@ -1956,6 +1944,11 @@ def _migration_v14(cursor) -> None:
 
 def _migration_v15(cursor) -> None:
     _migration_v13(cursor)
+    exists = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='buku_gudang' LIMIT 1"
+    ).fetchone()
+    if not exists:
+        return
 
     rows = cursor.execute(
         """
@@ -2982,6 +2975,487 @@ def _migration_v25(cursor) -> None:
     """)
 
 
+def _migration_v26(cursor) -> None:
+    """Retire Buku Gudang as a physical entity; it is now a view over data_resi.
+
+    The UI named Buku Gudang remains, but all business data is read/written via
+    data_resi and data_resi_detail. Old outbox/conflict rows are retained for
+    audit, marked inactive, and the duplicate local table is removed.
+    """
+    table_exists = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='buku_gudang' LIMIT 1"
+    ).fetchone() is not None
+
+    # Refuse to drop the table while a different local object still depends on it.
+    # The shipped schema has no such dependencies; this guard protects custom DBs
+    # and prevents leaving broken views/triggers behind after the migration.
+    if table_exists:
+        dependents = []
+        table_rows = cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        for (child_table,) in table_rows:
+            if child_table == 'buku_gudang':
+                continue
+            for fk in cursor.execute(f'PRAGMA foreign_key_list("{child_table}")').fetchall():
+                if str(fk[2] or '').strip().lower() == 'buku_gudang':
+                    dependents.append(f"foreign key: {child_table}")
+
+        # SQLite does not maintain a complete dependency catalog for SQL text
+        # inside views/triggers. Inspect those definitions explicitly. Triggers
+        # attached to buku_gudang itself are safe: DROP TABLE removes them too.
+        objects = cursor.execute(
+            """
+            SELECT type, name, tbl_name, sql
+            FROM sqlite_master
+            WHERE type IN ('view', 'trigger') AND sql IS NOT NULL
+            """
+        ).fetchall()
+        identifier = re.compile(r"(?<![A-Za-z0-9_])buku_gudang(?![A-Za-z0-9_])", re.IGNORECASE)
+        for object_type, object_name, owner_table, sql in objects:
+            if object_type == 'trigger' and str(owner_table or '').lower() == 'buku_gudang':
+                continue
+            if identifier.search(str(sql or '')):
+                dependents.append(f"{object_type}: {object_name}")
+
+        if dependents:
+            raise RuntimeError(
+                "Migration v26 dibatalkan: masih ada dependensi ke buku_gudang: "
+                + ", ".join(sorted(set(dependents)))
+            )
+
+    has_outbox = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_outbox' LIMIT 1"
+    ).fetchone()
+    if has_outbox:
+        cursor.execute(
+            """
+            UPDATE sync_outbox
+            SET status='SUPERSEDED',
+                last_error='ENTITY_RETIRED: Buku Gudang sekarang merupakan tampilan data_resi.'
+            WHERE table_name='buku_gudang' AND status NOT IN ('SYNCED', 'SUPERSEDED')
+            """
+        )
+
+    has_conflicts = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_conflicts' LIMIT 1"
+    ).fetchone()
+    if has_conflicts:
+        cursor.execute(
+            """
+            UPDATE sync_conflicts
+            SET status='RESOLVED'
+            WHERE table_name='buku_gudang' AND status='OPEN'
+            """
+        )
+
+    if table_exists:
+        cursor.execute("DROP TABLE buku_gudang")
+
+
+def _migration_v27(cursor) -> None:
+    """Retire legacy BUKU_GUDANG numbering settings/counters.
+
+    Buku Gudang is now a view/editor over Resi and no longer allocates its own
+    document number. Existing rows are soft-deleted so normal outbox triggers
+    can propagate tombstones to Supabase without recreating the old setting.
+    """
+    for table in ("numbering_settings", "numbering_counters"):
+        exists = cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+            (table,),
+        ).fetchone()
+        if not exists:
+            continue
+        columns = {
+            str(row[1]).strip()
+            for row in cursor.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        required = {"document_type", "aktif", "deleted_at", "updated_at"}
+        if not required.issubset(columns):
+            # The table is not the current supported sync schema. Do not guess
+            # at a destructive update; fail migration with an actionable error.
+            missing = sorted(required - columns)
+            raise RuntimeError(
+                f"Migration v27: schema {table} belum lengkap; kolom hilang: "
+                + ", ".join(missing)
+            )
+        cursor.execute(
+            f"""
+            UPDATE {table}
+            SET aktif = 0,
+                deleted_at = COALESCE(deleted_at, CURRENT_TIMESTAMP),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE UPPER(TRIM(COALESCE(document_type, ''))) = 'BUKU_GUDANG'
+              AND (COALESCE(aktif, 0) <> 0 OR deleted_at IS NULL)
+            """
+        )
+
+
+def _migration_v28(cursor) -> None:
+    """Normalize goods data: data_resi is header-only; data_resi_detail owns goods.
+
+    Legacy summary values are backfilled into detail rows only when a Resi has
+    no active detail rows. After that, the duplicated parent columns are dropped
+    and a read-only v_data_resi view exposes calculated summaries for legacy
+    read-only consumers. The physical data_resi table never stores item data.
+    """
+    required_parent = {"no_resi", "nama_barang", "koli", "berat", "cbm", "rincian_json"}
+    parent_columns = {
+        str(row[1]).strip()
+        for row in cursor.execute("PRAGMA table_info(data_resi)").fetchall()
+    }
+    if not {"no_resi", "kode_cabang"}.issubset(parent_columns):
+        raise RuntimeError("Migration v28: tabel data_resi tidak memiliki kolom inti.")
+    if not {"no_resi", "urutan", "nama_barang", "koli", "berat", "cbm", "sync_id", "deleted_at"}.issubset(
+        {str(row[1]).strip() for row in cursor.execute("PRAGMA table_info(data_resi_detail)").fetchall()}
+    ):
+        raise RuntimeError("Migration v28: struktur data_resi_detail belum lengkap.")
+
+    # Preserve any legacy-only goods data. Existing active detail rows always
+    # win; summary values are never merged into an already populated detail set.
+    if required_parent.issubset(parent_columns):
+        rows = cursor.execute(
+            """
+            SELECT r.no_resi, r.nama_barang, r.koli, r.berat, r.cbm,
+                   r.rincian_json, r.created_at, r.updated_at, r.deleted_at,
+                   r.created_by_user_id, r.created_by_username, r.created_by_name,
+                   r.updated_by_user_id, r.updated_by_username, r.updated_by_name
+            FROM data_resi r
+            WHERE NOT EXISTS (
+                SELECT 1 FROM data_resi_detail d
+                WHERE d.no_resi = r.no_resi AND d.deleted_at IS NULL
+            )
+            """
+        ).fetchall()
+        for row in rows:
+            (
+                no_resi, nama_header, koli_header, berat_header, cbm_header,
+                rincian_raw, created_at, updated_at, parent_deleted_at,
+                created_by_user_id, created_by_username, created_by_name,
+                updated_by_user_id, updated_by_username, updated_by_name,
+            ) = row
+            candidate_items = []
+            try:
+                parsed = json.loads(rincian_raw) if isinstance(rincian_raw, str) else rincian_raw
+            except (TypeError, ValueError, json.JSONDecodeError):
+                parsed = []
+            if isinstance(parsed, dict):
+                parsed = parsed.get("items") or parsed.get("rincian") or [parsed]
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if not isinstance(item, dict):
+                        continue
+                    candidate = {
+                        "nama_barang": str(item.get("nama") or item.get("nama_barang") or "").strip().upper(),
+                        "koli": str(item.get("qty") if item.get("qty") is not None else item.get("koli") or "").strip(),
+                        "berat": item.get("berat") or 0,
+                        "cbm": item.get("cbm") if item.get("cbm") is not None else item.get("kubik") or 0,
+                    }
+                    if (
+                        candidate["nama_barang"] or candidate["koli"]
+                        or float(candidate["berat"] or 0) != 0
+                        or float(candidate["cbm"] or 0) != 0
+                    ):
+                        candidate_items.append(candidate)
+
+            if not candidate_items and (
+                str(nama_header or "").strip()
+                or str(koli_header or "").strip() not in {"", "0", "0.0"}
+                or float(berat_header or 0) != 0
+                or float(cbm_header or 0) != 0
+            ):
+                candidate_items = [{
+                    "nama_barang": str(nama_header or "").strip().upper(),
+                    "koli": str(koli_header or "").strip(),
+                    "berat": berat_header or 0,
+                    "cbm": cbm_header or 0,
+                }]
+
+            existing_max = cursor.execute(
+                "SELECT COALESCE(MAX(urutan), 0) FROM data_resi_detail WHERE no_resi = ?",
+                (no_resi,),
+            ).fetchone()[0]
+            for offset, item in enumerate(candidate_items, start=1):
+                cursor.execute(
+                    """
+                    INSERT INTO data_resi_detail (
+                        no_resi, urutan, nama_barang, koli, berat, cbm,
+                        created_at, updated_at, deleted_at, sync_id,
+                        created_by_user_id, created_by_username, created_by_name,
+                        updated_by_user_id, updated_by_username, updated_by_name
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        no_resi, int(existing_max or 0) + offset,
+                        item["nama_barang"], item["koli"],
+                        float(item["berat"] or 0), float(item["cbm"] or 0),
+                        created_at, updated_at, parent_deleted_at, str(uuid.uuid4()),
+                        created_by_user_id, created_by_username, created_by_name,
+                        updated_by_user_id, updated_by_username, updated_by_name,
+                    ),
+                )
+
+    # Existing local outbox rows may have been queued by v25-v27 while the
+    # parent Resi payload still contained duplicated goods-summary fields.
+    # Strip only those top-level fields from unsent data_resi payloads so a
+    # later push remains compatible with the normalized Supabase schema.
+    outbox_exists = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_outbox' LIMIT 1"
+    ).fetchone()
+    if outbox_exists:
+        pending_rows = cursor.execute(
+            """
+            SELECT id, payload_json
+            FROM sync_outbox
+            WHERE table_name='data_resi' AND status IN ('PENDING', 'CONFLICT')
+            """
+        ).fetchall()
+        for outbox_id, payload_raw in pending_rows:
+            try:
+                payload = json.loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise RuntimeError(
+                    f"Migration v28: payload outbox data_resi #{outbox_id} bukan JSON valid."
+                ) from exc
+            if not isinstance(payload, dict):
+                raise RuntimeError(
+                    f"Migration v28: payload outbox data_resi #{outbox_id} bukan objek JSON."
+                )
+            changed = False
+            for field in ("nama_barang", "koli", "berat", "cbm", "rincian_json"):
+                if field in payload:
+                    payload.pop(field, None)
+                    changed = True
+            if changed:
+                cursor.execute(
+                    "UPDATE sync_outbox SET payload_json=? WHERE id=?",
+                    (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), outbox_id),
+                )
+
+    # Remove the previous v_data_resi view if this migration is being resumed
+    # from a manually prepared database; a dependent view is not silently removed.
+    cursor.execute("DROP VIEW IF EXISTS v_data_resi")
+
+    # The v11 audit trigger's UPDATE OF list was generated from the old table
+    # shape and therefore still names the item-summary columns. Drop it now and
+    # recreate it after the header has been normalized. The body only stamps
+    # actor metadata; no audit semantics are lost.
+    cursor.execute("DROP TRIGGER IF EXISTS trg_local_audit_data_resi_update")
+
+    # The v25 triggers serialize the legacy item columns. Drop and rebuild them
+    # after dropping the columns; the detail table keeps its own independent
+    # outbox triggers and sync identity.
+    for trigger_name in (
+        "trg_local_data_resi_outbox_insert",
+        "trg_local_data_resi_outbox_update",
+        "trg_local_data_resi_outbox_delete",
+    ):
+        cursor.execute(f"DROP TRIGGER IF EXISTS {trigger_name}")
+
+    legacy_fields = ("nama_barang", "koli", "berat", "cbm", "rincian_json")
+    identifier = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(legacy_fields) + r")(?![A-Za-z0-9_])", re.IGNORECASE)
+    dependents = []
+    objects = cursor.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE type IN ('view', 'trigger', 'index') AND sql IS NOT NULL"
+    ).fetchall()
+    parent_identifier = re.compile(
+        r"(?<![A-Za-z0-9_])data_resi(?![A-Za-z0-9_])", re.IGNORECASE
+    )
+    for object_type, object_name, owner_table, sql in objects:
+        sql_text = str(sql or "")
+        owner_name = str(owner_table or "").strip().lower()
+        if object_type == "trigger":
+            # Item triggers belong to data_resi_detail and are intentionally
+            # retained. Only parent triggers can depend on removed header fields;
+            # triggers on other tables are checked when they query data_resi.
+            if owner_name == "data_resi_detail":
+                continue
+            if owner_name == "data_resi":
+                is_dependent = bool(identifier.search(sql_text))
+            else:
+                is_dependent = bool(
+                    parent_identifier.search(sql_text) and identifier.search(sql_text)
+                )
+        elif object_type == "index":
+            is_dependent = owner_name == "data_resi" and bool(identifier.search(sql_text))
+        else:  # views
+            is_dependent = bool(
+                parent_identifier.search(sql_text) and identifier.search(sql_text)
+            )
+        if is_dependent:
+            dependents.append(f"{object_type}: {object_name}")
+    if dependents:
+        raise RuntimeError(
+            "Migration v28 dibatalkan karena objek SQLite masih bergantung "
+            "pada kolom ringkasan barang data_resi: " + ", ".join(sorted(set(dependents)))
+        )
+
+    for field in legacy_fields:
+        current_columns = {
+            str(row[1]).strip()
+            for row in cursor.execute("PRAGMA table_info(data_resi)").fetchall()
+        }
+        if field in current_columns:
+            cursor.execute(f'ALTER TABLE data_resi DROP COLUMN "{field}"')
+
+    # Rebuild the parent outbox triggers without any item-summary columns.
+    columns = [
+        "no_resi", "kode_cabang", "tanggal_masuk", "tanggal_keluar",
+        "pengirim", "hp_pengirim", "alamat_pengirim", "kota_asal",
+        "penerima", "hp_penerima", "alamat_penerima", "kota_tujuan",
+        "ongkir_per_kg", "ongkir_per_cbm", "subtotal_ongkir", "jenis_pajak",
+        "total_ongkir", "pembayaran", "tanggal_pembayaran_resi", "status_resi",
+        "foto_bukti", "truk", "ket_buku_gudang", "no_manifest", "ket_manifest",
+        "revision", "sync_id", "created_at", "updated_at", "deleted_at",
+        "created_by_user_id", "created_by_username", "created_by_name",
+        "updated_by_user_id", "updated_by_username", "updated_by_name",
+    ]
+    live_columns = {
+        str(row[1]).strip()
+        for row in cursor.execute("PRAGMA table_info(data_resi)").fetchall()
+    }
+    columns = [field for field in columns if field in live_columns]
+
+    def payload_expr(record: str, *, insert=False, update=False):
+        pairs = []
+        for field in columns:
+            value_expr = f"{record}.{field}"
+            if insert and field == "created_by_user_id":
+                value_expr = f"COALESCE({value_expr}, mkt_audit_user_id())"
+            elif insert and field == "created_by_username":
+                value_expr = f"COALESCE(NULLIF({value_expr}, ''), mkt_audit_username())"
+            elif insert and field == "created_by_name":
+                value_expr = f"COALESCE(NULLIF({value_expr}, ''), mkt_audit_name())"
+            elif insert and field == "updated_by_user_id":
+                value_expr = f"COALESCE({value_expr}, mkt_audit_user_id())"
+            elif insert and field == "updated_by_username":
+                value_expr = f"COALESCE(NULLIF({value_expr}, ''), mkt_audit_username())"
+            elif insert and field == "updated_by_name":
+                value_expr = f"COALESCE(NULLIF({value_expr}, ''), mkt_audit_name())"
+            elif update and field.startswith("created_by_"):
+                old_value = f"OLD.{field}"
+                if field.endswith(("username", "name")):
+                    value_expr = f"COALESCE(NULLIF(NEW.{field}, ''), NULLIF({old_value}, ''))"
+                else:
+                    value_expr = f"COALESCE(NEW.{field}, {old_value})"
+            elif update and field == "updated_by_user_id":
+                value_expr = f"COALESCE(NEW.{field}, mkt_audit_user_id())"
+            elif update and field == "updated_by_username":
+                value_expr = f"COALESCE(NULLIF(NEW.{field}, ''), mkt_audit_username())"
+            elif update and field == "updated_by_name":
+                value_expr = f"COALESCE(NULLIF(NEW.{field}, ''), mkt_audit_name())"
+            pairs.extend((f"'{field}'", value_expr))
+        return "json_object(" + ", ".join(pairs) + ")"
+
+    changed_columns = [
+        field for field in columns
+        if field not in {"updated_at", "updated_by_user_id", "updated_by_username", "updated_by_name"}
+    ]
+    changed_expr = " OR ".join(
+        f"NEW.{field} IS NOT OLD.{field}" for field in changed_columns
+    ) or "0"
+    payload_new = payload_expr("NEW", insert=True)
+    payload_update = payload_expr("NEW", update=True)
+    payload_old = payload_expr("OLD")
+    cursor.execute(f"""
+        CREATE TRIGGER trg_local_data_resi_outbox_insert
+        AFTER INSERT ON data_resi
+        WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id = 1), 0) = 0
+        BEGIN
+            INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
+            VALUES ('data_resi', NEW.no_resi, 'INSERT', {payload_new});
+        END
+    """)
+    cursor.execute(f"""
+        CREATE TRIGGER trg_local_data_resi_outbox_update
+        AFTER UPDATE ON data_resi
+        WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id = 1), 0) = 0
+         AND ({changed_expr})
+        BEGIN
+            INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
+            VALUES ('data_resi', NEW.no_resi, 'UPDATE', {payload_update});
+        END
+    """)
+    cursor.execute(f"""
+        CREATE TRIGGER trg_local_data_resi_outbox_delete
+        AFTER DELETE ON data_resi
+        WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id = 1), 0) = 0
+        BEGIN
+            INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
+            VALUES ('data_resi', OLD.no_resi, 'DELETE', {payload_old});
+        END
+    """)
+
+    # Preserve the v11 local audit stamping behavior using only columns that
+    # remain in the normalized Resi header.
+    audit_columns = {
+        "created_by_user_id", "created_by_username", "created_by_name",
+        "updated_by_user_id", "updated_by_username", "updated_by_name",
+    }
+    audit_business_columns = [
+        str(row[1]).strip()
+        for row in cursor.execute("PRAGMA table_info(data_resi)").fetchall()
+        if str(row[1]).strip() not in audit_columns
+        and str(row[1]).strip() not in {"created_at", "updated_at"}
+    ]
+    if audit_business_columns:
+        update_of = ", ".join(audit_business_columns)
+        cursor.execute(f"""
+            CREATE TRIGGER trg_local_audit_data_resi_update
+            AFTER UPDATE OF {update_of} ON data_resi
+            WHEN mkt_audit_is_sync() = 0
+            BEGIN
+                UPDATE data_resi
+                SET updated_by_user_id = mkt_audit_user_id(),
+                    updated_by_username = mkt_audit_username(),
+                    updated_by_name = mkt_audit_name()
+                WHERE no_resi = NEW.no_resi;
+            END
+        """)
+
+    # The compatibility view is computed exclusively from the normalized detail
+    # table. It is read-only and never participates in the sync/outbox layer.
+    cursor.execute("""
+        CREATE VIEW v_data_resi AS
+        WITH ordered_detail AS (
+            SELECT no_resi, urutan, id_detail, nama_barang, koli, berat, cbm
+            FROM data_resi_detail
+            WHERE deleted_at IS NULL
+            ORDER BY no_resi, urutan, id_detail
+        ), detail_summary AS (
+            SELECT
+                no_resi,
+                group_concat(NULLIF(TRIM(nama_barang), ''), ', ') AS nama_barang,
+                SUM(CASE
+                    WHEN TRIM(COALESCE(koli, '')) = '' THEN 0
+                    ELSE CAST(REPLACE(REPLACE(TRIM(koli), '.', ''), ',', '.') AS REAL)
+                END) AS koli,
+                SUM(COALESCE(CAST(berat AS REAL), 0)) AS berat,
+                SUM(COALESCE(CAST(cbm AS REAL), 0)) AS cbm,
+                json_group_array(json_object(
+                    'nama', COALESCE(nama_barang, ''),
+                    'qty', COALESCE(koli, ''),
+                    'berat', COALESCE(berat, 0),
+                    'cbm', COALESCE(cbm, 0)
+                )) AS rincian_json
+            FROM ordered_detail
+            GROUP BY no_resi
+        )
+        SELECT
+            r.*,
+            r.rowid AS rowid,
+            COALESCE(s.nama_barang, '') AS nama_barang,
+            CAST(COALESCE(s.koli, 0) AS INTEGER) AS koli,
+            COALESCE(s.berat, 0) AS berat,
+            COALESCE(s.cbm, 0) AS cbm,
+            COALESCE(s.rincian_json, '[]') AS rincian_json
+        FROM data_resi AS r
+        LEFT JOIN detail_summary AS s ON s.no_resi = r.no_resi
+    """)
+
+
 _SCHEMA_MIGRATIONS = {
     1: _migration_v1,
     2: _migration_v2,
@@ -3008,6 +3482,9 @@ _SCHEMA_MIGRATIONS = {
     23: _migration_v23,
     24: _migration_v24,
     25: _migration_v25,
+    26: _migration_v26,
+    27: _migration_v27,
+    28: _migration_v28,
 }
 
 

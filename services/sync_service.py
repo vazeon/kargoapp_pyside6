@@ -18,8 +18,8 @@ from supabase_client import supabase
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 50
-TABLES = {"data_resi", "data_resi_detail", "cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "buku_gudang", "manifest", "invoice_workbook", "invoice_header", "invoice_detail", "invoice_payment", "invoice_resi"}
-MASTER_TABLES = {"cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "buku_gudang", "manifest"}
+TABLES = {"data_resi", "data_resi_detail", "cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "manifest", "invoice_workbook", "invoice_header", "invoice_detail", "invoice_payment", "invoice_resi"}
+MASTER_TABLES = {"cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "manifest"}
 
 
 class SyncConflictError(RuntimeError):
@@ -47,11 +47,10 @@ SYNC_COLUMNS = {
         "no_resi", "kode_cabang", "tanggal_masuk", "tanggal_keluar",
         "pengirim", "hp_pengirim", "alamat_pengirim", "kota_asal",
         "penerima", "hp_penerima", "alamat_penerima", "kota_tujuan",
-        "nama_barang", "koli", "berat", "cbm",
         "ongkir_per_kg", "ongkir_per_cbm", "subtotal_ongkir",
         "jenis_pajak", "total_ongkir", "pembayaran", "tanggal_pembayaran_resi", "status_resi",
         "foto_bukti", "truk", "ket_buku_gudang", "no_manifest",
-        "ket_manifest", "rincian_json", "revision",
+        "ket_manifest", "revision",
         "created_at", "updated_at", "sync_id", "deleted_at",
         "created_by_user_id", "created_by_username", "created_by_name",
         "updated_by_user_id", "updated_by_username", "updated_by_name",
@@ -106,12 +105,6 @@ SYNC_COLUMNS = {
         "updated_at", "deleted_at", "created_by_user_id", "created_by_username",
         "created_by_name", "updated_by_user_id", "updated_by_username", "updated_by_name",
     },
-    "buku_gudang": {
-        "id_gudang", "kode_cabang", "tanggal", "no_resi", "jenis", "status_resi",
-        "sync_id", "created_at", "updated_at", "deleted_at",
-        "created_by_user_id", "created_by_username", "created_by_name",
-        "updated_by_user_id", "updated_by_username", "updated_by_name",
-    },
     "manifest": {
         "id_manifest", "kode_cabang", "tanggal", "no_polisi", "nama_sopir",
         "nama_kapal", "note_manifest", "status_manifest", "sync_id",
@@ -160,7 +153,6 @@ SYNC_REQUIRED = {
     "master_pengirim": {"id_pengirim", "kode_cabang", "sync_id"},
     "truk": {"kode_cabang", "no_polisi", "sync_id"},
     "kapal": {"nama_kapal", "sync_id"},
-    "buku_gudang": {"id_gudang", "kode_cabang", "sync_id"},
     "manifest": {"id_manifest", "kode_cabang", "sync_id"},
     "invoice_workbook": {"workbook_id", "no_workbook"},
     "invoice_header": {"no_invoice"},
@@ -205,15 +197,6 @@ def _connect():
     conn.execute("PRAGMA busy_timeout = 20000")
     install_sqlite_audit_functions(conn)
 
-    # Safety net terawal: SEMUA jalur sync memakai _connect(), sehingga
-    # schema Buku Gudang harus dipastikan siap sebelum caller menjalankan
-    # query apa pun yang menyebut sync_id/deleted_at. Fungsi ini didefinisikan
-    # di bawah tetapi sudah tersedia ketika module selesai di-import.
-    try:
-        _ensure_buku_gudang_local_schema(conn)
-    except Exception:
-        conn.close()
-        raise
     return conn
 
 
@@ -434,10 +417,6 @@ def _json_payload(table_name: str, value: Any) -> Dict[str, Any]:
             if key in payload:
                 payload[key] = _to_int(payload.get(key), 0)
 
-        for key in ("berat", "cbm"):
-            if key in payload:
-                payload[key] = _to_float(payload.get(key), 0.0)
-
         for key in ("tanggal_masuk", "tanggal_keluar", "tanggal_pembayaran_resi"):
             if key in payload:
                 payload[key] = _to_date_or_none(payload.get(key))
@@ -475,13 +454,6 @@ def _json_payload(table_name: str, value: Any) -> Dict[str, Any]:
 
     elif table == "invoice_payment":
         payload["nominal"] = _to_int(payload.get("nominal"), 0)
-
-    if isinstance(payload.get("rincian_json"), str):
-        raw = payload.get("rincian_json") or "[]"
-        try:
-            payload["rincian_json"] = json.loads(raw)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            payload["rincian_json"] = []
 
     return payload
 
@@ -766,175 +738,17 @@ def _update_resi_with_cas(clean: Dict[str, Any]) -> None:
 
 
 
-def _server_buku_gudang_row(id_gudang: str) -> Optional[Dict[str, Any]]:
-    """Ambil satu Buku Gudang dari server untuk idempotent push."""
-    gid = str(id_gudang or "").strip().upper()
-    if not gid:
-        return None
-    rows = (
-        supabase
-        .table("buku_gudang")
-        .select("id_gudang,kode_cabang,tanggal,no_resi,jenis,status_resi,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name")
-        .eq("id_gudang", gid)
-        .limit(1)
-        .execute()
-    ).data or []
-    return rows[0] if rows else None
-
-
-def _server_buku_gudang_by_sync_id(sync_id: str) -> Optional[Dict[str, Any]]:
-    """Cari Buku Gudang dengan identitas lintas perangkat yang stabil.
-
-    `id_gudang` berisi GDG-<no_resi> dan memang berubah saat suffix pajak Resi
-    berganti. `sync_id` tidak berubah; lookup berdasarkan id_gudang saja akan
-    menganggap row yang sama tidak ada lalu mencoba INSERT dengan sync_id lama.
-    """
-    sid = str(sync_id or "").strip()
-    if not sid:
-        return None
-    rows = (
-        supabase
-        .table("buku_gudang")
-        .select("id_gudang,kode_cabang,tanggal,no_resi,jenis,status_resi,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name")
-        .eq("sync_id", sid)
-        .limit(1)
-        .execute()
-    ).data or []
-    return rows[0] if rows else None
-
-
-def _same_buku_gudang_business_state(local: Dict[str, Any], remote: Dict[str, Any]) -> bool:
-    """Bandingkan field bisnis Buku Gudang, abaikan timestamp/aktor housekeeping."""
-    fields = (
-        "id_gudang", "kode_cabang", "tanggal", "no_resi", "jenis", "status_resi",
-        "sync_id", "deleted_at",
-    )
-    for field in fields:
-        lv = local.get(field)
-        rv = remote.get(field)
-        if field in {"id_gudang", "kode_cabang", "no_resi", "jenis", "status_resi", "sync_id"}:
-            lv = str(lv or "").strip().upper()
-            rv = str(rv or "").strip().upper()
-        elif field == "deleted_at":
-            lv = None if lv in (None, "") else str(lv)
-            rv = None if rv in (None, "") else str(rv)
-        if lv != rv:
-            return False
-    return True
-
-
-def _same_buku_gudang_state_except_id(
-    local: Dict[str, Any], remote: Dict[str, Any]
-) -> bool:
-    """Bandingkan isi Buku Gudang selain id_gudang yang diturunkan dari no_resi."""
-    fields = ("kode_cabang", "tanggal", "no_resi", "jenis", "status_resi", "sync_id", "deleted_at")
-    for field in fields:
-        lv, rv = local.get(field), remote.get(field)
-        if field in {"kode_cabang", "no_resi", "jenis", "status_resi", "sync_id"}:
-            lv, rv = str(lv or "").strip().upper(), str(rv or "").strip().upper()
-        elif field == "tanggal":
-            lv, rv = str(lv or "").strip(), str(rv or "").strip()
-        elif field == "deleted_at":
-            lv = None if lv in (None, "") else str(lv).strip()
-            rv = None if rv in (None, "") else str(rv).strip()
-        if lv != rv:
-            return False
-    return True
-
-
-def _buku_gudang_only_remote_key_mismatch(
-    local: Dict[str, Any], remote: Optional[Dict[str, Any]]
-) -> bool:
-    """True only when the server's GDG key is malformed and every other business field matches.
-
-    id_gudang is a derived key (GDG-<no_resi>). A legacy row can therefore be
-    older by updated_at while its key is structurally inconsistent. In that narrow
-    case, allow the normal verified UPDATE path to repair the key; real business
-    differences such as status/date still go through the conflict guard.
-    """
-    if not isinstance(remote, dict) or not remote:
-        return False
-    sync_id = str(local.get("sync_id") or "").strip()
-    if not sync_id or str(remote.get("sync_id") or "").strip() != sync_id:
-        return False
-    local_no = str(local.get("no_resi") or "").strip().upper()
-    remote_no = str(remote.get("no_resi") or "").strip().upper()
-    remote_gid = str(remote.get("id_gudang") or "").strip().upper()
-    if not local_no or local_no != remote_no:
-        return False
-    if not remote_gid.startswith("GDG-") or remote_gid == f"GDG-{remote_no}":
-        return False
-    return _same_buku_gudang_state_except_id(local, remote)
 
 
 
-def _requeue_buku_gudang_key_repairs(conn) -> int:
-    """Queue a fresh canonical Buku Gudang UPDATE for safe, stuck key-only conflicts."""
-    try:
-        rows = conn.execute(
-            """
-            SELECT record_key FROM sync_conflicts
-            WHERE table_name='buku_gudang' AND status='OPEN'
-            UNION
-            SELECT record_key FROM sync_outbox
-            WHERE table_name='buku_gudang' AND status='CONFLICT'
-            ORDER BY record_key
-            LIMIT 100
-            """
-        ).fetchall()
-    except sqlite3.Error:
-        return 0
 
-    queued = 0
-    for row in rows:
-        sync_id = str(row[0] or "").strip()
-        if not sync_id:
-            continue
-        if conn.execute(
-            """
-            SELECT 1 FROM sync_outbox
-            WHERE table_name='buku_gudang' AND record_key=? AND status='PENDING'
-            LIMIT 1
-            """,
-            (sync_id,),
-        ).fetchone():
-            continue
-        try:
-            local = _local_row_json(conn, "buku_gudang", "sync_id=?", (sync_id,))
-            if not local:
-                continue
-            remote = _server_buku_gudang_by_sync_id(sync_id)
-            if not _buku_gudang_only_remote_key_mismatch(local, remote):
-                continue
-            no_resi = str(local.get("no_resi") or "").strip().upper()
-            if not no_resi:
-                continue
-            payload = {
-                field: local.get(field)
-                for field in SYNC_COLUMNS["buku_gudang"]
-                if field in local
-            }
-            # Do not trust a malformed local derived key either.
-            payload["id_gudang"] = f"GDG-{no_resi}"
-            conn.execute(
-                """
-                INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
-                VALUES ('buku_gudang', ?, 'UPDATE', ?)
-                """,
-                (sync_id, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))),
-            )
-            queued += 1
-            logger.warning(
-                "[SYNC] Antrean perbaikan id_gudang dibuat untuk buku_gudang/%s (%s).",
-                sync_id, payload["id_gudang"],
-            )
-        except Exception as exc:
-            # A transient network issue or malformed legacy row must not block
-            # unrelated outbox work. The original conflict remains for diagnosis.
-            logger.debug(
-                "[SYNC] Belum bisa menyiapkan perbaikan id_gudang %s: %s", sync_id, exc
-            )
-    return queued
+
+
+
+
+
+
+
 
 
 def _same_manifest_business_state(local: Dict[str, Any], remote: Dict[str, Any]) -> bool:
@@ -970,7 +784,7 @@ def _server_upsert(table_name: str, operation: str, payload: Dict[str, Any]) -> 
     if operation == "DELETE" and table_name in {
         "data_resi", "data_resi_detail", "cabang_wilayah", "numbering_settings",
         "numbering_counters", "master_penerima", "master_pengirim", "truk",
-        "kapal", "buku_gudang", "manifest",
+        "kapal", "manifest",
     }:
         clean["deleted_at"] = _utc_now()
 
@@ -1127,126 +941,6 @@ def _server_upsert(table_name: str, operation: str, payload: Dict[str, Any]) -> 
             .upsert(clean, on_conflict="sync_id")
             .execute()
         )
-    elif table_name == "buku_gudang":
-        clean.pop("is_synced", None)
-        # Kontrak aplikasi: id_gudang adalah key turunan GDG-<no_resi>.
-        # Recovery/fallback ini penting untuk outbox legacy yang mungkin masih
-        # membawa id_gudang lama meski no_resi sudah berubah (contoh KT-18042
-        # menjadi KT-18042-P). Normalisasi hanya untuk ID dalam namespace GDG-;
-        # identitas lintas perangkat sync_id tetap tidak berubah.
-        no_resi = str(clean.get("no_resi") or "").strip().upper()
-        gid = str(clean.get("id_gudang") or "").strip().upper()
-        if no_resi and gid.startswith("GDG-"):
-            canonical_gid = f"GDG-{no_resi}"
-            if gid != canonical_gid:
-                logger.warning(
-                    "[SYNC] Memulihkan id_gudang %s menjadi %s berdasarkan no_resi %s.",
-                    gid, canonical_gid, no_resi,
-                )
-                clean["id_gudang"] = canonical_gid
-                gid = canonical_gid
-        sid = str(clean.get("sync_id") or "").strip()
-        if not gid or not sid:
-            raise ValueError("buku_gudang membutuhkan id_gudang dan sync_id.")
-
-        remote_by_gid = _server_buku_gudang_row(gid)
-        remote_by_sid = _server_buku_gudang_by_sync_id(sid)
-
-        # Jika gid baru belum ada tetapi sync_id sudah tersimpan pada row
-        # dengan gid lama, ini adalah rename Buku Gudang (misalnya pajak toggle),
-        # bukan INSERT baru. Jika kedua lookup menunjuk row berbeda, hentikan
-        # sebagai konflik eksplisit daripada menimpa row yang tidak terkait.
-        if (
-            remote_by_gid
-            and remote_by_sid
-            and str(remote_by_gid.get("sync_id") or "").strip() != sid
-            and str(remote_by_sid.get("sync_id") or "").strip() == sid
-        ):
-            raise SyncConflictError(
-                "id_gudang tujuan sudah dipakai row Buku Gudang lain di server."
-            )
-        remote = remote_by_sid or remote_by_gid
-        if remote_by_gid and str(remote_by_gid.get("sync_id") or "").strip() not in ("", sid):
-            raise SyncConflictError(
-                "Buku Gudang dengan id_gudang sama sudah dimiliki sync_id lain di server."
-            )
-
-        if operation == "INSERT":
-            if remote:
-                remote_sid = str(remote.get("sync_id") or "").strip()
-                if remote_sid == sid:
-                    # INSERT sebelumnya sudah sukses atau row yang sama sudah
-                    # diperbarui lewat event rename. Jangan memutar state server
-                    # kembali ke id_gudang lama hanya karena antrean INSERT lama.
-                    return
-                raise SyncConflictError(
-                    "Buku Gudang dengan id_gudang sama sudah dimiliki sync_id lain di server."
-                )
-            response = supabase.table("buku_gudang").insert(clean).execute()
-        elif operation == "UPDATE":
-            if remote is None:
-                # Update lokal terjadi sebelum row pertama kali berhasil dikirim.
-                # Kirim state terkini sebagai INSERT, bukan UPDATE.
-                response = supabase.table("buku_gudang").insert(clean).execute()
-            else:
-                remote_sid = str(remote.get("sync_id") or "").strip()
-                if remote_sid and remote_sid != sid:
-                    raise SyncConflictError(
-                        "Buku Gudang yang sama memiliki sync_id berbeda di server."
-                    )
-                if _same_buku_gudang_business_state(clean, remote):
-                    # Perubahan lokal hanya mengulang state yang sudah ada di server.
-                    # Ini terutama menangani retry/housekeeping tanpa membutuhkan
-                    # izin UPDATE dari RLS.
-                    return
-                # Update via sync_id agar perubahan id_gudang tidak menjadi
-                # INSERT palsu dengan sync_id yang sudah unique di server.
-                # Minta representation dan verifikasi hasilnya: UPDATE yang
-                # terkena RLS/0 row tidak boleh dianggap sukses hanya karena
-                # request HTTP tidak melempar exception.
-                response = (
-                    supabase.table("buku_gudang")
-                    .update(clean)
-                    .eq("sync_id", sid)
-                    .select("sync_id,id_gudang,no_resi")
-                    .execute()
-                )
-                updated_rows = getattr(response, "data", None) or []
-                if updated_rows:
-                    updated = updated_rows[0]
-                    if (
-                        str(updated.get("sync_id") or "").strip() == sid
-                        and str(updated.get("id_gudang") or "").strip().upper() == gid
-                        and str(updated.get("no_resi") or "").strip().upper() == no_resi
-                    ):
-                        return
-
-                # Some deployments may not return representation despite the
-                # select request. Re-read by stable identity before deciding.
-                verified = _server_buku_gudang_by_sync_id(sid)
-                if (
-                    verified
-                    and str(verified.get("sync_id") or "").strip() == sid
-                    and str(verified.get("id_gudang") or "").strip().upper() == gid
-                    and str(verified.get("no_resi") or "").strip().upper() == no_resi
-                ):
-                    return
-                raise SyncConflictError(
-                    "UPDATE Buku Gudang tidak terkonfirmasi: server belum menyimpan "
-                    f"id_gudang={gid} dan no_resi={no_resi} untuk sync_id={sid}. "
-                    "Periksa RLS, trigger, atau antrean konflik."
-                )
-        else:
-            # DELETE/soft-delete memang merupakan UPDATE server. Biarkan RLS
-            # memutuskan apakah user berwenang melakukan penghapusan.
-            if remote is None:
-                return
-            remote_sid = str(remote.get("sync_id") or "").strip()
-            if remote_sid and remote_sid != sid:
-                raise SyncConflictError(
-                    "Buku Gudang yang hendak dihapus memiliki sync_id berbeda di server."
-                )
-            response = supabase.table("buku_gudang").update(clean).eq("sync_id", sid).execute()
     elif table_name == "manifest":
         clean.pop("is_synced", None)
         manifest_id = str(clean.get("id_manifest") or "").strip().upper()
@@ -2132,11 +1826,6 @@ def _mark_success(conn, outbox_id: int, table_name: str, record_key: str) -> Non
             "UPDATE data_resi SET is_synced = 1 WHERE no_resi = ?",
             (record_key,),
         )
-    elif table_name == "buku_gudang":
-        conn.execute(
-            "UPDATE buku_gudang SET is_synced = 1 WHERE sync_id = ? OR id_gudang = ?",
-            (record_key, record_key),
-        )
     elif table_name in {"master_penerima", "master_pengirim", "truk", "kapal", "manifest"}:
         # Migration v16 memasang trigger outbox master sebagai AFTER UPDATE ON
         # tanpa filter kolom. Karena itu UPDATE housekeeping is_synced=1 akan
@@ -2649,12 +2338,7 @@ def push_pending(limit: int = BATCH_SIZE, *, include_draft_stats: bool = False):
         # running revision/timestamp conflict checks. Keep the final snapshot and
         # preserve older queue history with status SUPERSEDED.
         coalesced_resi = _supersede_obsolete_pending_resi_updates(conn)
-        # A legacy Buku Gudang conflict may be stuck because the server row's
-        # id_gudang is inconsistent with its own no_resi. Requeue a verified,
-        # idempotent UPDATE only when every other business field matches; real
-        # status/date/branch conflicts remain untouched.
-        repaired_buku_keys = _requeue_buku_gudang_key_repairs(conn)
-        if coalesced_resi or repaired_buku_keys:
+        if coalesced_resi:
             conn.commit()
 
         rows = conn.execute(
@@ -2666,7 +2350,7 @@ def push_pending(limit: int = BATCH_SIZE, *, include_draft_stats: bool = False):
                   'cabang_wilayah',
                   'numbering_settings', 'numbering_counters',
                   'master_penerima', 'master_pengirim', 'truk', 'kapal',
-                  'buku_gudang', 'manifest',
+                  'manifest',
                   'data_resi', 'data_resi_detail',
                   'invoice_workbook', 'invoice_header', 'invoice_detail',
                   'invoice_payment', 'invoice_resi'
@@ -2698,7 +2382,6 @@ def push_pending(limit: int = BATCH_SIZE, *, include_draft_stats: bool = False):
                     WHEN table_name = 'manifest' THEN 13
                     WHEN table_name = 'data_resi' THEN 14
                     WHEN table_name = 'data_resi_detail' THEN 15
-                    WHEN table_name = 'buku_gudang' THEN 16
                     WHEN table_name = 'invoice_workbook' THEN 17
                     WHEN table_name = 'invoice_header' THEN 18
                     WHEN table_name = 'invoice_detail' THEN 19
@@ -2745,23 +2428,7 @@ def push_pending(limit: int = BATCH_SIZE, *, include_draft_stats: bool = False):
                         )
                         continue
                 elif table_name in MASTER_TABLES and table_name != 'numbering_counters' and operation in {'UPDATE', 'DELETE'}:
-                    if table_name == "buku_gudang" and operation == "UPDATE":
-                        remote_book = _server_buku_gudang_by_sync_id(
-                            str(payload.get("sync_id") or "").strip()
-                        )
-                        if _buku_gudang_only_remote_key_mismatch(payload, remote_book):
-                            # id_gudang is derived from no_resi. Repair a malformed
-                            # server key when all other business fields agree, even
-                            # if server updated_at is newer due to prior housekeeping.
-                            remote_newer = None
-                            logger.warning(
-                                "[SYNC] Memulihkan id_gudang Buku Gudang %s agar sesuai dengan no_resi %s.",
-                                remote_book.get("id_gudang"), payload.get("no_resi"),
-                            )
-                        else:
-                            remote_newer = _master_remote_newer_than_payload(payload, remote_book)
-                    else:
-                        remote_newer = _local_master_is_older_than_server(table_name, payload)
+                    remote_newer = _local_master_is_older_than_server(table_name, payload)
                     if remote_newer:
                         _mark_conflict(
                             conn, outbox_id, table_name, record_key, payload, remote_newer
@@ -3157,18 +2824,10 @@ def _manifest_local_key_by_id(conn, payload: Dict[str, Any]) -> str:
 
 
 def _delete_local_resi(conn, no_resi: str) -> None:
-    """Hapus resi beserta tabel child lokal yang memiliki FK ke data_resi.
-
-    data_resi_detail memakai ON DELETE CASCADE, tetapi buku_gudang pada
-    database lokal tidak memakai CASCADE. Karena itu child harus dihapus
-    eksplisit sebelum parent agar SQLite tidak memblokir DELETE.
-    """
+    """Hapus Resi beserta rincian barang yang bergantung langsung padanya."""
     no_resi = str(no_resi or "").strip().upper()
     if not no_resi:
         return
-
-    # Child tanpa CASCADE pada schema lokal.
-    conn.execute("DELETE FROM buku_gudang WHERE no_resi = ?", (no_resi,))
 
     # Tetap eksplisit supaya aman bila schema lama belum memiliki ON DELETE CASCADE.
     conn.execute("DELETE FROM data_resi_detail WHERE no_resi = ?", (no_resi,))
@@ -3374,19 +3033,16 @@ def _apply_remote_resi(conn, payload: Dict[str, Any]) -> None:
     columns = [
         "no_resi", "kode_cabang", "tanggal_masuk", "tanggal_keluar", "pengirim",
         "hp_pengirim", "alamat_pengirim", "kota_asal", "penerima", "hp_penerima",
-        "alamat_penerima", "kota_tujuan", "nama_barang", "koli", "berat", "cbm",
+        "alamat_penerima", "kota_tujuan",
         "ongkir_per_kg", "ongkir_per_cbm", "subtotal_ongkir", "jenis_pajak",
         "total_ongkir", "pembayaran", "tanggal_pembayaran_resi", "status_resi", "foto_bukti", "truk",
-        "ket_buku_gudang", "no_manifest", "ket_manifest", "rincian_json", "is_synced",
+        "ket_buku_gudang", "no_manifest", "ket_manifest", "is_synced",
         "revision", "created_at", "updated_at", "sync_id", "deleted_at",
         "created_by_user_id", "created_by_username", "created_by_name",
         "updated_by_user_id", "updated_by_username", "updated_by_name",
     ]
     values = [payload.get(c) for c in columns]
-    index_rincian = columns.index("rincian_json")
     index_synced = columns.index("is_synced")
-    if isinstance(values[index_rincian], (dict, list)):
-        values[index_rincian] = json.dumps(values[index_rincian], ensure_ascii=False)
     values[index_synced] = 1
     conn.execute(
         f"""
@@ -3696,131 +3352,6 @@ def _apply_remote_kapal(conn, payload: Dict[str, Any], *, force: bool = False) -
 
 
 
-def _apply_remote_buku_gudang(conn, payload: Dict[str, Any], *, force: bool = False) -> bool:
-    """Terapkan snapshot Buku Gudang berdasarkan sync_id yang stabil.
-
-    ``id_gudang`` dibentuk dari nomor resi sehingga dapat berubah saat suffix
-    pajak berubah. Karena itu, row yang sudah ada harus diperbarui berdasarkan
-    ``sync_id``; UPSERT yang hanya menargetkan ``id_gudang`` akan mencoba INSERT
-    dengan sync_id lama dan melanggar unique index lokal.
-    """
-    sid = str(payload.get("sync_id") or "").strip()
-    gid = str(payload.get("id_gudang") or "").strip().upper()
-    branch = str(payload.get("kode_cabang") or "").strip().upper()
-    if not sid or not gid or not branch:
-        return False
-    if not _ensure_local_branch_dependency(conn, branch):
-        logger.warning("[SYNC] buku_gudang/%s ditahan: cabang %s belum tersedia lokal.", sid, branch)
-        return False
-
-    local_by_sid = conn.execute(
-        "SELECT id_gudang, updated_at FROM buku_gudang WHERE sync_id=? LIMIT 1",
-        (sid,),
-    ).fetchone()
-    local_by_gid = conn.execute(
-        "SELECT sync_id FROM buku_gudang WHERE id_gudang=? LIMIT 1",
-        (gid,),
-    ).fetchone()
-
-    # Tombstone hanya boleh menghapus identitas yang cocok. Menghapus dengan
-    # ``id_gudang OR sync_id`` dapat menghapus dua row berbeda saat cache lama
-    # sudah memiliki pemetaan id_gudang/sync_id yang tidak konsisten.
-    if payload.get("deleted_at"):
-        if local_by_sid:
-            conn.execute("DELETE FROM buku_gudang WHERE sync_id=?", (sid,))
-        # Tombstone yang sudah tidak ada di cache tetap dianggap telah diterapkan.
-        return True
-
-    # Buku Gudang mempunyai relasi ke data_resi pada SQLite. Snapshot master
-    # generik berjalan sebelum pull_server_changes(), sehingga row Buku Gudang
-    # yang baru dibuat langsung di Supabase dapat tiba lebih dahulu daripada
-    # parent Resinya. Tunda row ini tanpa memajukan cursor atau mematikan FK;
-    # pull incremental akan menerapkannya setelah event data_resi masuk.
-    parent_no_resi = str(payload.get("no_resi") or "").strip().upper()
-    if parent_no_resi and not conn.execute(
-        "SELECT 1 FROM data_resi WHERE no_resi=? LIMIT 1",
-        (parent_no_resi,),
-    ).fetchone():
-        logger.debug(
-            "[SYNC] buku_gudang/%s ditunda: parent data_resi/%s belum tersedia lokal.",
-            sid,
-            parent_no_resi,
-        )
-        return False
-
-    identity_changed = bool(
-        local_by_sid and str(local_by_sid[0] or "").strip().upper() != gid
-    )
-    if (
-        local_by_sid
-        and not identity_changed
-        and not _master_remote_is_newer(local_by_sid[1], payload.get("updated_at"), force)
-    ):
-        return False
-
-    # Jika id_gudang tujuan masih ditempati sync_id lain, itu adalah row cache
-    # yang tertinggal dari pemetaan sebelumnya karena PK id_gudang unik di server.
-    # Hapus hanya bila row tersebut tidak punya perubahan lokal/conflict pending.
-    if local_by_gid and str(local_by_gid[0] or "").strip() != sid:
-        occupying_sid = str(local_by_gid[0] or "").strip()
-        if occupying_sid and _local_has_pending_or_conflict(
-            conn, "buku_gudang", occupying_sid
-        ):
-            logger.warning(
-                "[SYNC] buku_gudang/%s ditahan: id_gudang %s ditempati row %s "
-                "yang masih memiliki perubahan/conflict lokal.",
-                sid, gid, occupying_sid,
-            )
-            return False
-        conn.execute(
-            "DELETE FROM buku_gudang WHERE id_gudang=? AND COALESCE(sync_id, '')=?",
-            (gid, occupying_sid),
-        )
-
-    columns = [
-        "id_gudang", "kode_cabang", "tanggal", "no_resi", "jenis", "status_resi",
-        "sync_id", "created_at", "updated_at", "deleted_at",
-        "created_by_user_id", "created_by_username", "created_by_name",
-        "updated_by_user_id", "updated_by_username", "updated_by_name", "is_synced",
-    ]
-    values = (
-        gid,
-        branch,
-        payload.get("tanggal"),
-        str(payload.get("no_resi") or "").strip().upper() or None,
-        payload.get("jenis"),
-        payload.get("status_resi"),
-        sid,
-        payload.get("created_at"),
-        payload.get("updated_at"),
-        payload.get("deleted_at"),
-        payload.get("created_by_user_id"),
-        payload.get("created_by_username"),
-        payload.get("created_by_name"),
-        payload.get("updated_by_user_id"),
-        payload.get("updated_by_username"),
-        payload.get("updated_by_name"),
-        1,
-    )
-
-    if local_by_sid:
-        # Update tepat pada row canonical: sync_id dipakai sebagai identitas
-        # lintas perangkat, sementara id_gudang boleh berubah mengikuti no_resi.
-        assignments = ", ".join(f"{column}=?" for column in columns)
-        conn.execute(
-            f"UPDATE buku_gudang SET {assignments} WHERE sync_id=?",
-            values + (sid,),
-        )
-    else:
-        _sqlite_master_upsert(
-            conn,
-            "buku_gudang",
-            columns,
-            values,
-            ["id_gudang"],
-            [column for column in columns if column != "id_gudang"],
-        )
-    return True
 
 
 
@@ -3886,189 +3417,6 @@ def _delete_local_manifest(conn, payload: Dict[str, Any], record_key: str = "") 
         conn.execute("DELETE FROM manifest WHERE id_manifest=?", (manifest_id,))
 
 
-def _ensure_buku_gudang_local_schema(conn) -> None:
-    """Pastikan schema Buku Gudang tersedia sebelum sync menyentuh row lokal.
-
-    Ini sengaja berada di sync_service sebagai safety net. Bila aplikasi startup
-    menjalankan worker sync lebih cepat daripada bootstrap/migration database,
-    pull tidak boleh langsung gagal hanya karena kolom sync_id belum ada.
-    """
-    table = "buku_gudang"
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
-        (table,),
-    ).fetchone()
-    if not exists:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS buku_gudang (
-                id_gudang TEXT PRIMARY KEY,
-                kode_cabang TEXT NOT NULL,
-                tanggal DATE,
-                no_resi TEXT,
-                jenis TEXT,
-                status_resi TEXT,
-                is_synced INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                sync_id TEXT,
-                deleted_at TEXT,
-                created_by_user_id TEXT,
-                created_by_username TEXT,
-                created_by_name TEXT,
-                updated_by_user_id TEXT,
-                updated_by_username TEXT,
-                updated_by_name TEXT
-            )
-        """)
-
-    actual = {
-        str(row[1]).strip()
-        for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
-    }
-    additions = {
-        "sync_id": "TEXT",
-        "deleted_at": "TEXT",
-        "created_by_user_id": "TEXT",
-        "created_by_username": "TEXT",
-        "created_by_name": "TEXT",
-        "updated_by_user_id": "TEXT",
-        "updated_by_username": "TEXT",
-        "updated_by_name": "TEXT",
-    }
-    for column, ddl in additions.items():
-        if column not in actual:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
-
-    # Backfill identity for legacy/local rows exactly once.
-    rows = conn.execute(
-        f"SELECT rowid FROM {table} WHERE sync_id IS NULL OR TRIM(sync_id) = ''"
-    ).fetchall()
-    for (rowid,) in rows:
-        conn.execute(
-            f"UPDATE {table} SET sync_id=? WHERE rowid=?",
-            (str(uuid.uuid4()), rowid),
-        )
-
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_buku_gudang_sync_id "
-        "ON buku_gudang(sync_id)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_buku_gudang_cabang_sync "
-        "ON buku_gudang(kode_cabang, sync_id)"
-    )
-
-    # Pastikan infra outbox tersedia even bila DB bootstrap terlewat.
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS sync_outbox (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            table_name TEXT NOT NULL,
-            record_key TEXT NOT NULL,
-            operation TEXT NOT NULL CHECK(operation IN ('INSERT','UPDATE','DELETE')),
-            payload_json TEXT NOT NULL,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            status TEXT NOT NULL DEFAULT 'PENDING',
-            retry_count INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS sync_control (
-            id INTEGER PRIMARY KEY CHECK(id=1),
-            suppress_outbox INTEGER NOT NULL DEFAULT 0
-        )
-    """)
-    conn.execute("INSERT OR IGNORE INTO sync_control(id,suppress_outbox) VALUES(1,0)")
-
-    payload_new = "json_object(" + ", ".join([
-        "'id_gudang', NEW.id_gudang",
-        "'kode_cabang', NEW.kode_cabang",
-        "'tanggal', NEW.tanggal",
-        "'no_resi', NEW.no_resi",
-        "'jenis', NEW.jenis",
-        "'status_resi', NEW.status_resi",
-        "'sync_id', NEW.sync_id",
-        "'created_at', NEW.created_at",
-        "'updated_at', NEW.updated_at",
-        "'deleted_at', NEW.deleted_at",
-        "'created_by_user_id', NEW.created_by_user_id",
-        "'created_by_username', NEW.created_by_username",
-        "'created_by_name', NEW.created_by_name",
-        "'updated_by_user_id', NEW.updated_by_user_id",
-        "'updated_by_username', NEW.updated_by_username",
-        "'updated_by_name', NEW.updated_by_name",
-    ]) + ")"
-    payload_old = payload_new.replace("NEW.", "OLD.")
-
-    changed = " OR ".join(
-        f"NEW.{c} IS NOT OLD.{c}" for c in (
-            "id_gudang", "kode_cabang", "tanggal", "no_resi", "jenis",
-            "status_resi", "sync_id", "created_at", "deleted_at",
-            "created_by_user_id", "created_by_username", "created_by_name",
-            "updated_by_user_id", "updated_by_username", "updated_by_name",
-        )
-    )
-
-    # Buat trigger hanya jika belum ada atau definisinya berubah. _connect()
-    # dipakai oleh banyak jalur sync; DROP/CREATE setiap koneksi menaikkan
-    # schema_version SQLite dan menambah penulisan schema yang tidak perlu.
-    trigger_definitions = {
-        "trg_local_buku_gudang_outbox_insert": f"""
-            CREATE TRIGGER trg_local_buku_gudang_outbox_insert
-            AFTER INSERT ON buku_gudang
-            WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id=1),0)=0
-            BEGIN
-                INSERT INTO sync_outbox(table_name,record_key,operation,payload_json)
-                VALUES('buku_gudang',NEW.sync_id,'INSERT',{payload_new});
-            END
-        """,
-        "trg_local_buku_gudang_outbox_update": f"""
-            CREATE TRIGGER trg_local_buku_gudang_outbox_update
-            AFTER UPDATE ON buku_gudang
-            WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id=1),0)=0
-             AND ({changed})
-            BEGIN
-                INSERT INTO sync_outbox(table_name,record_key,operation,payload_json)
-                VALUES('buku_gudang',NEW.sync_id,'UPDATE',{payload_new});
-            END
-        """,
-        "trg_local_buku_gudang_outbox_delete": f"""
-            CREATE TRIGGER trg_local_buku_gudang_outbox_delete
-            AFTER DELETE ON buku_gudang
-            WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id=1),0)=0
-            BEGIN
-                INSERT INTO sync_outbox(table_name,record_key,operation,payload_json)
-                VALUES('buku_gudang',OLD.sync_id,'DELETE',{payload_old});
-            END
-        """,
-    }
-
-    trigger_names = tuple(trigger_definitions)
-    placeholders = ",".join("?" for _ in trigger_names)
-    existing_triggers = {
-        str(name): sql
-        for name, sql in conn.execute(
-            f"SELECT name, sql FROM sqlite_master "
-            f"WHERE type='trigger' AND name IN ({placeholders})",
-            trigger_names,
-        ).fetchall()
-    }
-
-    def _normalize_trigger_sql(sql: str) -> str:
-        return " ".join(str(sql or "").strip().rstrip(";").split()).casefold()
-
-    for name, definition in trigger_definitions.items():
-        current_definition = existing_triggers.get(name)
-        if current_definition and (
-            _normalize_trigger_sql(current_definition)
-            == _normalize_trigger_sql(definition)
-        ):
-            continue
-        if current_definition:
-            # Hanya trigger yang definisinya berbeda yang diperbarui.
-            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
-        conn.execute(definition)
-    conn.commit()
 
 
 def _validate_local_master_sync_schema(conn):
@@ -4077,7 +3425,6 @@ def _validate_local_master_sync_schema(conn):
         "master_pengirim":{"id_pengirim","kode_cabang","nama","sync_id","updated_at","deleted_at"},
         "truk":{"kode_cabang","no_polisi","sync_id","updated_at","deleted_at"},
         "kapal":{"nama_kapal","sync_id","updated_at","deleted_at"},
-        "buku_gudang":{"id_gudang","kode_cabang","no_resi","sync_id","updated_at","deleted_at"},
         "manifest":{"id_manifest","kode_cabang","sync_id","updated_at","deleted_at","note_manifest"},
     }
     for table, required in expected.items():
@@ -4131,9 +3478,7 @@ def sync_generic_masters() -> Dict[str, int]:
     )
 
     conn = _connect()
-    _ensure_buku_gudang_local_schema(conn)
-    # buku_gudang ditarik satu kali bersama snapshot operasional, bukan di sini.
-    counts = {"numbering": 0, "numbering_counters": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "buku_gudang": 0, "manifest": 0}
+    counts = {"numbering": 0, "numbering_counters": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "manifest": 0}
     try:
         _set_suppress(conn, True)
         repaired = _repair_unqueued_local_sync_rows(conn, {
@@ -4207,120 +3552,6 @@ def sync_generic_masters() -> Dict[str, int]:
         conn.close()
 
 
-def _resolve_superseded_buku_gudang_conflicts(conn) -> int:
-    """Resolve stale Buku Gudang conflicts only when a newer push succeeded.
-
-    Conflict payloads are historical snapshots. If the current local row is
-    marked synced, a later outbox event succeeded, there are no newer pending
-    changes, and the current live Supabase row has the same business state, the
-    older conflict is superseded. Preserve audit/conflict rows but mark them
-    RESOLVED; never use the historical remote_payload as the source of truth.
-    """
-    open_rows = conn.execute(
-        """
-        SELECT record_key FROM sync_conflicts
-        WHERE table_name = 'buku_gudang' AND status = 'OPEN'
-        UNION
-        SELECT record_key FROM sync_outbox
-        WHERE table_name = 'buku_gudang' AND status = 'CONFLICT'
-        ORDER BY record_key
-        """
-    ).fetchall()
-
-    healed = 0
-    local_columns = {
-        str(row[1]).strip()
-        for row in conn.execute("PRAGMA table_info(buku_gudang)").fetchall()
-    }
-    if not {"sync_id", "is_synced"}.issubset(local_columns):
-        return 0
-
-    for (record_key_raw,) in open_rows:
-        sync_id = str(record_key_raw or "").strip()
-        if not sync_id:
-            continue
-
-        local = _local_row_json(conn, "buku_gudang", "sync_id = ?", (sync_id,))
-        if not local or int(local.get("is_synced") or 0) != 1:
-            continue
-
-        success_row = conn.execute(
-            """
-            SELECT MAX(id) FROM sync_outbox
-            WHERE table_name = 'buku_gudang' AND record_key = ? AND status = 'SYNCED'
-            """,
-            (sync_id,),
-        ).fetchone()
-        latest_success_id = int(success_row[0] or 0) if success_row else 0
-        if not latest_success_id:
-            # No confirmed successful push means historical conflict cannot be
-            # safely inferred as resolved from the local cache alone.
-            continue
-
-        conflict_row = conn.execute(
-            """
-            SELECT MAX(id) FROM sync_outbox
-            WHERE table_name = 'buku_gudang' AND record_key = ? AND status = 'CONFLICT'
-            """,
-            (sync_id,),
-        ).fetchone()
-        latest_conflict_id = int(conflict_row[0] or 0) if conflict_row else 0
-        if latest_conflict_id >= latest_success_id:
-            continue
-
-        newer_unsettled = conn.execute(
-            """
-            SELECT 1 FROM sync_outbox
-            WHERE table_name = 'buku_gudang' AND record_key = ?
-              AND status IN ('PENDING', 'CONFLICT') AND id > ?
-            LIMIT 1
-            """,
-            (sync_id, latest_success_id),
-        ).fetchone()
-        if newer_unsettled:
-            continue
-
-        try:
-            remote = _server_buku_gudang_by_sync_id(sync_id)
-        except Exception as exc:
-            logger.debug(
-                "[SYNC] Belum bisa merekonsiliasi konflik Buku Gudang %s; pembacaan server gagal: %s",
-                sync_id, exc,
-            )
-            continue
-        if not isinstance(remote, dict) or not remote:
-            continue
-        if not _same_buku_gudang_business_state(local, remote):
-            continue
-
-        # The latest successful event is newer than all conflicted outbox events
-        # and live server state now matches. Retain queue/history rows for audit.
-        conn.execute(
-            """
-            UPDATE sync_outbox
-            SET status = 'SYNCED', last_error = NULL
-            WHERE table_name = 'buku_gudang' AND record_key = ?
-              AND status = 'CONFLICT' AND id < ?
-            """,
-            (sync_id, latest_success_id),
-        )
-        conn.execute(
-            """
-            UPDATE sync_conflicts
-            SET status = 'RESOLVED'
-            WHERE table_name = 'buku_gudang' AND record_key = ? AND status = 'OPEN'
-            """,
-            (sync_id,),
-        )
-        healed += 1
-
-    if healed:
-        logger.info(
-            "[SYNC] Menutup %s konflik Buku Gudang lama setelah push sukses terbaru "
-            "dan state bisnis cocok dengan Supabase; histori konflik dipertahankan.",
-            healed,
-        )
-    return healed
 
 
 def _resolve_superseded_data_resi_conflicts(conn) -> int:
@@ -4355,15 +3586,13 @@ def _resolve_superseded_data_resi_conflicts(conn) -> int:
         "no_resi", "kode_cabang", "tanggal_masuk", "tanggal_keluar",
         "pengirim", "hp_pengirim", "alamat_pengirim", "kota_asal",
         "penerima", "hp_penerima", "alamat_penerima", "kota_tujuan",
-        "nama_barang", "koli", "berat", "cbm", "ongkir_per_kg",
-        "ongkir_per_cbm", "subtotal_ongkir", "jenis_pajak", "total_ongkir",
-        "pembayaran", "status_resi", "foto_bukti", "truk",
-        "ket_buku_gudang", "no_manifest", "ket_manifest", "rincian_json",
+        "ongkir_per_kg", "ongkir_per_cbm", "subtotal_ongkir",
+        "jenis_pajak", "total_ongkir", "pembayaran", "status_resi",
+        "foto_bukti", "truk", "ket_buku_gudang", "no_manifest", "ket_manifest",
         "deleted_at",
     )
     upper_fields = {"no_resi", "kode_cabang", "status_resi", "no_manifest"}
-    integer_fields = {"koli", "ongkir_per_kg", "ongkir_per_cbm", "subtotal_ongkir", "total_ongkir"}
-    float_fields = {"berat", "cbm"}
+    integer_fields = {"ongkir_per_kg", "ongkir_per_cbm", "subtotal_ongkir", "total_ongkir"}
 
     def normalize(field, value):
         if value is None or value == "":
@@ -4372,18 +3601,6 @@ def _resolve_superseded_data_resi_conflicts(conn) -> int:
             try:
                 return int(float(value))
             except (TypeError, ValueError):
-                return str(value).strip()
-        if field in float_fields:
-            try:
-                # Round insignificant SQLite/Postgres float representation drift.
-                return round(float(value), 8)
-            except (TypeError, ValueError):
-                return str(value).strip()
-        if field == "rincian_json":
-            try:
-                parsed = json.loads(value) if isinstance(value, str) else value
-                return json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            except (TypeError, ValueError, json.JSONDecodeError):
                 return str(value).strip()
         text = str(value).strip()
         return text.upper() if field in upper_fields else text
@@ -4552,11 +3769,9 @@ def pull_server_changes(limit: int = BATCH_SIZE) -> int:
     conn = _connect()
     diterapkan = 0
     try:
-        _ensure_buku_gudang_local_schema(conn)
         _validate_local_master_sync_schema(conn)
-        # Resolve stale conflicts only after a newer successful push exists and
-        # the current live server business state matches the local row.
-        _resolve_superseded_buku_gudang_conflicts(conn)
+        # Resolve stale Resi conflicts only after a newer successful push exists
+        # and the current live server business state matches the local row.
         _resolve_superseded_data_resi_conflicts(conn)
         conn.commit()
         cursor = int(_get_state(conn, "last_server_change_id", "0") or 0)
@@ -4567,7 +3782,7 @@ def pull_server_changes(limit: int = BATCH_SIZE) -> int:
             .gt("id", cursor)
             .in_("table_name", [
                 "data_resi", "data_resi_detail", "numbering_settings", "numbering_counters",
-                "cabang_wilayah", "master_penerima", "master_pengirim", "truk", "kapal", "buku_gudang", "manifest",
+                "cabang_wilayah", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
                 "invoice_workbook", "invoice_header", "invoice_detail", "invoice_payment", "invoice_resi"
             ])
             .order("id", desc=False)
@@ -4696,27 +3911,12 @@ def pull_server_changes(limit: int = BATCH_SIZE) -> int:
                                 record_key, cursor,
                             )
                             break
-                elif table_name in {"master_penerima", "master_pengirim", "truk", "kapal", "buku_gudang"}:
-                    if table_name == "buku_gudang" and operation != "DELETE":
-                        parent_no_resi = str(payload.get("no_resi") or "").strip().upper()
-                        if parent_no_resi and not conn.execute(
-                            "SELECT 1 FROM data_resi WHERE no_resi=? LIMIT 1",
-                            (parent_no_resi,),
-                        ).fetchone():
-                            response_parent = (
-                                supabase.table("data_resi").select("*").eq("no_resi", parent_no_resi).limit(1).execute()
-                            )
-                            parent_rows = response_parent.data or []
-                            if parent_rows:
-                                parent_payload = parent_rows[0]
-                                if _ensure_local_branch_for_resi(conn, str(parent_payload.get("kode_cabang") or "")):
-                                    _apply_remote_resi(conn, parent_payload)
+                elif table_name in {"master_penerima", "master_pengirim", "truk", "kapal"}:
                     handlers = {
                         "master_penerima": _apply_remote_master_penerima,
                         "master_pengirim": _apply_remote_master_pengirim,
                         "truk": _apply_remote_truk,
                         "kapal": _apply_remote_kapal,
-                        "buku_gudang": _apply_remote_buku_gudang,
                     }
                     applied_master = handlers[table_name](conn, payload, force=True)
                     if not applied_master:
@@ -4866,7 +4066,7 @@ def _local_is_safe_for_initial_sync(conn) -> bool:
     # databases do not rerun that migration. Treat their unmarked rows as legacy
     # local changes so recovery can compare them with the server before pruning.
     for table in (
-        "data_resi", "buku_gudang", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
+        "data_resi", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
     ):
         columns = {
             str(row[1]).strip()
@@ -5238,20 +4438,6 @@ def _legacy_row_key(table_name: str, payload: Dict[str, Any]) -> str:
 def _normalized_sync_value(value: Any, field: Optional[str] = None) -> Any:
     if value is None or value == "":
         return None
-    if field == "rincian_json":
-        # SQLite stores this field as JSON text while PostgREST may return a
-        # decoded JSON array/object. Compare canonical JSON, not Python types.
-        parsed = value
-        if isinstance(value, str):
-            try:
-                parsed = json.loads(value)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                parsed = value.strip()
-        if isinstance(parsed, (dict, list)):
-            return json.dumps(
-                parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-            )
-        return parsed
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, (int, float)):
@@ -5295,8 +4481,6 @@ def _legacy_business_identity(table_name: str, payload: Dict[str, Any]) -> tuple
         )
     if table_name == "kapal":
         return (str(payload.get("nama_kapal") or "").strip().casefold(),)
-    if table_name == "buku_gudang":
-        return (str(payload.get("id_gudang") or "").strip().upper(),)
     if table_name == "data_resi":
         return (str(payload.get("no_resi") or "").strip().upper(),)
     if table_name == "manifest":
@@ -5317,7 +4501,7 @@ def _repair_unqueued_local_sync_rows(
     """
     stats = {"queued": 0, "marked_synced": 0, "conflicts": 0}
     eligible = (
-        "data_resi", "buku_gudang", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
+        "data_resi", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
     )
 
     for table_name in eligible:
@@ -5573,7 +4757,6 @@ def _delete_local_by_server_absence(conn, table_name: str, record_key: str) -> N
         "master_pengirim": "sync_id",
         "truk": "sync_id",
         "kapal": "sync_id",
-        "buku_gudang": "sync_id",
         "manifest": "sync_id",
     }.get(table_name)
     if key_col:
@@ -5647,18 +4830,11 @@ def _authoritative_reconcile_operational_snapshot(conn) -> dict[str, int]:
     """Reconcile full operational snapshot agar hard-delete Supabase ikut lokal."""
     resi_rows = _fetch_all("data_resi", page_size=500)
     detail_rows = _fetch_all("data_resi_detail", page_size=500)
-    buku_rows = _fetch_all(
-        "buku_gudang",
-        columns="id_gudang,kode_cabang,tanggal,no_resi,jenis,status_resi,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name",
-        page_size=500,
-    )
-
-    totals = {"resi": 0, "details": 0, "buku_gudang": 0, "deleted": 0, "protected": 0}
+    totals = {"resi": 0, "details": 0, "deleted": 0, "protected": 0}
     _set_suppress(conn, True)
     try:
         repaired = _repair_unqueued_local_sync_rows(conn, {
             "data_resi": resi_rows,
-            "buku_gudang": buku_rows,
         })
         if repaired["queued"] or repaired["conflicts"]:
             logger.warning(
@@ -5704,32 +4880,9 @@ def _authoritative_reconcile_operational_snapshot(conn) -> dict[str, int]:
                 _apply_remote_detail(conn, payload, "UPSERT")
                 totals["details"] += 1
 
-        for payload in buku_rows:
-            key = _remote_identity("buku_gudang", payload)
-            if not key:
-                continue
-            if payload.get("deleted_at"):
-                if not _local_has_pending_or_conflict(conn, "buku_gudang", key):
-                    _delete_local_by_server_absence(conn, "buku_gudang", key)
-                    totals["deleted"] += 1
-                else:
-                    totals["protected"] += 1
-                continue
-            if _local_has_pending_or_conflict(conn, "buku_gudang", key):
-                totals["protected"] += 1
-                continue
-            no_resi = str(payload.get("no_resi") or "").strip().upper()
-            if no_resi and not conn.execute(
-                "SELECT 1 FROM data_resi WHERE no_resi=? LIMIT 1", (no_resi,)
-            ).fetchone():
-                continue
-            if _apply_remote_buku_gudang(conn, payload, force=True):
-                totals["buku_gudang"] += 1
-
         for table_name, rows in (
             ("data_resi", resi_rows),
             ("data_resi_detail", detail_rows),
-            ("buku_gudang", buku_rows),
         ):
             pruned = _reconcile_authoritative_table(conn, table_name, rows)
             totals["deleted"] += pruned["deleted"]
@@ -5876,7 +5029,6 @@ def _reconcile_existing_db_snapshot(conn) -> Dict[str, int]:
         "details": int(operational.get("details", 0)),
         "conflicts": 0,
         "skipped": 0,
-        "buku_gudang": int(operational.get("buku_gudang", 0)),
         "deleted": int(operational.get("deleted", 0)),
         "protected": int(operational.get("protected", 0)),
         "baseline_id": int(baseline_id),
@@ -5887,12 +5039,12 @@ def _reconcile_existing_db_snapshot(conn) -> Dict[str, int]:
 def initial_sync() -> Dict[str, int]:
     """Isi SQLite baru dari snapshot Supabase sebelum incremental sync dimulai."""
     if not _session_ready():
-        return {"branches": 0, "wilayah": 0, "cabang_wilayah": 0, "numbering": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "buku_gudang": 0, "manifest": 0, "resi": 0, "details": 0}
+        return {"branches": 0, "wilayah": 0, "cabang_wilayah": 0, "numbering": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "manifest": 0, "resi": 0, "details": 0}
 
     conn = _connect()
     try:
         if _bootstrap_state(conn) == "1":
-            return {"branches": 0, "wilayah": 0, "cabang_wilayah": 0, "numbering": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "buku_gudang": 0, "manifest": 0, "resi": 0, "details": 0}
+            return {"branches": 0, "wilayah": 0, "cabang_wilayah": 0, "numbering": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "manifest": 0, "resi": 0, "details": 0}
 
         if not _local_is_safe_for_initial_sync(conn):
             # DB lama/non-kosong kini disamakan dengan snapshot server terkini.
@@ -5915,7 +5067,6 @@ def initial_sync() -> Dict[str, int]:
                 "incremental dimulai dari change_id=%s.",
                 recovery.get("resi", 0),
                 recovery.get("details", 0),
-                recovery.get("buku_gudang", 0),
                 recovery.get("deleted", 0),
                 recovery.get("protected", 0),
                 baseline_id,
@@ -5932,8 +5083,7 @@ def initial_sync() -> Dict[str, int]:
     finally:
         conn.close()
 
-    # _connect() sudah menjamin schema Buku Gudang siap. Validasi eksplisit
-    # tetap dipertahankan di titik sebelum snapshot sebagai guard tambahan.
+    # Pastikan koneksi lokal dapat dibuka sebelum mengambil snapshot remote.
     conn = _connect()
     conn.close()
 
@@ -5960,17 +5110,15 @@ def initial_sync() -> Dict[str, int]:
     pengirim_rows = _fetch_all("master_pengirim", columns="id_pengirim,kode_cabang,nama,no_hp,alamat,kota,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name", page_size=500)
     truk_rows = _fetch_all("truk", columns="kode_cabang,jenis_truk,no_polisi,nama_sopir,hp_sopir,ket_truk,foto_truk,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name", page_size=500)
     kapal_rows = _fetch_all("kapal", columns="nama_kapal,tujuan,ket_kapal,foto_kapal,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name", page_size=500)
-    buku_gudang_rows = _fetch_all("buku_gudang", columns="id_gudang,kode_cabang,tanggal,no_resi,jenis,status_resi,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name", page_size=500)
     manifest_rows = _fetch_all("manifest", columns="id_manifest,kode_cabang,tanggal,no_polisi,nama_sopir,nama_kapal,note_manifest,status_manifest,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name", page_size=500)
     resi_rows = _fetch_all("data_resi", page_size=500)
     detail_rows = _fetch_all("data_resi_detail", page_size=500)
 
     conn = _connect()
-    _ensure_buku_gudang_local_schema(conn)
     applied_branches = applied_cabang_wilayah = 0
     applied_numbering = 0
     applied_master_penerima = applied_master_pengirim = 0
-    applied_truk = applied_kapal = applied_buku_gudang = applied_manifest = 0
+    applied_truk = applied_kapal = applied_manifest = 0
     applied_resi = applied_details = 0
     try:
         _set_suppress(conn, True)
@@ -6007,18 +5155,12 @@ def initial_sync() -> Dict[str, int]:
             if _apply_remote_manifest(conn, payload, force=True):
                 applied_manifest += 1
 
-        # Buku Gudang bergantung pada Resi, jadi parent Resi dipasang lebih dulu.
+        # Resi dipasang lebih dulu sebagai parent untuk rincian barang.
         for payload in resi_rows:
             if payload.get("deleted_at"):
                 continue
             _apply_remote_resi(conn, payload)
             applied_resi += 1
-
-        for payload in buku_gudang_rows:
-            if payload.get("deleted_at"):
-                continue
-            if _apply_remote_buku_gudang(conn, payload, force=True):
-                applied_buku_gudang += 1
 
         for payload in detail_rows:
             if payload.get("deleted_at"):
@@ -6039,7 +5181,6 @@ def initial_sync() -> Dict[str, int]:
             "master_pengirim": applied_master_pengirim,
             "truk": applied_truk,
             "kapal": applied_kapal,
-            "buku_gudang": applied_buku_gudang,
             "manifest": applied_manifest,
             "resi": applied_resi,
             "details": applied_details,
@@ -6053,7 +5194,7 @@ def initial_sync() -> Dict[str, int]:
 
 def _preflight_repair_legacy_outbox() -> Dict[str, int]:
     eligible = (
-        "data_resi", "buku_gudang", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
+        "data_resi", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
     )
     candidate_tables = []
     conn = _connect()
@@ -6215,9 +5356,9 @@ def sync_once(cancel_event=None) -> Dict[str, int]:
         generic = {
             "numbering": 0, "numbering_counters": 0,
             "master_penerima": 0, "master_pengirim": 0,
-            "truk": 0, "kapal": 0, "buku_gudang": 0, "manifest": 0,
+            "truk": 0, "kapal": 0, "manifest": 0,
         }
-        operational_snapshot = {"buku_gudang": 0, "deleted": 0, "protected": 0}
+        operational_snapshot = {"deleted": 0, "protected": 0}
 
         if _full_reconcile_is_due():
             _check_sync_cancelled(cancel_event)
@@ -6281,7 +5422,6 @@ def sync_once(cancel_event=None) -> Dict[str, int]:
         "master_pengirim": int(generic.get("master_pengirim", 0)),
         "truk": int(generic.get("truk", 0)),
         "kapal": int(generic.get("kapal", 0)),
-        "buku_gudang": int(operational_snapshot.get("buku_gudang", 0)),
         "manifest": int(generic.get("manifest", 0)),
     }
 

@@ -1002,7 +1002,7 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                     COALESCE(r.pembayaran, ''), COALESCE(r.created_at, ''),
                     COALESCE(r.revision, 0),
                     COALESCE(date(r.created_at, 'localtime'), r.tanggal_masuk, '')
-                FROM data_resi r
+                FROM v_data_resi r
                 LEFT JOIN manifest m
                   ON m.id_manifest = r.no_manifest
                  AND m.kode_cabang = r.kode_cabang

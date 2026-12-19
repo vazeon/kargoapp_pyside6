@@ -67,7 +67,7 @@ def ambil_provinsi_tersedia(kode_cabang: str) -> list[str]:
                     )
                     ELSE UPPER(TRIM(COALESCE(r.kota_tujuan, '')))
                 END AS provinsi
-            FROM data_resi AS r
+            FROM v_data_resi AS r
             WHERE UPPER(COALESCE(r.kode_cabang, '')) = ?
               AND COALESCE(TRIM(r.deleted_at), '') = ''
               AND COALESCE(TRIM(r.no_resi), '') <> ''
@@ -176,7 +176,7 @@ def ambil_data_resi_kuartal(
                 d.berat AS detail_berat,
                 d.cbm AS detail_cbm,
                 d.id_detail AS detail_id
-            FROM data_resi AS r
+            FROM v_data_resi AS r
             LEFT JOIN data_resi_detail AS d
               ON d.no_resi = r.no_resi
              AND COALESCE(TRIM(d.deleted_at), '') = ''

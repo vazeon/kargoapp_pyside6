@@ -19,7 +19,7 @@ from PySide6.QtCore import (
     Slot,
     QPersistentModelIndex,
 )
-from PySide6.QtGui import QBrush, QFont
+from PySide6.QtGui import QBrush
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -71,14 +71,15 @@ from themes.components.table import get_table_input_styles
 from themes.modules.resi import (
     get_btn_simpan_cetak_style,
     get_resi_detail_barang_theme,
+    get_resi_detail_barang_font,
+    get_resi_detail_barang_header_style,
+    get_resi_history_filter_font,
+    get_resi_history_list_font,
+    get_resi_history_date_appearance,
     get_resi_rekening_styles,
     get_resi_static_styles,
     get_resi_styles,
     get_btn_clear_container_style,
-)
-from themes.modules.manifest import (
-    get_manifest_history_date_appearance,
-    get_manifest_styles,
 )
 
 from utils.printer.print_resi import cetak_resi_ke_printer
@@ -103,16 +104,15 @@ from utils.input_style_helper import (
 from utils.typography import (
     APPLICATION_NAME,
     ORGANIZATION_NAME,
-    get_fixed_font_sizes,
-    get_font_weights,
     konversi_font_qss_ke_point,
     konversi_style_font_ke_point,
-    ukuran_font_px_ke_pt,
 )
 
-_FONT_WEIGHTS = get_font_weights()
-
 logger = logging.getLogger(__name__)
+
+# Wilayah tujuan sepenuhnya mengikuti settings.provinsi_tujuan dari client
+# config Supabase. Wilayah pertama pada daftar aktif menjadi pilihan default.
+# Data Resi/kontak tidak pernah dipakai untuk menambah opsi wilayah.
 
 class ResiReadWorker(QThread):
     """Pembacaan database saja; widget dan transaksi tetap di GUI thread."""
@@ -459,6 +459,249 @@ class TabResi(QWidget):
             return list(raw)
         return raw or fallback
 
+    @staticmethod
+    def _normalisasi_daftar_wilayah(nilai=None):
+        """Ambil daftar wilayah dari settings.provinsi_tujuan client config.
+
+        Nilai ini berasal dari JSON Supabase yang telah disimpan ke
+        pengaturan_sistem saat bootstrap. Data bebas dari Resi/kontak tidak
+        pernah digunakan untuk menambah opsi combobox.
+        """
+        if isinstance(nilai, str):
+            try:
+                nilai = json.loads(nilai)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                nilai = []
+
+        if not isinstance(nilai, (list, tuple)):
+            nilai = []
+
+        kandidat = []
+        for index, item in enumerate(nilai):
+            if isinstance(item, dict):
+                aktif = item.get("aktif", 1)
+                if str(aktif).strip().lower() in {"0", "false", "no", "nonaktif"}:
+                    continue
+                nama = item.get("nama_wilayah") or item.get("name") or ""
+                urutan = item.get("urutan", index * 10)
+            else:
+                nama = item
+                urutan = index * 10
+
+            nama = " ".join(str(nama or "").strip().upper().split())
+            # Cegah nilai rusak/hasil gabungan kota masuk sebagai wilayah.
+            if not nama or nama.startswith("-") or " - " in nama:
+                continue
+            try:
+                urutan = int(urutan)
+            except (TypeError, ValueError):
+                urutan = index * 10
+            kandidat.append((urutan, index, nama))
+
+        kandidat.sort(key=lambda row: (row[0], row[1]))
+        daftar = []
+        seen = set()
+        for _urutan, _index, nama in kandidat:
+            if nama not in seen:
+                daftar.append(nama)
+                seen.add(nama)
+
+        return daftar
+
+    def _daftar_wilayah_aktif(self):
+        """Kembalikan daftar wilayah aktif sesuai konfigurasi Supabase."""
+        return list(getattr(self, "_daftar_wilayah_tujuan", []))
+
+    def _wilayah_default_aktif(self):
+        """Wilayah pertama pada daftar resmi menjadi default form."""
+        daftar = self._daftar_wilayah_aktif()
+        return daftar[0] if daftar else ""
+
+    @staticmethod
+    def _normalisasi_konfigurasi_kota(nilai=None, wilayah_valid=None):
+        """Normalisasi settings.kota_tujuan tanpa mengambil kota dari data transaksi.
+
+        Format yang didukung adalah mapping nama wilayah ke daftar objek kota
+        dengan field ``nama`` dan alias opsional, atau daftar string sederhana.
+        Popup hanya menampilkan nama kota kanonis. Data hanya berasal dari
+        client config Supabase yang disimpan ke pengaturan_sistem.
+        """
+        if isinstance(nilai, str):
+            try:
+                nilai = json.loads(nilai)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                nilai = {}
+        if not isinstance(nilai, dict):
+            return {}
+
+        wilayah_valid = {
+            " ".join(str(item or "").strip().upper().split())
+            for item in (wilayah_valid or [])
+            if str(item or "").strip()
+        }
+        hasil = {}
+        for raw_wilayah, daftar_raw in nilai.items():
+            wilayah = " ".join(str(raw_wilayah or "").strip().upper().split())
+            if not wilayah or (wilayah_valid and wilayah not in wilayah_valid):
+                continue
+            if isinstance(daftar_raw, str):
+                try:
+                    daftar_raw = json.loads(daftar_raw)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+            if not isinstance(daftar_raw, (list, tuple)):
+                continue
+
+            daftar = []
+            seen = set()
+            for item in daftar_raw:
+                if isinstance(item, dict):
+                    aktif = item.get("aktif", 1)
+                    if str(aktif).strip().lower() in {"0", "false", "no", "nonaktif"}:
+                        continue
+                    nama = item.get("nama") or item.get("name") or item.get("kota") or ""
+                    alias_raw = item.get("alias") or []
+                else:
+                    nama = item
+                    alias_raw = []
+
+                nama = " ".join(str(nama or "").strip().upper().split())
+                if isinstance(alias_raw, str):
+                    alias_raw = [alias_raw]
+                if not isinstance(alias_raw, (list, tuple)):
+                    alias_raw = []
+                aliases = []
+                for alias in alias_raw:
+                    alias = " ".join(str(alias or "").strip().upper().split())
+                    if alias and alias != nama and alias not in aliases:
+                        aliases.append(alias)
+
+                if not nama or nama in seen or nama.startswith("-"):
+                    continue
+                seen.add(nama)
+                # Popup hanya menampilkan nama kota; alias dipakai untuk pencarian.
+                daftar.append({
+                    "nama": nama,
+                    "alias": aliases,
+                })
+
+            hasil[wilayah] = daftar
+        return hasil
+
+    def _perbarui_autocomplete_kota_tujuan(self, *_args):
+        """Muat saran kota dari settings.kota_tujuan untuk wilayah terpilih.
+
+        Completer kota berdiri sendiri: tidak mengisi penerima, telepon, atau
+        detail alamat, dan tidak mengambil opsi dari master_penerima/Resi.
+        """
+        model = getattr(self, "model_autocomplete_kota_tujuan", None)
+        if model is None:
+            return
+
+        try:
+            raw = db_service.get_setting("kota_tujuan")
+            config = self._normalisasi_konfigurasi_kota(
+                raw, self._daftar_wilayah_aktif()
+            )
+        except Exception:
+            logger.exception("Gagal membaca settings.kota_tujuan")
+            config = getattr(self, "_konfigurasi_kota_tujuan", {})
+
+        self._konfigurasi_kota_tujuan = config
+        wilayah = " ".join(
+            str(self.cb_provinsi.currentText() or "").strip().upper().split()
+        )
+        daftar = config.get(wilayah, [])
+        nama_kota = [item["nama"] for item in daftar]
+        if model.stringList() != nama_kota:
+            model.setStringList(nama_kota)
+
+        # Model dan nilai yang dipilih sama-sama hanya memakai nama kota.
+        self._peta_label_kota_tujuan = {
+            item["nama"]: item["nama"] for item in daftar
+        }
+
+    def _tampilkan_saran_kota_tujuan(self, teks):
+        completer = getattr(self, "comp_kota_tujuan", None)
+        model = getattr(self, "model_autocomplete_kota_tujuan", None)
+        if completer is None or model is None:
+            return
+
+        query = " ".join(str(teks or "").strip().upper().split())
+        if not query:
+            return
+
+        wilayah = " ".join(
+            str(self.cb_provinsi.currentText() or "").strip().upper().split()
+        )
+        daftar = getattr(self, "_konfigurasi_kota_tujuan", {}).get(wilayah, [])
+        cocok = [
+            item["nama"]
+            for item in daftar
+            if query in item["nama"]
+            or any(query in alias for alias in item.get("alias", []))
+        ]
+        if model.stringList() != cocok:
+            model.setStringList(cocok)
+
+        if cocok:
+            # Filter sudah dilakukan terhadap nama dan alias. Kosongkan prefix
+            # QCompleter agar popup menampilkan nama kota kanonis saja, termasuk
+            # ketika pengguna mencari menggunakan alias seperti PALANGKARAYA.
+            completer.setCompletionPrefix("")
+            completer.complete()
+
+    def pilih_autocomplete_kota_tujuan(self, nama_kota):
+        """Pilih nama kota kanonis tanpa menyalin metadata/keterangan JSON."""
+        label = str(nama_kota or "").strip()
+        nama = getattr(self, "_peta_label_kota_tujuan", {}).get(label, label)
+        nama = " ".join(str(nama or "").strip().upper().split())
+        if not nama:
+            return
+
+        def terapkan_nama_kanonis(nilai=nama):
+            if not getattr(self, "txt_kota_penerima", None):
+                return
+            self.txt_kota_penerima.setText(nilai)
+            self.txt_kota_penerima.setCursorPosition(len(nilai))
+
+        # Terapkan langsung untuk respons UI, lalu ulangi setelah QCompleter
+        # menyelesaikan penyalinan display label ke line edit.
+        terapkan_nama_kanonis()
+        QTimer.singleShot(0, terapkan_nama_kanonis)
+
+    def _index_wilayah_default(self):
+        """Pilih item pertama dari daftar wilayah resmi yang terkonfigurasi."""
+        if not hasattr(self, "cb_provinsi") or self.cb_provinsi.count() <= 0:
+            return -1
+        wilayah_default = self._wilayah_default_aktif()
+        if not wilayah_default:
+            return -1
+        index = self.cb_provinsi.findText(
+            wilayah_default, Qt.MatchFlag.MatchFixedString
+        )
+        return index if index >= 0 else 0
+
+    def _atur_wilayah_default(self):
+        """Atur form ke wilayah pertama sesuai urutan konfigurasi Supabase."""
+        if not hasattr(self, "cb_provinsi"):
+            return
+        with blokir_signal_sementara(self.cb_provinsi):
+            self.cb_provinsi.setCurrentIndex(self._index_wilayah_default())
+
+    def _pilih_wilayah_resi(self, nilai):
+        """Pilih wilayah resmi; nilai legacy/kota jatuh ke default konfigurasi."""
+        teks = " ".join(str(nilai or "").strip().upper().split())
+        daftar = self._daftar_wilayah_aktif()
+        if teks not in daftar:
+            teks = self._wilayah_default_aktif()
+        index = self.cb_provinsi.findText(teks, Qt.MatchFlag.MatchFixedString) if teks else -1
+        if index < 0:
+            index = self._index_wilayah_default()
+        with blokir_signal_sementara(self.cb_provinsi):
+            self.cb_provinsi.setCurrentIndex(index)
+        self._perbarui_autocomplete_kota_tujuan()
+
     def _bangun_top_bar(self, layout_kiri):
         top_bar = QHBoxLayout()
         top_bar.setContentsMargins(0, 0, 0, 4)
@@ -482,9 +725,6 @@ class TabResi(QWidget):
         area_resi.setSpacing(8)
         self.lbl_edit_mode = QLabel("Edit")
         self.lbl_edit_mode.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-        font_edit = self.lbl_edit_mode.font()
-        font_edit.setWeight(QFont.Weight(_FONT_WEIGHTS["bold"]))
-        self.lbl_edit_mode.setFont(font_edit)
         self.lbl_edit_mode.hide()
 
         self.lbl_resi_tag = QLabel("No. Resi:")
@@ -546,13 +786,18 @@ class TabResi(QWidget):
         self.txt_kota_penerima = self._lineedit("Kota tujuan ...")
         self.cb_provinsi = QComboBox()
         self.cb_provinsi.installEventFilter(self)
-        self.cb_provinsi.addItems(
-            self._nilai_setting_list(
-                "provinsi_tujuan",
-                ["PROVINSI A", "PROVINSI B", "PROVINSI C"],
-            )
+        # settings.provinsi_tujuan berasal dari JSON client config Supabase.
+        self._daftar_wilayah_tujuan = self._normalisasi_daftar_wilayah(
+            self._nilai_setting_list("provinsi_tujuan", [])
         )
+        self.cb_provinsi.addItems(self._daftar_wilayah_tujuan)
+        # Item pertama dari settings.provinsi_tujuan menjadi default form.
+        # Tidak ada fallback hardcode: urutan master Supabase adalah acuan.
+        self._atur_wilayah_default()
         self.cb_provinsi.currentTextChanged.connect(self.otomatisasi_nomor_resi)
+        self.cb_provinsi.currentTextChanged.connect(
+            self._perbarui_autocomplete_kota_tujuan
+        )
         self.btn_clear_penerima = self._buat_tombol_clear_container(
             self.group_penerima,
             "Reset penerima",
@@ -601,10 +846,6 @@ class TabResi(QWidget):
         header = self.table_items.horizontalHeader()
 
         header.setHighlightSections(False)
-
-        font_header = header.font()
-        font_header.setWeight(QFont.Weight(_FONT_WEIGHTS["bold"]))
-        header.setFont(font_header)
 
         for kolom, lebar in {
             0: 42,
@@ -1189,6 +1430,7 @@ class TabResi(QWidget):
             self.group_penerima,
             indeks_combo_default=0,
         )
+        self._atur_wilayah_default()
         reset_form_input_global(
             self.group_tabel_container,
             kosongkan_tabel=True,
@@ -1242,6 +1484,7 @@ class TabResi(QWidget):
             indeks_combo_default=0,
             fokus_ke=self.txt_penerima,
         )
+        self._atur_wilayah_default()
         self.otomatisasi_nomor_resi()
 
     def bersihkan_detail_barang(self):
@@ -1349,11 +1592,7 @@ class TabResi(QWidget):
                 if editor.font() != font_tabel:
                     editor.setFont(font_tabel)
 
-    def _terapkan_tema_detail_barang(
-        self,
-        is_dark: bool,
-        body_size: int,
-    ) -> None:
+    def _terapkan_tema_detail_barang(self, is_dark: bool) -> None:
         table = getattr(self, "table_items", None)
         if table is None:
             return
@@ -1361,15 +1600,13 @@ class TabResi(QWidget):
         theme = get_resi_detail_barang_theme(is_dark=is_dark)
 
         qss = get_table_input_styles(is_dark, theme=theme)
+        qss += "\n" + get_resi_detail_barang_header_style()
         pasang_style_tabel(table, konversi_font_qss_ke_point(qss))
-        table.setAlternatingRowColors(True)
-        table.setShowGrid(True)
-        table.setMouseTracking(False)
-        table.viewport().setMouseTracking(False)
-
-        font_table = table.font()
-        font_table.setPointSizeF(ukuran_font_px_ke_pt(body_size))
-        table.setFont(font_table)
+        table.setAlternatingRowColors(theme["alternating_row_colors"])
+        table.setShowGrid(theme["show_grid"])
+        table.setMouseTracking(theme["mouse_tracking"])
+        table.viewport().setMouseTracking(theme["mouse_tracking"])
+        table.setFont(get_resi_detail_barang_font(table.font()))
 
     def sesuaikan_tema_lokal(self):
         is_dark = self._tema_gelap_aktif()
@@ -1398,7 +1635,7 @@ class TabResi(QWidget):
             with db_service.performance_timer(
                 "Resi.theme_step.build_styles", threshold=0.001
             ):
-                fs, styles = self._buat_resi_styles(is_dark)
+                styles = self._buat_resi_styles(is_dark)
 
             splitter = getattr(self, "splitter", None)
             if splitter is not None and splitter.styleSheet():
@@ -1427,11 +1664,11 @@ class TabResi(QWidget):
             with db_service.performance_timer(
                 "Resi.theme_step.history_static", threshold=0.001
             ):
-                self._terapkan_tema_histori_statis(fs)
+                self._terapkan_tema_histori_statis()
             with db_service.performance_timer(
                 "Resi.theme_step.history_manifest", threshold=0.001
             ):
-                self._terapkan_style_histori_seperti_manifest(is_dark)
+                self._terapkan_style_histori_resi(is_dark)
             with db_service.performance_timer(
                 "Resi.theme_step.input_theme", threshold=0.001
             ):
@@ -1439,10 +1676,7 @@ class TabResi(QWidget):
             with db_service.performance_timer(
                 "Resi.theme_step.detail_table", threshold=0.001
             ):
-                self._terapkan_tema_detail_barang(
-                    is_dark=is_dark,
-                    body_size=fs["body"],
-                )
+                self._terapkan_tema_detail_barang(is_dark=is_dark)
             with db_service.performance_timer(
                 "Resi.theme_step.account_style", threshold=0.001
             ):
@@ -1458,12 +1692,55 @@ class TabResi(QWidget):
             ):
                 terapkan_style_input_global(self, is_dark)
             with db_service.performance_timer(
+                "Resi.theme_step.autocomplete_popups", threshold=0.001
+            ):
+                self._terapkan_style_popup_autocomplete(styles)
+            with db_service.performance_timer(
                 "Resi.theme_step.detail_editor_font", threshold=0.001
             ):
                 self._samakan_tampilan_editor_detail_barang()
         finally:
             self.setUpdatesEnabled(True)
             self.update()
+
+    def _terapkan_style_popup_autocomplete(self, styles):
+        """Samakan font dan hover highlight semua popup autocomplete Tab Resi."""
+        qss = styles.get("autocomplete_popup")
+        if not qss:
+            return
+
+        pasangan = (
+            ("comp_pengirim", "txt_pengirim"),
+            ("comp_penerima", "txt_penerima"),
+            ("comp_kota_tujuan", "txt_kota_penerima"),
+        )
+        for nama_completer, nama_input in pasangan:
+            completer = getattr(self, nama_completer, None)
+            line_edit = getattr(self, nama_input, None)
+            if completer is None:
+                continue
+
+            popup = completer.popup()
+            if popup is None:
+                continue
+
+            # Gunakan font input pemiliknya. QSS popup tidak menetapkan ukuran
+            # font atau padding item, sehingga tinggi baris mengikuti metrik Qt
+            # seperti dropdown penerima yang sebelumnya sudah pas.
+            if line_edit is not None:
+                popup.setFont(line_edit.font())
+
+            if popup.styleSheet() != qss:
+                popup.setStyleSheet(qss)
+
+            popup.setMouseTracking(True)
+            popup.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+            viewport = popup.viewport()
+            if viewport is not None:
+                if line_edit is not None:
+                    viewport.setFont(line_edit.font())
+                viewport.setMouseTracking(True)
+                viewport.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
     def _tema_gelap_aktif(self):
         win = self.window()
@@ -1473,9 +1750,7 @@ class TabResi(QWidget):
 
     @staticmethod
     def _buat_resi_styles(is_dark):
-        fs = get_fixed_font_sizes()
-        styles = get_resi_styles(is_dark)
-        return fs, konversi_style_font_ke_point(styles)
+        return konversi_style_font_ke_point(get_resi_styles(is_dark))
 
     def _pasang_stylesheet_nama(self, nama_widgets, styles):
         for nama in nama_widgets:
@@ -1510,10 +1785,10 @@ class TabResi(QWidget):
         self._mulai_loading_histori()
         self._timer_histori.start()
 
-    def _terapkan_tema_histori_statis(self, fs_statis):
-        font = self.cb_periode_histori.font()
-        font.setPointSizeF(ukuran_font_px_ke_pt(fs_statis["body"]))
-        self.cb_periode_histori.setFont(font)
+    def _terapkan_tema_histori_statis(self):
+        self.cb_periode_histori.setFont(
+            get_resi_history_filter_font(self.cb_periode_histori.font())
+        )
         atur_tinggi_input(self.date_input, tinggi=32)
         atur_tinggi_input(self.cb_periode_histori, tinggi=32)
         atur_tinggi_input(self.txt_search)
@@ -1653,33 +1928,47 @@ class TabResi(QWidget):
             widget.setValidator(self.upper_validator)
 
     def _pastikan_autocomplete(self):
-        if hasattr(self, "model_autocomplete_pengirim"):
-            return
+        if not hasattr(self, "model_autocomplete_pengirim"):
+            self.model_autocomplete_pengirim = QStringListModel(self)
+            self.model_autocomplete_penerima = QStringListModel(self)
 
-        self.model_autocomplete_pengirim = QStringListModel(self)
-        self.model_autocomplete_penerima = QStringListModel(self)
+            self.comp_pengirim = self._buat_completer(
+                self.model_autocomplete_pengirim,
+                self.txt_pengirim,
+                self.pilih_autocomplete_pengirim,
+            )
+            self.comp_penerima = self._buat_completer(
+                self.model_autocomplete_penerima,
+                self.txt_penerima,
+                self.pilih_autocomplete_penerima,
+            )
 
-        self.comp_pengirim = self._buat_completer(
-            self.model_autocomplete_pengirim,
-            self.txt_pengirim,
-            self.pilih_autocomplete_pengirim,
-        )
-        self.comp_penerima = self._buat_completer(
-            self.model_autocomplete_penerima,
-            self.txt_penerima,
-            self.pilih_autocomplete_penerima,
-        )
+            self._hubungkan_autocomplete_once(
+                self.txt_pengirim,
+                "comp_pengirim",
+                lambda: self.eksekusi_autofill_pengirim(self.txt_pengirim.text()),
+            )
+            self._hubungkan_autocomplete_once(
+                self.txt_penerima,
+                "comp_penerima",
+                lambda: self.eksekusi_autofill_penerima(self.txt_penerima.text()),
+            )
 
-        self._hubungkan_autocomplete_once(
-            self.txt_pengirim,
-            "comp_pengirim",
-            lambda: self.eksekusi_autofill_pengirim(self.txt_pengirim.text()),
-        )
-        self._hubungkan_autocomplete_once(
-            self.txt_penerima,
-            "comp_penerima",
-            lambda: self.eksekusi_autofill_penerima(self.txt_penerima.text()),
-        )
+        # Autocomplete kota sengaja terpisah dari autocomplete penerima.
+        # Memilih kota hanya mengisi txt_kota_penerima.
+        if not hasattr(self, "model_autocomplete_kota_tujuan"):
+            self.model_autocomplete_kota_tujuan = QStringListModel(self)
+            self.comp_kota_tujuan = self._buat_completer(
+                self.model_autocomplete_kota_tujuan,
+                self.txt_kota_penerima,
+                self.pilih_autocomplete_kota_tujuan,
+            )
+            # MatchContains juga mendukung alias yang didefinisikan di JSON.
+            self.comp_kota_tujuan.setFilterMode(Qt.MatchFlag.MatchContains)
+
+            self.txt_kota_penerima.textEdited.connect(
+                self._tampilkan_saran_kota_tujuan
+            )
 
     def setup_autocomplete(self):
         self.kode_cabang = self._kode_cabang_aktif()
@@ -1690,9 +1979,11 @@ class TabResi(QWidget):
             self._autocomplete_cabang = self.kode_cabang
         for widget in (
             self.txt_hp_pengirim, self.txt_alamat_pengirim, self.txt_kota_pengirim,
-            self.txt_hp_penerima, self.txt_alamat_penerima, self.txt_kota_penerima,
+            self.txt_hp_penerima, self.txt_alamat_penerima,
         ):
             widget.setCompleter(None)
+        self.txt_kota_penerima.setCompleter(self.comp_kota_tujuan)
+        self._perbarui_autocomplete_kota_tujuan()
         self._request_read("autocomplete", "ambil_data_autocomplete", (self.kode_cabang,))
 
     @staticmethod
@@ -1753,7 +2044,7 @@ class TabResi(QWidget):
         self.txt_alamat_penerima.clear()
         self.txt_kota_penerima.clear()
         if hasattr(self, "cb_provinsi"):
-            self.cb_provinsi.setCurrentIndex(-1)
+            self._atur_wilayah_default()
 
     def eksekusi_autofill_penerima(self, nama_penerima):
         nama_penerima = str(nama_penerima or "").strip().upper()
@@ -1771,27 +2062,20 @@ class TabResi(QWidget):
 
             hp_master, alamat_master, kota_master, provinsi_master = detail
             self.txt_hp_penerima.setText(str(hp_master) if hp_master else "")
-            self.txt_kota_penerima.setText(
-                str(kota_master).strip().upper() if kota_master else "",
-            )
+            kota_master_clean = str(kota_master or "").strip().upper()
+            if kota_master_clean.startswith("-"):
+                kota_master_clean = kota_master_clean[1:].strip()
+            self.txt_kota_penerima.setText(kota_master_clean)
             self.txt_alamat_penerima.setText(
                 str(alamat_master).strip().upper() if alamat_master else "",
             )
 
             if hasattr(self, "cb_provinsi"):
                 provinsi_clean = str(provinsi_master or "").strip().upper()
-                if not provinsi_clean:
-                    self.cb_provinsi.setCurrentIndex(-1)
-                else:
-                    index = self.cb_provinsi.findText(
-                        provinsi_clean,
-                        Qt.MatchFlag.MatchFixedString,
-                    )
-                    if index >= 0:
-                        self.cb_provinsi.setCurrentIndex(index)
-                    else:
-                        self.cb_provinsi.addItem(provinsi_clean)
-                        self.cb_provinsi.setCurrentIndex(self.cb_provinsi.count() - 1)
+                # Jika master penerima belum memiliki wilayah atau nilainya
+                # legacy/invalid, gunakan item pertama dari konfigurasi resmi.
+                # Jangan menambahkan kota sebagai opsi wilayah.
+                self._pilih_wilayah_resi(provinsi_clean)
 
         except Exception:
             # Jangan kosongkan input pengguna ketika query master gagal; kegagalan
@@ -1800,7 +2084,7 @@ class TabResi(QWidget):
 
 
     def _sinkronkan_font_item_histori_resi(self, is_dark):
-        font_tanggal, warna_abu = get_manifest_history_date_appearance(is_dark)
+        font_tanggal, warna_abu = get_resi_history_date_appearance(is_dark)
         for parent_index in range(self.list_histori.topLevelItemCount()):
             parent = self.list_histori.topLevelItem(parent_index)
             if parent is None:
@@ -1810,16 +2094,12 @@ class TabResi(QWidget):
                 child.setFont(0, font_tanggal)
                 child.setForeground(0, QBrush(warna_abu))
 
-    def _terapkan_style_histori_seperti_manifest(self, is_dark):
-        style_manifest = konversi_style_font_ke_point(
-            get_manifest_styles(is_dark, False)
+    def _terapkan_style_histori_resi(self, is_dark):
+        styles = konversi_style_font_ke_point(get_resi_styles(is_dark))
+        self.list_histori.setStyleSheet(styles["list_histori"])
+        self.list_histori.setFont(
+            get_resi_history_list_font(self.list_histori.font())
         )
-        self.list_histori.setStyleSheet(style_manifest["list_histori"])
-        font_histori = self.list_histori.font()
-        font_histori.setPointSizeF(
-            ukuran_font_px_ke_pt(get_fixed_font_sizes()["body_small"])
-        )
-        self.list_histori.setFont(font_histori)
         self._sinkronkan_font_item_histori_resi(is_dark)
 
     @staticmethod
@@ -1989,7 +2269,7 @@ class TabResi(QWidget):
         }
 
     def _isi_tree_histori(self, rows, parent_default="Hasil Pencarian"):
-        font_tanggal, warna = get_manifest_history_date_appearance(
+        font_tanggal, warna = get_resi_history_date_appearance(
             self._tema_gelap_aktif()
         )
         request_key = getattr(self, "_history_request_key", None)
@@ -2542,6 +2822,25 @@ class TabResi(QWidget):
         return False
 
     def _validasi_form_sebelum_simpan(self):
+        provinsi = str(self.cb_provinsi.currentText() or "").strip().upper()
+        kota_tujuan = str(self.txt_kota_penerima.text() or "").strip()
+
+        # Kota tujuan harus selalu berada di bawah wilayah yang dipilih.
+        # Tanpa provinsi, format lama akan tersimpan sebagai "- KOTA" dan
+        # tidak akan cocok dengan filter wilayah Buku Gudang.
+        if provinsi not in self._daftar_wilayah_aktif():
+            self._atur_wilayah_default()
+            provinsi = str(self.cb_provinsi.currentText() or "").strip().upper()
+
+        if provinsi not in self._daftar_wilayah_aktif():
+            return self._peringatkan_validasi(
+                "Wilayah tujuan tidak valid. Pilih wilayah dari daftar resmi.",
+                self.cb_provinsi,
+            )
+
+        # Dengan default dari item pertama konfigurasi, kota tidak pernah
+        # disimpan sebagai tujuan berawalan dash akibat combo yang kosong.
+
         return True
 
     def _cetak_setelah_database_tersimpan(self, ctx, *, perubahan=False):
@@ -2699,7 +2998,10 @@ class TabResi(QWidget):
 
     def _siapkan_transaksi_form(self, no_resi, tanggal):
         kode_cabang = self._kode_cabang_aktif()
-        provinsi = self.cb_provinsi.currentText()
+        provinsi = str(self.cb_provinsi.currentText() or "").strip().upper()
+        if provinsi not in self._daftar_wilayah_aktif():
+            self._atur_wilayah_default()
+            provinsi = str(self.cb_provinsi.currentText() or "").strip().upper()
         kota_tujuan = self.txt_kota_penerima.text().strip()
         tujuan = f"{provinsi} - {kota_tujuan}" if kota_tujuan else provinsi
         kota_asal = self.txt_kota_pengirim.text().strip().upper()
@@ -3144,38 +3446,48 @@ class TabResi(QWidget):
         return QDate.currentDate()
 
     def _pecah_tujuan_resi(self, tujuan):
-        teks = str(tujuan or "").strip().upper()
+        """Pisahkan wilayah dan kota tanpa menganggap kota sebagai wilayah."""
+        teks = " ".join(str(tujuan or "").strip().upper().split())
+        wilayah_default = self._wilayah_default_aktif()
         if not teks:
-            return "", ""
+            return wilayah_default, ""
 
-        daftar_provinsi = sorted(
-            (self.cb_provinsi.itemText(i).strip().upper() for i in range(self.cb_provinsi.count())),
-            key=len,
-            reverse=True,
-        )
-        for provinsi in daftar_provinsi:
-            if teks == provinsi:
-                return provinsi, ""
-            awalan = f"{provinsi} - "
-            if teks.startswith(awalan):
-                return provinsi, teks[len(awalan):].strip()
+        # Cocokkan prefix wilayah resmi terlebih dahulu.
+        for wilayah in sorted(self._daftar_wilayah_aktif(), key=len, reverse=True):
+            if teks == wilayah:
+                return wilayah, ""
+            prefix = f"{wilayah} - "
+            if teks.startswith(prefix):
+                return wilayah, teks[len(prefix):].strip()
 
+        # Format legacy yang pernah tersimpan ketika wilayah kosong:
+        # "- NAMA KOTA". Kota dipertahankan, wilayah memakai item pertama config.
+        if teks.startswith("-"):
+            return wilayah_default, teks[1:].strip()
+
+        # Prefix asing tidak boleh menjadi master wilayah baru.
         if " - " in teks:
-            provinsi, kota = teks.split(" - ", 1)
-            return provinsi.strip(), kota.strip()
-        return teks, ""
+            _wilayah_asing, kota = teks.split(" - ", 1)
+            # Jangan mengunci nama wilayah tertentu di kode. Jika prefix lama
+            # tidak dikenal, gunakan default berdasarkan urutan konfigurasi.
+            return wilayah_default, kota.strip()
+
+        # Data lama yang hanya berisi kota memakai default dari config.
+        return wilayah_default, teks
 
     def _pilih_combo_berdasarkan_teks(self, combo, teks):
         nilai = str(teks or "").strip()
         if not nilai:
+            combo.setCurrentIndex(-1)
             return
         indeks = combo.findText(nilai, Qt.MatchFlag.MatchFixedString)
         if indeks < 0:
-            indeks = combo.findText(nilai, Qt.MatchFlag.MatchFixedString | Qt.MatchFlag.MatchCaseSensitive)
-        if indeks < 0:
-            combo.addItem(nilai)
-            indeks = combo.count() - 1
-        combo.setCurrentIndex(indeks)
+            indeks = combo.findText(
+                nilai,
+                Qt.MatchFlag.MatchFixedString | Qt.MatchFlag.MatchCaseSensitive,
+            )
+        # Jangan memasukkan data bebas/legacy ke master wilayah dari jalur edit.
+        combo.setCurrentIndex(indeks if indeks >= 0 else -1)
 
     @staticmethod
     def _desimal_db_ke_editor(nilai):
@@ -3248,8 +3560,10 @@ class TabResi(QWidget):
         self.txt_alamat_penerima.setText(str(row[6] or ""))
 
         provinsi, kota = self._pecah_tujuan_resi(row[7])
-        if provinsi:
-            self._pilih_combo_berdasarkan_teks(self.cb_provinsi, provinsi)
+        # Record valid mengikuti wilayah yang tersimpan. Record legacy/kosong
+        # dengan prefix wilayah kosong memakai item pertama konfigurasi agar
+        # form tidak pernah memilih nilai wilayah di luar master resmi.
+        self._pilih_wilayah_resi(provinsi)
         self.txt_kota_penerima.setText(kota)
 
         jenis_pajak = str(row[18] or "NONPAJAK").strip().upper() if len(row) > 18 else "NONPAJAK"
@@ -3614,6 +3928,7 @@ class TabResi(QWidget):
         if not self.isVisible():
             return
         try:
+            self._perbarui_autocomplete_kota_tujuan()
             kode_cabang = str(self._kode_cabang_aktif() or "").strip().upper()
             if getattr(self, "_autocomplete_cabang", None) != kode_cabang:
                 # Cabang berubah: setup_autocomplete membersihkan model lama.
@@ -3645,7 +3960,6 @@ class TabResi(QWidget):
             self.set_tanggal_resi(QDate.currentDate())
 
         status_combo = {
-            self.cb_provinsi: self.cb_provinsi.currentIndex(),
             self.cb_pajak: self.cb_pajak.currentIndex(),
             self.cb_payment: self.cb_payment.currentIndex(),
         }
@@ -3667,6 +3981,7 @@ class TabResi(QWidget):
                 else:
                     combo.setCurrentIndex(-1)
 
+        self._atur_wilayah_default()
         self.tambah_baris_barang()
 
         self.otomatisasi_nomor_resi()

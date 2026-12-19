@@ -1,12 +1,27 @@
 # themes/modules/resi.py
+from PySide6.QtGui import QColor, QFont
+
 from themes.colors import get_table_row_background, get_theme_colors
-from utils.typography import get_font_weights, get_master_font, get_fixed_font_sizes
+from utils.typography import (
+    get_font_weights,
+    get_master_font,
+    get_fixed_font_sizes,
+    get_fixed_font_sizes_pt,
+)
 
 _FONT_WEIGHTS = get_font_weights()
 
 def _warna_tema(is_dark: bool, gelap: str, terang: str) -> str:
     """Pilih warna tanpa menjauhkan kode warna dari blok style pemakainya."""
     return gelap if is_dark else terang
+
+
+def _autocomplete_hover_color(is_dark: bool, alpha: int) -> str:
+    """Warna hover autocomplete berupa tint aksen lembut sesuai tema aktif."""
+    accent = QColor(get_theme_colors(is_dark)["ui"]["selection_background"])
+    red, green, blue, _ = accent.getRgb()
+    alpha = max(0, min(255, int(alpha)))
+    return f"rgba({red}, {green}, {blue}, {alpha})"
 
 
 def get_resi_static_styles() -> dict:
@@ -87,7 +102,49 @@ def get_resi_detail_barang_theme(is_dark: bool) -> dict:
         "grid": _warna_tema(is_dark, "#2d3139", "#e2e8f0"),
         "selection_background": ui["selection_background"],
         "selection_text": "#ffffff",
+        "alternating_row_colors": True,
+        "show_grid": True,
+        "mouse_tracking": False,
     }
+
+
+def get_resi_detail_barang_font(base_font: QFont | None = None) -> QFont:
+    """Ukuran font isi tabel Detail Barang tanpa mengubah keluarga/font weight."""
+    font = QFont(base_font) if base_font is not None else QFont(get_master_font())
+    font.setPointSizeF(get_fixed_font_sizes_pt()["body"])
+    return font
+
+
+def get_resi_detail_barang_header_style() -> str:
+    """Style tipografi header tabel Detail Barang."""
+    return f"""
+        QHeaderView::section {{
+            font-weight: {_FONT_WEIGHTS["bold"]};
+        }}
+    """
+
+
+def get_resi_history_filter_font(base_font: QFont | None = None) -> QFont:
+    """Ukuran font filter histori tanpa mengubah keluarga/font weight."""
+    font = QFont(base_font) if base_font is not None else QFont(get_master_font())
+    font.setPointSizeF(get_fixed_font_sizes_pt()["body"])
+    return font
+
+
+def get_resi_history_list_font(base_font: QFont | None = None) -> QFont:
+    """Ukuran font daftar histori tanpa mengubah keluarga/font weight."""
+    font = QFont(base_font) if base_font is not None else QFont(get_master_font())
+    font.setPointSizeF(get_fixed_font_sizes_pt()["body_small"])
+    return font
+
+
+def get_resi_history_date_appearance(is_dark: bool) -> tuple[QFont, QColor]:
+    """Font dan warna tanggal item histori khusus Tab Resi."""
+    font = QFont(get_master_font())
+    font.setPointSizeF(get_fixed_font_sizes_pt()["caption"])
+    font.setItalic(True)
+    color = QColor("#94a3b8" if is_dark else "#64748b")
+    return font, color
 
 
 def get_btn_simpan_cetak_style() -> str:
@@ -247,17 +304,17 @@ def get_resi_styles(
             }}
         """,
         "list_histori": f"""
-            QListWidget {{
+            QTreeWidget {{
                 background-color: {ui["field_background"]};
                 color: {_warna_tema(is_dark, "#cbd5e1", "#1e293b")};
                 border: 1px solid {ui["field_border"]};
                 border-radius: 6px;
-                padding: 5px;
-                font-size: {body_size}px;
+                padding: 4px;
+                font-size: {body_small_size}px;
                 font-family: '{get_master_font()}';
             }}
-            QListWidget::item {{
-                padding: 6px;
+            QTreeView::item {{
+                padding: 4px;
             }}
         """,
         "txt_search": f"""
@@ -347,6 +404,35 @@ def get_resi_styles(
         """,
         "input_utama": input_style,
         "scroll_kiri": static_styles["scroll_kiri"],
+        # Satu style untuk popup autocomplete pengirim, penerima, dan kota.
+        # Ukuran font/baris mengikuti font QLineEdit pemilik QCompleter agar
+        # konsisten dengan dropdown penerima bawaan dan tidak terlalu tinggi.
+        "autocomplete_popup": f"""
+            QListView {{
+                /* Satu tingkat lebih kecil dari font input (body -> body_small). */
+                font-family: '{get_master_font()}';
+                font-size: {body_small_size}px;
+                background-color: {ui["field_background"]};
+                color: {ui["text_primary"]};
+                border: 1px solid {ui["field_border"]};
+                border-radius: 5px;
+                padding: 0px;
+                outline: 0;
+            }}
+            QListView::item {{
+                color: {ui["text_primary"]};
+            }}
+            /* Hover dibuat berupa tint aksen transparan, bukan blok warna solid. */
+            QListView::item:hover {{
+                background-color: {_autocomplete_hover_color(is_dark, 24)};
+                color: {ui["text_primary"]};
+            }}
+            QListView::item:selected,
+            QListView::item:selected:hover {{
+                background-color: {_autocomplete_hover_color(is_dark, 36)};
+                color: {ui["text_primary"]};
+            }}
+        """,
 
         "btn_generate_simpan": get_btn_simpan_cetak_style(),
         "lbl_reset_form": f"""

@@ -338,9 +338,9 @@ def _sinkronkan_metadata_invoice_resi_cursor(
 def _rename_resi_aman(cursor, no_resi_lama, no_resi_baru, kode_cabang):
     """Ganti primary key resi sambil menjaga seluruh FK internal tetap valid.
 
-    Strategi copy -> pindah child -> hapus parent lama sengaja dipakai agar
-    database existing yang tabel ``buku_gudang``-nya belum memiliki
-    ``ON UPDATE CASCADE`` tetap aman tanpa migrasi schema.
+    Strategi copy -> pindah child -> hapus parent lama dipertahankan agar
+    identitas Resi dan seluruh relasi transaksional dapat dipindahkan secara
+    eksplisit dalam satu transaksi tanpa bergantung pada cascade legacy.
     """
     lama = str(no_resi_lama or "").strip().upper()
     baru = str(no_resi_baru or "").strip().upper()
@@ -423,24 +423,6 @@ def _rename_resi_aman(cursor, no_resi_lama, no_resi_baru, kode_cabang):
     cursor.execute(
         "UPDATE data_resi_detail SET no_resi = ?, updated_at = CURRENT_TIMESTAMP WHERE no_resi = ?",
         (baru, lama),
-    )
-
-    # Buku Gudang mengikuti nomor Resi aktif. Jangan hanya mengganti id_gudang
-    # ketika nilainya persis cocok dengan bentuk lama: row legacy yang sudah
-    # tidak konsisten (mis. no_resi=lama tetapi id_gudang berbeda) harus ikut
-    # dipulihkan ke pasangan kanonis. Bila ID tujuan dimiliki row lain, constraint
-    # PK SQLite membatalkan transaksi sehingga tidak ada row lain yang tertimpa.
-    id_gudang_baru = f"GDG-{baru}"
-    cursor.execute(
-        """
-        UPDATE buku_gudang
-        SET no_resi = ?,
-            id_gudang = ?,
-            is_synced = 0,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE no_resi = ? AND kode_cabang = ?
-        """,
-        (baru, id_gudang_baru, lama, cabang),
     )
 
     # Metadata Invoice masih menunjuk nomor lama pada titik ini; perbarui
@@ -867,9 +849,8 @@ def ambil_identitas_pembuat_resi(no_resi):
 def ambil_detail_resi(no_resi):
     """Mengambil data lengkap satu resi untuk keperluan Cetak / Preview Nota.
 
-    Detail barang dibaca dari data_resi_detail. Kolom rincian_json tetap
-    dikembalikan pada posisi lama sebagai representasi kompatibilitas untuk UI
-    dan modul cetak yang sudah ada.
+    Detail barang dibaca dari data_resi_detail. Nilai ringkasan yang masih
+    dibutuhkan UI lama dihitung oleh view v_data_resi, bukan disimpan di header.
     """
 
     conn = None
@@ -904,7 +885,7 @@ def ambil_detail_resi(no_resi):
                    updated_by_user_id,
                    updated_by_username,
                    updated_by_name
-            FROM data_resi
+            FROM v_data_resi
             WHERE no_resi = ?
             """,
             (no_resi,),
@@ -1207,14 +1188,13 @@ def _insert_resi_baru(cursor, data, no_resi, kode_cabang):
             no_resi, kode_cabang, tanggal_masuk,
             pengirim, hp_pengirim, alamat_pengirim, kota_asal,
             penerima, hp_penerima, alamat_penerima, kota_tujuan,
-            nama_barang, berat, koli, cbm,
             ongkir_per_kg, ongkir_per_cbm, subtotal_ongkir, jenis_pajak, total_ongkir,
-            pembayaran, tanggal_pembayaran_resi, status_resi, foto_bukti, rincian_json, sync_id,
+            pembayaran, tanggal_pembayaran_resi, status_resi, foto_bukti, sync_id,
             created_by_user_id, created_by_username, created_by_name,
             updated_by_user_id, updated_by_username, updated_by_name, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                'DI GUDANG', 'BELUM', ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                'DI GUDANG', 'BELUM', ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         """,
         (
             no_resi, kode_cabang, data.get("tanggal_masuk"),
@@ -1226,15 +1206,12 @@ def _insert_resi_baru(cursor, data, no_resi, kode_cabang):
             str(data.get("hp_penerima", "")).strip(),
             str(data.get("alamat_penerima", "")).strip().upper(),
             str(data.get("kota_tujuan", "")).strip().upper(),
-            str(data.get("nama_barang", "")).strip().upper(),
-            data.get("berat", 0), data.get("koli", ""), data.get("cbm", 0),
             data.get("ongkir_per_kg", 0), data.get("ongkir_per_cbm", 0),
             data.get("subtotal_ongkir", 0),
             str(data.get("jenis_pajak", "NONPAJAK")).strip().upper() or "NONPAJAK",
             data.get("total_ongkir", 0),
             metode_pembayaran,
             tanggal_pembayaran_resi,
-            data.get("rincian_json", "[]"),
             str(data.get("sync_id") or uuid.uuid4()),
             *tuple(
                 data.get(key) if data.get(key) not in (None, "") else fallback
@@ -1250,32 +1227,6 @@ def _insert_resi_baru(cursor, data, no_resi, kode_cabang):
                     _audit_actor_values(),
                 )
             ),
-        ),
-    )
-
-def _upsert_buku_gudang_resi(cursor, data, no_resi, kode_cabang):
-    cursor.execute(
-        """
-        INSERT INTO buku_gudang (
-            id_gudang, kode_cabang, tanggal, no_resi,
-            jenis, status_resi, sync_id, updated_at
-        )
-        VALUES (?, ?, ?, ?, 'BARANG MASUK', 'DI GUDANG', ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(id_gudang) DO UPDATE SET
-            kode_cabang = excluded.kode_cabang,
-            tanggal = excluded.tanggal,
-            no_resi = excluded.no_resi,
-            jenis = excluded.jenis,
-            status_resi = excluded.status_resi,
-            deleted_at = NULL,
-            updated_at = CURRENT_TIMESTAMP
-        """,
-        (
-            f"GDG-{no_resi}",
-            kode_cabang,
-            data.get("tanggal_masuk"),
-            no_resi,
-            str(uuid.uuid4()),
         ),
     )
 
@@ -1749,22 +1700,6 @@ def _upsert_master_penerima_dari_buku_gudang(cursor, data, kode_cabang):
         ),
     )
 
-def _normalisasi_rincian_ringkas(data):
-    """Bangun satu baris rincian dari kolom ringkasan data_resi.
-
-    Dipakai bila detail barang diedit dari Buku Gudang, karena editor Buku Gudang
-    hanya memiliki kolom ringkasan dan tidak mengetahui pembagian multi-item.
-    """
-    return json.dumps(
-        [{
-            "nama": str(data.get("nama_barang", "") or "").strip().upper(),
-            "qty": str(data.get("koli", "") or "").strip(),
-            "berat": str(data.get("berat", "") or "").strip(),
-            "cbm": str(data.get("cbm", "") or "").strip(),
-        }],
-        ensure_ascii=False,
-    )
-
 def _normalisasi_rincian_resi(data):
     """Ambil rincian barang terstruktur, termasuk baris parsial tanpa nama.
 
@@ -1942,31 +1877,6 @@ def _koli_detail(nilai):
         return int(float(teks)) if teks else 0
     except (TypeError, ValueError):
         return 0
-
-def _sinkronkan_ringkasan_resi_dari_detail(cursor, no_resi, kode_cabang):
-    """Jaga kolom ringkasan data_resi untuk Manifest/Invoice/kode lama."""
-    rows = _ambil_rows_rincian_resi(cursor, no_resi)
-    if not rows:
-        return
-
-    nama = [str(row[0] or "").strip().upper() for row in rows if str(row[0] or "").strip()]
-    total_koli = sum(_koli_detail(row[1]) for row in rows)
-    total_berat = sum(_angka_detail(row[2]) for row in rows)
-    total_cbm = sum(_angka_detail(row[3]) for row in rows)
-    rincian = _rows_ke_rincian_resi(rows)
-    cursor.execute(
-        """
-        UPDATE data_resi
-        SET nama_barang = ?, koli = ?, berat = ?, cbm = ?, rincian_json = ?,
-            is_synced = 0, updated_at = CURRENT_TIMESTAMP
-        WHERE no_resi = ? AND kode_cabang = ?
-        """,
-        (
-            ", ".join(nama), str(total_koli) if total_koli > 0 else "",
-            total_berat, total_cbm, json.dumps(rincian, ensure_ascii=False),
-            no_resi, kode_cabang,
-        ),
-    )
 
 _AUDIT_RESI_HEADER_FIELDS = (
     "tanggal_masuk", "tanggal_keluar", "status_resi", "truk",
@@ -2304,8 +2214,6 @@ def proses_draft_resi_offline(limit=20):
 
                 _insert_resi_baru(cursor, payload, nomor, kode_cabang)
                 _ganti_rincian_resi(cursor, nomor, payload)
-                _sinkronkan_ringkasan_resi_dari_detail(cursor, nomor, kode_cabang)
-                _upsert_buku_gudang_resi(cursor, payload, nomor, kode_cabang)
                 _upsert_master_pengirim_resi(cursor, payload, kode_cabang)
                 _upsert_master_penerima_resi(cursor, payload, kode_cabang)
                 cursor.execute(
@@ -2465,8 +2373,6 @@ def simpan_transaksi_resi(data, *, return_final_number=False, return_status=Fals
 
         _insert_resi_baru(cursor, data, no_resi, kode_cabang)
         _ganti_rincian_resi(cursor, no_resi, data)
-        _sinkronkan_ringkasan_resi_dari_detail(cursor, no_resi, kode_cabang)
-        _upsert_buku_gudang_resi(cursor, data, no_resi, kode_cabang)
         _upsert_master_pengirim_resi(cursor, data, kode_cabang)
         _upsert_master_penerima_resi(cursor, data, kode_cabang)
         conn.commit()
@@ -2754,8 +2660,6 @@ def impor_transaksi_resi_batch(
 
             _insert_resi_baru(cursor, data, nomor, cabang)
             _ganti_rincian_resi(cursor, nomor, data)
-            _sinkronkan_ringkasan_resi_dari_detail(cursor, nomor, cabang)
-            _upsert_buku_gudang_resi(cursor, data, nomor, cabang)
             _upsert_master_pengirim_resi(cursor, data, cabang)
             _upsert_master_penerima_resi(cursor, data, cabang)
 
@@ -2958,10 +2862,9 @@ def _update_transaksi_resi_cursor(
         SET tanggal_masuk = ?,
             pengirim = ?, hp_pengirim = ?, alamat_pengirim = ?, kota_asal = ?,
             penerima = ?, hp_penerima = ?, alamat_penerima = ?, kota_tujuan = ?,
-            nama_barang = ?, berat = ?, koli = ?, cbm = ?,
             ongkir_per_kg = ?, ongkir_per_cbm = ?, subtotal_ongkir = ?,
             jenis_pajak = ?, total_ongkir = ?,
-            pembayaran = ?, tanggal_pembayaran_resi = ?, rincian_json = ?,
+            pembayaran = ?, tanggal_pembayaran_resi = ?,
             is_synced = 0, revision = revision + 1,
             updated_at = CURRENT_TIMESTAMP
         WHERE no_resi = ? AND kode_cabang = ?
@@ -2976,10 +2879,6 @@ def _update_transaksi_resi_cursor(
             str(data.get("hp_penerima", "")).strip(),
             str(data.get("alamat_penerima", "")).strip().upper(),
             str(data.get("kota_tujuan", "")).strip().upper(),
-            str(data.get("nama_barang", "")).strip().upper(),
-            data.get("berat", 0),
-            data.get("koli", ""),
-            data.get("cbm", 0),
             data.get("ongkir_per_kg", 0),
             data.get("ongkir_per_cbm", 0),
             data.get("subtotal_ongkir", 0),
@@ -2987,7 +2886,6 @@ def _update_transaksi_resi_cursor(
             data.get("total_ongkir", 0),
             metode_pembayaran_baru,
             tanggal_pembayaran_baru,
-            data.get("rincian_json", "[]"),
             no_resi,
             kode_cabang,
         ),
@@ -3001,23 +2899,6 @@ def _update_transaksi_resi_cursor(
         _ganti_rincian_resi(cursor, no_resi, data)
     else:
         _terapkan_operasi_detail_resi_cursor(cursor, no_resi, detail_operations)
-    _sinkronkan_ringkasan_resi_dari_detail(cursor, no_resi, kode_cabang)
-    # `id_gudang` adalah business key turunan dari nomor Resi aktif.
-    # Jangan hanya memperbarui tanggal: bila row lokal sudah pernah masuk
-    # keadaan tidak konsisten (no_resi berakhiran -P tetapi id_gudang belum),
-    # setiap edit Resi juga memulihkan id_gudang ke bentuk kanonis. PK conflict
-    # akan membatalkan transaksi, bukan menimpa row Buku Gudang lain.
-    id_gudang_kanonis = f"GDG-{no_resi}"
-    cursor.execute(
-        """
-        UPDATE buku_gudang
-        SET id_gudang = ?, no_resi = ?, tanggal = ?,
-            is_synced = 0, updated_at = CURRENT_TIMESTAMP
-        WHERE no_resi = ? AND kode_cabang = ?
-        """,
-        (id_gudang_kanonis, no_resi, data.get("tanggal_masuk"), no_resi, kode_cabang),
-    )
-
     _upsert_master_pengirim_resi(cursor, data, kode_cabang)
     _upsert_master_penerima_resi(cursor, data, kode_cabang)
 
@@ -3260,8 +3141,6 @@ def impor_transaksi_resi_smart_merge_batch(
 
             _insert_resi_baru(cursor, data, number, cabang)
             _ganti_rincian_resi(cursor, number, data)
-            _sinkronkan_ringkasan_resi_dari_detail(cursor, number, cabang)
-            _upsert_buku_gudang_resi(cursor, data, number, cabang)
             _upsert_master_pengirim_resi(cursor, data, cabang)
             _upsert_master_penerima_resi(cursor, data, cabang)
             if _naikkan_counter_resi_import_cursor(cursor, number, data, cabang):
@@ -3392,10 +3271,10 @@ BUKU_GUDANG_SQL_FILTER_MAPPING = {
     BukuGudangFilter.KOTA_ASAL: "r.kota_asal",
     BukuGudangFilter.PENERIMA: "r.penerima",
     BukuGudangFilter.KOTA_TUJUAN: "r.kota_tujuan",
-    BukuGudangFilter.NAMA_BARANG: "COALESCE(d.nama_barang, r.nama_barang)",
-    BukuGudangFilter.KOLI: "COALESCE(d.koli, r.koli)",
-    BukuGudangFilter.BERAT: "COALESCE(d.berat, r.berat)",
-    BukuGudangFilter.CBM: "COALESCE(d.cbm, r.cbm)",
+    BukuGudangFilter.NAMA_BARANG: "COALESCE(d.nama_barang, '')",
+    BukuGudangFilter.KOLI: "COALESCE(d.koli, '')",
+    BukuGudangFilter.BERAT: "COALESCE(d.berat, 0)",
+    BukuGudangFilter.CBM: "COALESCE(d.cbm, 0)",
     BukuGudangFilter.ONGKIR: "r.total_ongkir",
     BukuGudangFilter.PEMBAYARAN: "CASE WHEN UPPER(TRIM(COALESCE(r.pembayaran, ''))) IN ('TF / INVOICE', 'TF/INVOICE') THEN 'TF (INVOICE)' ELSE UPPER(TRIM(COALESCE(r.pembayaran, ''))) END",
     BukuGudangFilter.KETERANGAN: "r.ket_buku_gudang",
@@ -3659,9 +3538,9 @@ def ambil_data_buku_gudang(kode_cabang, wilayah, tahun_terpilih, filters=None):
     query = """
         SELECT r.no_resi, r.tanggal_masuk, r.tanggal_keluar, r.status_resi, r.truk,
                r.pengirim, r.kota_asal, r.penerima, r.kota_tujuan,
-               COALESCE(d.nama_barang, r.nama_barang),
-               COALESCE(d.koli, r.koli), COALESCE(d.berat, r.berat),
-               COALESCE(d.cbm, r.cbm), r.total_ongkir, r.pembayaran,
+               COALESCE(d.nama_barang, ''),
+               COALESCE(d.koli, ''), COALESCE(d.berat, 0),
+               COALESCE(d.cbm, 0), r.total_ongkir, r.pembayaran,
                r.ket_buku_gudang, d.id_detail, COALESCE(d.urutan, 1),
                r.revision
         FROM data_resi r
@@ -3837,8 +3716,6 @@ def _update_detail_buku_gudang(
         )
         if cursor.rowcount == 0:
             return False
-
-    _sinkronkan_ringkasan_resi_dari_detail(cursor, no_resi, kode_cabang)
     return True
 
 def _update_buku_gudang_cursor(
@@ -3852,7 +3729,7 @@ def _update_buku_gudang_cursor(
     detail_barang=None,
     audit_source="BUKU_GUDANG",
 ):
-    """Jalankan isi transaksi edit Buku Gudang memakai cursor aktif."""
+    """Terapkan edit dari layar Buku Gudang langsung ke source of truth data_resi."""
     no_resi_lama = str(no_resi or "").strip().upper()
     no_resi = no_resi_lama
     row_lama = cursor.execute(
@@ -3945,16 +3822,8 @@ def _update_buku_gudang_cursor(
         return False
 
     if detail_barang is not None:
-        rincian = _ganti_rincian_resi(cursor, no_resi, {"rincian": detail_barang})
-        if rincian:
-            _sinkronkan_ringkasan_resi_dari_detail(cursor, no_resi, kode_cabang)
-        else:
-            cursor.execute(
-                """UPDATE data_resi SET nama_barang = '', koli = '', berat = 0,
-                   cbm = 0, rincian_json = '[]', is_synced = 0
-                   WHERE no_resi = ? AND kode_cabang = ?""",
-                (no_resi, kode_cabang),
-            )
+        _ganti_rincian_resi(cursor, no_resi, {"rincian": detail_barang})
+        # Detail rows are the only goods data; no parent summary is written.
 
     cursor.execute(
         """
@@ -3966,21 +3835,6 @@ def _update_buku_gudang_cursor(
     )
     if cursor.rowcount == 0:
         return False
-
-    cursor.execute(
-        """
-        UPDATE buku_gudang
-        SET tanggal = ?, status_resi = ?, is_synced = 0,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE no_resi = ? AND kode_cabang = ?
-        """,
-        (
-            safe_updates.get("tanggal_masuk", lama["tanggal_masuk"]),
-            safe_updates.get("status_resi", lama["status_resi"]),
-            no_resi,
-            kode_cabang,
-        ),
-    )
 
     penerima_lama = str(lama["penerima"] or "").strip().upper()
     penerima_baru = str(
@@ -4087,19 +3941,7 @@ def update_detail_barang_dari_buku_gudang(no_resi, kode_cabang, detail_barang):
             }
             rincian_tersimpan = _ganti_rincian_resi(cursor, no_resi, payload_rincian)
 
-            if rincian_tersimpan:
-                _sinkronkan_ringkasan_resi_dari_detail(cursor, no_resi, kode_cabang)
-            else:
-                cursor.execute(
-                    """
-                    UPDATE data_resi
-                    SET nama_barang = '', koli = '', berat = 0, cbm = 0,
-                        rincian_json = '[]', is_synced = 0,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE no_resi = ? AND kode_cabang = ?
-                    """,
-                    (no_resi, kode_cabang),
-                )
+            # Goods are stored only in data_resi_detail; nothing is mirrored to header.
             cursor.execute(
                 """
                 UPDATE data_resi
@@ -4122,16 +3964,6 @@ def ambil_data_edit_buku_gudang(no_resi, kode_cabang):
     with _db_transaction() as (_, cursor):
         cursor.execute("BEGIN")
         snapshot = _snapshot_resi_untuk_audit(cursor, no_resi, kode_cabang)
-        if snapshot is not None and not snapshot["barang"]:
-            row = cursor.execute(
-                """SELECT nama_barang, koli, berat, cbm FROM data_resi
-                   WHERE no_resi = ? AND kode_cabang = ?""",
-                (no_resi, kode_cabang),
-            ).fetchone()
-            if row and any(row):
-                snapshot["barang"] = [dict(zip(
-                    ("nama_barang", "koli", "berat", "cbm"), row
-                ))]
         return snapshot
 
 
@@ -4160,7 +3992,7 @@ def update_baris_buku_gudang(
     no_resi, kode_cabang, updates_dict, barang_payload=None, detail_id=None,
     expected_revision=None, *, detail_barang=None, audit_source="BUKU_GUDANG",
 ):
-    """Simpan header dan detail secara atomic, dengan pemeriksaan revision."""
+    """Simpan perubahan Resi dari layar Buku Gudang secara atomic dan revision-safe."""
 
     no_resi = str(no_resi or "").strip().upper()
     kode_cabang = str(
@@ -4357,7 +4189,7 @@ def ambil_resi_untuk_manifest(kode_cabang, wilayah, is_edit_mode, edit_manifest_
         query = """SELECT no_resi, tanggal_masuk, pengirim, penerima, kota_tujuan,
                           nama_barang, koli, berat, cbm, no_manifest,
                           total_ongkir, ket_manifest
-                   FROM data_resi
+                   FROM v_data_resi
                    WHERE kode_cabang = ?
                      AND (no_manifest = ? OR (kota_tujuan LIKE ? AND (no_manifest IS NULL OR TRIM(no_manifest) = '')))
                    ORDER BY CASE WHEN no_manifest = ? THEN 0 ELSE 1 END, tanggal_masuk ASC"""
@@ -4366,7 +4198,7 @@ def ambil_resi_untuk_manifest(kode_cabang, wilayah, is_edit_mode, edit_manifest_
         query = """SELECT no_resi, tanggal_masuk, pengirim, penerima, kota_tujuan,
                           nama_barang, koli, berat, cbm, NULL as no_manifest,
                           total_ongkir, NULL as ket_manifest
-                   FROM data_resi
+                   FROM v_data_resi
                    WHERE kode_cabang = ?
                      AND kota_tujuan LIKE ?
                      AND (no_manifest IS NULL OR TRIM(no_manifest) = '')
@@ -4467,7 +4299,7 @@ def ambil_data_manifest_untuk_ekspor(kode_cabang, tahun, provinsi):
             COALESCE(r.cbm, 0),
             COALESCE(r.total_ongkir, 0),
             COALESCE(r.ket_manifest, '')
-        FROM data_resi r
+        FROM v_data_resi r
         LEFT JOIN manifest m
           ON m.id_manifest = r.no_manifest
          AND m.kode_cabang = r.kode_cabang
@@ -4716,7 +4548,7 @@ def ambil_resi_detail_untuk_cetak(kode_cabang, resi_list):
             SELECT no_resi, pengirim, penerima, kota_tujuan,
                    nama_barang, koli, berat, cbm,
                    total_ongkir, ket_manifest
-            FROM data_resi
+            FROM v_data_resi
             WHERE kode_cabang = ? AND no_resi IN ({placeholders})
             """,
             params,
@@ -5277,7 +5109,7 @@ def ambil_resi_belum_ditagihkan(
                    r.subtotal_ongkir,
                    COALESCE(r.status_resi, ''),
                    COALESCE(r.revision, 0)
-            FROM data_resi AS r
+            FROM v_data_resi AS r
             WHERE {' AND '.join(where)}
             ORDER BY DATE(r.tanggal_masuk) DESC, r.no_resi DESC
             LIMIT ?
@@ -6249,123 +6081,14 @@ def _kumpulkan_detail_invoice_per_resi(metadata_json, items, source_resi=None):
 
 
 def _sinkronkan_data_resi_dari_invoice_cursor(cursor, no_invoice, header, items):
-    """Lengkapi field Resi yang masih kosong dari baris Invoice yang disimpan.
+    """Tidak menulis data Invoice kembali ke Resi.
 
-    Perubahan memakai jalur transaksi Buku Gudang yang sama agar revision,
-    data_resi_detail, audit, dan trigger sync_outbox tetap konsisten.
+    data_resi dan data_resi_detail adalah sumber kebenaran pengiriman. Invoice
+    mengambil snapshot dari Resi saat dibuat, tetapi tidak boleh mengisi atau
+    menimpa informasi barang maupun nilai komersial Resi setelahnya.
+    Parameter dipertahankan untuk kompatibilitas pemanggil lama.
     """
-    peta = _kumpulkan_detail_invoice_per_resi(
-        header.get("metadata_json"), items, header.get("source_resi")
-    )
-    for nomor_resi, invoice_data in peta.items():
-        query = """
-            SELECT no_resi, kode_cabang, koli, berat, cbm,
-                   total_ongkir, subtotal_ongkir, revision,
-                   nama_barang, rincian_json
-            FROM data_resi
-            WHERE UPPER(no_resi) = UPPER(?)
-              AND COALESCE(TRIM(deleted_at), '') = ''
-        """
-        params = [nomor_resi]
-        kode_cabang_sumber = str(invoice_data.get("kode_cabang") or "").strip().upper()
-        if not kode_cabang_sumber:
-            relation = cursor.execute(
-                """SELECT kode_cabang FROM invoice_resi
-                   WHERE no_invoice = ? AND UPPER(no_resi) = UPPER(?)
-                   LIMIT 1""",
-                (str(no_invoice or "").strip().upper(), nomor_resi),
-            ).fetchone()
-            kode_cabang_sumber = str(relation[0] or "").strip().upper() if relation else ""
-        if kode_cabang_sumber:
-            query += " AND UPPER(kode_cabang) = UPPER(?)"
-            params.append(kode_cabang_sumber)
-        rows = cursor.execute(query + " LIMIT 2", tuple(params)).fetchall()
-        if len(rows) != 1:
-            continue
-
-        row = rows[0]
-        resi_aktif = str(row[0] or "").strip().upper()
-        cabang = str(row[1] or "").strip().upper()
-        if not resi_aktif or not cabang or not cabang_boleh_tulis(cabang):
-            continue
-
-        item_updates = {}
-        if not str(row[2] or "").strip() and invoice_data.get("koli"):
-            item_updates["koli"] = invoice_data["koli"]
-        if Decimal(str(row[3] or 0)) <= 0 and invoice_data.get("berat") is not None:
-            item_updates["berat"] = invoice_data["berat"]
-        if Decimal(str(row[4] or 0)) <= 0 and invoice_data.get("cbm") is not None:
-            item_updates["cbm"] = invoice_data["cbm"]
-
-        # _update_detail_buku_gudang menghitung ulang ringkasan parent dari
-        # data_resi_detail. Untuk Resi lama yang belum mempunyai detail aktif,
-        # bawa nilai parent yang sudah ada ke baris detail baru agar pengisian
-        # satu kolom dari Invoice tidak mengosongkan kolom parent lainnya.
-        detail_rows = _ambil_rows_rincian_resi(cursor, resi_aktif)
-        if item_updates and not detail_rows:
-            try:
-                legacy_rincian = json.loads(str(row[9] or "[]"))
-            except (TypeError, ValueError, json.JSONDecodeError):
-                legacy_rincian = []
-            ada_rincian_legacy = isinstance(legacy_rincian, list) and any(
-                isinstance(value, dict) and any(
-                    str(value.get(k) or "").strip()
-                    for k in ("nama", "nama_barang", "qty", "koli", "berat", "cbm")
-                )
-                for value in legacy_rincian
-            )
-            if ada_rincian_legacy:
-                # Struktur rincian lama tidak dirombak otomatis. Nilai tagihan
-                # masih boleh disinkronkan, tetapi detail barang perlu ditinjau.
-                item_updates.clear()
-            else:
-                if "nama_barang" not in item_updates and str(row[8] or "").strip():
-                    item_updates["nama_barang"] = str(row[8]).strip()
-                if "koli" not in item_updates and str(row[2] or "").strip():
-                    item_updates["koli"] = str(row[2]).strip()
-                if "berat" not in item_updates and Decimal(str(row[3] or 0)) > 0:
-                    item_updates["berat"] = float(row[3])
-                if "cbm" not in item_updates and Decimal(str(row[4] or 0)) > 0:
-                    item_updates["cbm"] = float(row[4])
-
-        safe_updates = {}
-        tagihan_lama = max(
-            Decimal(str(row[5] or 0)), Decimal(str(row[6] or 0))
-        )
-        tagihan_invoice = invoice_data.get("tagihan") or Decimal(0)
-        if tagihan_lama <= 0 and tagihan_invoice > 0:
-            # Nilai amount pada baris Invoice adalah subtotal. Untuk Invoice
-            # PPN 1,1%, simpan subtotal dan total inklusif pajak ke data Resi
-            # agar kolom TAGIHAN Manifest tetap konsisten dengan data lama.
-            jenis_pajak_invoice = str(header.get("jenis_pajak") or "").strip().upper()
-            if jenis_pajak_invoice.startswith(("PPN", "PAJAK")):
-                pajak = (tagihan_invoice * Decimal("0.011")).quantize(
-                    Decimal("1"), rounding=ROUND_HALF_UP
-                )
-            else:
-                pajak = Decimal(0)
-            safe_updates["subtotal_ongkir"] = int(tagihan_invoice)
-            safe_updates["total_ongkir"] = int(tagihan_invoice + pajak)
-
-        if not safe_updates and not item_updates:
-            continue
-
-        berhasil = _update_buku_gudang_cursor(
-            cursor,
-            resi_aktif,
-            cabang,
-            safe_updates,
-            item_updates,
-            None,
-            int(row[7] or 0),
-            audit_source="INVOICE",
-        )
-        if not berhasil:
-            logger.warning(
-                "[Invoice] Field Resi %s belum dapat dilengkapi dari Invoice %s.",
-                resi_aktif, no_invoice,
-            )
-
+    return None
 
 def simpan_workbook_invoice(workbook_data, daftar_sheet):
     """Simpan satu workbook beserta semua invoice-sheet dalam satu transaksi."""
