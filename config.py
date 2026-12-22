@@ -58,9 +58,6 @@ def _normalisasi_path_database(path_value: Any) -> str:
         database_path = BASE_DIR / database_path
     return str(database_path.resolve())
 
-
-# Database utama dapat dioverride melalui environment bila diperlukan.
-# Tanpa override, aplikasi selalu memakai database_cargo.db di folder aplikasi.
 db_aktif = _normalisasi_path_database(
     os.getenv("KARGO_DATABASE_PATH", DEFAULT_DATABASE_NAME)
 )
@@ -91,6 +88,7 @@ def _session_default(database_path: str) -> Dict[str, Any]:
         "aturan_prefix": {},
         "is_developer": False,
         "is_offline_session": False,
+        "can_edit_settings": False,
     }
 
 
@@ -101,6 +99,48 @@ def reset_current_session() -> None:
     """Mengosongkan sesi login dan kembali ke database online/default."""
     CURRENT_SESSION.clear()
     CURRENT_SESSION.update(_session_default(db_aktif))
+
+
+def refresh_settings_permission() -> bool:
+    role = str(CURRENT_SESSION.get("role") or "").strip().upper()
+    if bool(CURRENT_SESSION.get("is_developer")) or role in {"SUPER", "SUPER_ADMIN"}:
+        CURRENT_SESSION["can_edit_settings"] = True
+        return True
+
+    CURRENT_SESSION["can_edit_settings"] = False
+    if bool(CURRENT_SESSION.get("is_offline_session")):
+        return False
+    if not str(CURRENT_SESSION.get("auth_email") or "").strip():
+        return False
+    if not str(CURRENT_SESSION.get("id_user") or "").strip():
+        return False
+
+    try:
+        response = supabase.rpc("kargo_user_can_edit_settings").execute()
+        value = getattr(response, "data", False)
+        if isinstance(value, list):
+            value = value[0] if value else False
+        if isinstance(value, dict):
+            value = value.get("kargo_user_can_edit_settings", value.get("can_edit_settings", False))
+        if isinstance(value, str):
+            value = value.strip().lower() in {"true", "1", "yes", "t"}
+        allowed = bool(value)
+    except Exception as exc:
+        print(f"INFO: Izin edit Pengaturan tidak dapat diverifikasi; akses dikunci: {exc}")
+        allowed = False
+
+    CURRENT_SESSION["can_edit_settings"] = allowed
+    return allowed
+
+
+def boleh_edit_pengaturan_session() -> bool:
+    """Hak edit Pengaturan untuk sesi aktif; SUPER_ADMIN tetap selalu penuh."""
+    role = str(CURRENT_SESSION.get("role") or "").strip().upper()
+    return (
+        bool(CURRENT_SESSION.get("is_developer"))
+        or role in {"SUPER", "SUPER_ADMIN"}
+        or bool(CURRENT_SESSION.get("can_edit_settings"))
+    )
 
 
 def _performance_phase(label: str):
@@ -171,7 +211,6 @@ def _verifikasi_login_supabase(
     allow_offline_fallback: bool = True,
     cancel_event=None,
 ) -> Optional[Tuple[bool, str, str]]:
-
     CURRENT_SESSION["db_name"] = db_aktif
     authenticated = False
     login_complete = False
@@ -334,9 +373,11 @@ def _verifikasi_login_supabase(
             "aturan_prefix": aturan_prefix,
             "is_developer": False,
             "is_offline_session": False,
+            "can_edit_settings": False,
         })
         _emit_login_progress(progress_callback, "MEMERIKSA AKSES CABANG...")
         refresh_akses_cabang_session(supabase_branch_rows=server_branch_rows)
+        refresh_settings_permission()
         login_complete = True
         return True, role, nama_lengkap
 
@@ -419,6 +460,7 @@ def _verifikasi_login_developer(
         "aturan_prefix": DEV_PREFIX_RULES.copy(),
         "is_developer": True,
         "is_offline_session": False,
+        "can_edit_settings": True,
     })
     refresh_akses_cabang_session()
     return True, "SUPER_ADMIN", "DEVELOPER UTAMA"
@@ -736,6 +778,7 @@ def _terapkan_session_user(username: str, row) -> str:
         "aturan_prefix": _parse_prefix_rules(aturan_prefix, resolved_prefix),
         "is_developer": False,
         "is_offline_session": True,
+        "can_edit_settings": role_app == ROLE_SUPER_APP,
     })
     refresh_akses_cabang_session()
     return str(db_nama or username)
@@ -745,12 +788,6 @@ def _verifikasi_login_offline_cache(
     identifier: Any,
     password: Any = "",
 ) -> Optional[Tuple[bool, str, str]]:
-    """Login offline memakai verifier + snapshot akun yang pernah login online.
-
-    Cache ini tidak membuat akun baru. Ia hanya mengizinkan akun yang sebelumnya
-    berhasil login online pada mesin ini untuk masuk kembali saat Supabase tidak
-    terjangkau.
-    """
     ident = str(identifier or "").strip()
     secret = str(password or "")
     if not ident or not secret:
@@ -820,6 +857,7 @@ def _verifikasi_login_offline_cache(
             "aturan_prefix": dict(active.get("aturan_prefix") or {}),
             "is_developer": False,
             "is_offline_session": True,
+            "can_edit_settings": role in {ROLE_SUPER_APP, ROLE_SUPER_DB},
             "db_name": db_aktif,
         })
         refresh_akses_cabang_session()
@@ -875,6 +913,7 @@ def _verifikasi_login_offline_cache(
             "aturan_prefix": _parse_prefix_rules(aturan_prefix, resi_prefix),
             "is_developer": False,
             "is_offline_session": True,
+            "can_edit_settings": role == ROLE_SUPER_APP,
         })
         refresh_akses_cabang_session()
         return True, role, CURRENT_SESSION["nama_lengkap"]

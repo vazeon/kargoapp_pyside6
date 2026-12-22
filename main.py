@@ -1469,13 +1469,13 @@ class MainWindow(QMainWindow):
         self.lbl_info_cabang.clear()
         set_tooltip(self.lbl_info_cabang, "")
 
-        role_aktif = str(CURRENT_SESSION.get('role', '')).strip().upper()
-        if role_aktif in {"SUPER", "SUPER_ADMIN"}:
-            tooltip_setting = "Pengaturan Sistem (Super Admin - Edit)"
-        elif role_aktif == "OWNER":
-            tooltip_setting = "Pengaturan Sistem (Owner - View-Only)"
+        role_aktif = str(CURRENT_SESSION.get("role") or "").strip().upper()
+        if bool(CURRENT_SESSION.get("is_developer")) or role_aktif in {"SUPER", "SUPER_ADMIN"}:
+            tooltip_setting = "Pengaturan Sistem (SUPER_ADMIN)"
+        elif bool(CURRENT_SESSION.get("can_edit_settings")):
+            tooltip_setting = "Pengaturan Sistem (Pengguna Ditunjuk)"
         else:
-            tooltip_setting = "Pengaturan Sistem (View-Only)"
+            tooltip_setting = "Pengaturan Sistem (menu tetap terlihat; font dapat diubah)"
         set_tooltip(self.btn_setting, "Menu aplikasi")
         if hasattr(self, "aksi_pengaturan"):
             set_tooltip(self.aksi_pengaturan, tooltip_setting)
@@ -1667,6 +1667,8 @@ class MainWindow(QMainWindow):
         self.dialog_setting.setMinimumSize(800, 600)
         layout = QVBoxLayout(self.dialog_setting)
         with db_service.performance_timer("UI.settings_dialog_construct", threshold=0.05):
+            # Semua user tetap melihat struktur menu Pengaturan asli.
+            # TabSettingSistem sendiri menerapkan hak edit per bagian.
             widget_setting = TabSettingSistem(self.dialog_setting)
         layout.addWidget(widget_setting)
 

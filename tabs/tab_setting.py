@@ -1,9 +1,10 @@
 # tabs/tab_setting.py
 import json
-import logging
 import re
 import threading
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+import uuid
+from datetime import datetime
+from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -23,11 +24,13 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QSizePolicy,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -53,9 +56,6 @@ from utils.typography import (
     get_font_weights,
     perbarui_font_master,
 )
-
-
-logger = logging.getLogger(__name__)
 
 _FONT_WEIGHTS = get_font_weights()
 
@@ -95,8 +95,29 @@ def _ambil_data_akses_user_di_latar(signals, request_id):
     try:
         payload = db_service.ambil_data_akses_cabang_user() or {}
     except Exception as exc:
-        logger.exception("[TabSetting] Gagal memuat akses user di thread latar.")
+        print(f"[TabSetting] Gagal memuat akses user: {exc}")
         payload = {"branches": [], "users": [], "_error": str(exc)}
+
+    # Penunjukan editor tambahan dibaca dari Supabase dan hanya untuk SUPER_ADMIN.
+    role = str(CURRENT_SESSION.get("role") or "").strip().upper()
+    is_super_admin = role == "SUPER_ADMIN"
+    online = (
+        not bool(CURRENT_SESSION.get("is_developer"))
+        and not bool(CURRENT_SESSION.get("is_offline_session"))
+        and bool(str(CURRENT_SESSION.get("auth_email") or "").strip())
+    )
+    if is_super_admin:
+        if online:
+            try:
+                payload["settings_editor_user_id"] = (
+                    db_service.ambil_user_pengelola_setting()
+                )
+            except Exception as exc:
+                payload["_settings_editor_error"] = str(exc)
+        else:
+            payload["_settings_editor_error"] = (
+                "Penetapan pengguna pengelola Pengaturan memerlukan sesi SUPER_ADMIN online."
+            )
 
     try:
         signals.finished.emit(request_id, payload)
@@ -115,7 +136,9 @@ class TabSettingSistem(QWidget):
         self._setting_theme_timer.timeout.connect(self.sesuaikan_tema_lokal)
         self._user_access_request_id = 0
         self._user_access_signal_refs = {}
-        self._user_access_loaded_once = False
+        self._settings_editor_user_id = ""
+        self._settings_editor_load_ok = False
+        self._settings_editor_error = ""
         self.init_ui()
         self.load_current_settings()
         app = QApplication.instance()
@@ -512,6 +535,31 @@ class TabSettingSistem(QWidget):
         lbl_title.setProperty("is_page_title", True)
         layout.addWidget(lbl_title)
 
+        # Slot penunjukan satu user tambahan untuk mengedit Pengaturan Sistem.
+        # Group ini hanya terlihat dan dapat digunakan oleh SUPER_ADMIN.
+        self.group_settings_editor = QGroupBox("Akses Pengaturan Sistem")
+        editor_layout = QVBoxLayout(self.group_settings_editor)
+        self.lbl_settings_editor_hint = QLabel(
+            "SUPER_ADMIN selalu memiliki akses penuh. SUPER_ADMIN dapat menunjuk "
+            "satu akun aktif apa pun role dan cabangnya untuk mengedit Pengaturan "
+            "Sistem. Izin ini tidak memberi hak mengelola user, password, atau "
+            "akses cabang."
+        )
+        self.lbl_settings_editor_hint.setWordWrap(True)
+        self.lbl_settings_editor_hint.setProperty("setting_hint_italic", True)
+        editor_row = QHBoxLayout()
+        self.cmb_settings_editor = QComboBox()
+        self.cmb_settings_editor.addItem("Tidak ada — hanya SUPER_ADMIN", "")
+        self.btn_simpan_settings_editor = QPushButton("Simpan Penunjukan")
+        self.btn_simpan_settings_editor.clicked.connect(
+            self.simpan_user_pengelola_setting
+        )
+        editor_row.addWidget(self.cmb_settings_editor, 1)
+        editor_row.addWidget(self.btn_simpan_settings_editor)
+        editor_layout.addWidget(self.lbl_settings_editor_hint)
+        editor_layout.addLayout(editor_row)
+        layout.addWidget(self.group_settings_editor)
+
         self.group_user_access = QGroupBox("Akun User dan Hak Akses Cabang")
         vbox = QVBoxLayout(self.group_user_access)
         vbox.setContentsMargins(*SETTING_BRANCH_GROUP_MARGINS)
@@ -576,9 +624,25 @@ class TabSettingSistem(QWidget):
         layout.addStretch()
 
     @staticmethod
-    def _boleh_edit_setting():
+    def _boleh_kelola_user():
+        """Manajemen akun, password, dan akses cabang tetap khusus SUPER_ADMIN."""
         role = str(CURRENT_SESSION.get("role", "ADMIN")).strip().upper()
-        return role in {"SUPER", "SUPER_ADMIN"}
+        return bool(CURRENT_SESSION.get("is_developer")) or role in {"SUPER", "SUPER_ADMIN"}
+
+    @staticmethod
+    def _boleh_edit_setting():
+        """Akses edit sistem untuk SUPER_ADMIN atau satu user yang ditunjuk."""
+        role = str(CURRENT_SESSION.get("role", "ADMIN")).strip().upper()
+        return (
+            bool(CURRENT_SESSION.get("is_developer"))
+            or role in {"SUPER", "SUPER_ADMIN"}
+            or bool(CURRENT_SESSION.get("can_edit_settings"))
+        )
+
+    @staticmethod
+    def _boleh_atur_editor_setting():
+        # Hanya role SUPER_ADMIN yang dapat menunjuk/mencabut editor tambahan.
+        return str(CURRENT_SESSION.get("role") or "").strip().upper() == "SUPER_ADMIN"
 
     @staticmethod
     def _akses_user_otomatis(role, home):
@@ -629,74 +693,21 @@ class TabSettingSistem(QWidget):
         if request_id != self._user_access_request_id:
             return
 
-        def tampilkan_status_gagal(pesan):
-            logger.error("[TabSetting] Data akses user tidak tersedia: %s", pesan)
-            # Jangan menghapus data terakhir yang berhasil dimuat hanya karena
-            # refresh berikutnya gagal. Pada pemuatan pertama, tampilkan status
-            # yang jelas agar tabel kosong tidak disangka sebagai daftar user kosong.
-            if getattr(self, "_user_access_loaded_once", False):
-                return
-            table = self.table_user_access
-            previous_signals_blocked = table.blockSignals(True)
-            previous_updates_enabled = table.updatesEnabled()
-            table.setUpdatesEnabled(False)
-            try:
-                table.clear()
-                table.setColumnCount(1)
-                table.setHorizontalHeaderLabels(["Status"])
-                table.setRowCount(1)
-                table.setItem(
-                    0, 0,
-                    QTableWidgetItem(f"Gagal memuat akses user: {pesan}"),
-                )
-                table.horizontalHeader().setSectionResizeMode(
-                    0, QHeaderView.ResizeMode.Stretch
-                )
-            finally:
-                table.setUpdatesEnabled(previous_updates_enabled)
-                table.blockSignals(previous_signals_blocked)
-
         if not isinstance(payload, dict):
-            tampilkan_status_gagal("Respons pemuatan akses user tidak valid.")
-            return
+            payload = {}
+        if payload.get("_error"):
+            print(f"[TabSetting] Gagal memuat akses user: {payload['_error']}")
 
-        error = str(payload.get("_error") or "").strip()
-        if error:
-            tampilkan_status_gagal(error)
-            return
-
-        branches_raw = payload.get("branches")
-        users_raw = payload.get("users")
-        if not isinstance(branches_raw, (list, tuple)) or not isinstance(users_raw, (list, tuple)):
-            tampilkan_status_gagal("Format daftar cabang atau pengguna tidak valid.")
-            return
-
-        branches = [
-            item for item in branches_raw
-            if isinstance(item, dict) and str(item.get("kode_cabang") or "").strip()
-        ]
-        users = [
-            item for item in users_raw
-            if isinstance(item, dict) and str(item.get("id_user") or "").strip()
-        ]
-        if not branches:
-            tampilkan_status_gagal("Daftar cabang belum tersedia dari database.")
-            return
-
-        if len(branches) != len(branches_raw) or len(users) != len(users_raw):
-            logger.warning(
-                "[TabSetting] Mengabaikan record akses user tidak valid (cabang=%d, user=%d).",
-                len(branches_raw) - len(branches),
-                len(users_raw) - len(users),
-            )
-
-        try:
-            self._render_user_branch_access(branches, users)
-        except Exception:
-            logger.exception("[TabSetting] Gagal menampilkan matriks akses user.")
-            tampilkan_status_gagal("Data berhasil diambil, tetapi gagal ditampilkan.")
-            return
-        self._user_access_loaded_once = True
+        branches = list(payload.get("branches") or [])
+        users = list(payload.get("users") or [])
+        self._settings_editor_user_id = str(
+            payload.get("settings_editor_user_id") or ""
+        ).strip()
+        self._settings_editor_error = str(
+            payload.get("_settings_editor_error") or payload.get("_error") or ""
+        ).strip()
+        self._settings_editor_load_ok = not bool(self._settings_editor_error)
+        self._render_user_branch_access(branches, users)
 
     def _render_user_branch_access(self, branches, users):
         """Render hasil fetch pada thread UI Qt."""
@@ -713,9 +724,8 @@ class TabSettingSistem(QWidget):
 
         table = self.table_user_access
 
-        # Optimasi rendering tanpa mengubah status signal/update milik pemanggil.
-        previous_signals_blocked = table.blockSignals(True)
-        previous_updates_enabled = table.updatesEnabled()
+        # Optimasi Rendering Tabel
+        table.blockSignals(True)
         table.setUpdatesEnabled(False)
         try:
             table.clear()
@@ -729,8 +739,7 @@ class TabSettingSistem(QWidget):
             if len(headers) > 1:
                 hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
 
-            role_session = str(CURRENT_SESSION.get("role", "ADMIN")).strip().upper()
-            boleh_edit = role_session in {"SUPER", "SUPER_ADMIN"}
+            boleh_edit = self._boleh_kelola_user()
 
             for row_index, user in enumerate(users):
                 id_user = str(user.get("id_user") or "").strip()
@@ -782,13 +791,110 @@ class TabSettingSistem(QWidget):
                         item.setFlags(flags & ~Qt.ItemFlag.ItemIsUserCheckable)
                     table.setItem(row_index, branch_offset, item)
         finally:
-            table.setUpdatesEnabled(previous_updates_enabled)
-            table.blockSignals(previous_signals_blocked)
+            table.setUpdatesEnabled(True)
+            table.blockSignals(False)
 
         if users and table.currentRow() < 0:
             table.selectRow(0)
+        self._render_settings_editor_selector(users)
         self.validasi_hak_akses_setting()
         self._update_user_action_state()
+
+    def _render_settings_editor_selector(self, users):
+        """Tampilkan semua akun aktif; hanya SUPER_ADMIN dapat menunjuk satu akun."""
+        combo = self.cmb_settings_editor
+        previous_signals = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("Tidak ada — hanya SUPER_ADMIN", "")
+            eligible_ids = set()
+            for user in users or []:
+                if not isinstance(user, dict):
+                    continue
+                user_id = str(user.get("id_user") or "").strip()
+                status = str(user.get("status_user") or "AKTIF").strip().upper()
+                if not user_id or status != "AKTIF":
+                    continue
+                home = str(user.get("kode_cabang") or "").strip().upper()
+                role = str(user.get("role") or "ADMIN").strip().upper()
+                username = str(user.get("username") or user_id).strip().upper()
+                nama = str(user.get("nama_lengkap") or "").strip()
+                label = f"{username} — {nama}" if nama else username
+                label += f" ({role} · {home or 'TANPA CABANG'})"
+                combo.addItem(label, user_id)
+                eligible_ids.add(user_id)
+
+            selected_id = self._settings_editor_user_id
+            if selected_id and selected_id not in eligible_ids:
+                combo.addItem(
+                    f"Pilihan tersimpan tidak lagi aktif/tersedia ({selected_id})",
+                    selected_id,
+                )
+            index = combo.findData(selected_id)
+            combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            combo.blockSignals(previous_signals)
+
+        if self._settings_editor_error:
+            self.lbl_settings_editor_hint.setText(
+                "Penunjukan akses Pengaturan tidak dapat diverifikasi dari Supabase. "
+                f"Penetapan dinonaktifkan: {self._settings_editor_error}"
+            )
+        else:
+            self.lbl_settings_editor_hint.setText(
+                "SUPER_ADMIN selalu memiliki akses penuh. Satu akun aktif apa pun "
+                "role/cabang dapat ditunjuk untuk mengedit Pengaturan Sistem, tetapi "
+                "tidak mendapat hak mengelola akun, password, atau akses cabang."
+            )
+
+        boleh_atur = self._boleh_atur_editor_setting()
+        self.cmb_settings_editor.setEnabled(boleh_atur and self._settings_editor_load_ok)
+        self.btn_simpan_settings_editor.setEnabled(boleh_atur and self._settings_editor_load_ok)
+
+    def simpan_user_pengelola_setting(self):
+        if not self._boleh_atur_editor_setting():
+            QMessageBox.warning(
+                self, "Akses Ditolak",
+                "Hanya SUPER_ADMIN yang dapat menunjuk atau mencabut akses Pengaturan Sistem.",
+            )
+            return
+        if not self._settings_editor_load_ok:
+            QMessageBox.warning(
+                self, "Izin Belum Terverifikasi",
+                "Daftar user/izin Supabase belum berhasil dimuat. Tidak ada perubahan yang disimpan.",
+            )
+            return
+
+        selected_id = str(self.cmb_settings_editor.currentData() or "").strip()
+        selected_label = self.cmb_settings_editor.currentText().strip()
+        action_text = (
+            "mencabut akses Pengaturan Sistem penuh untuk user tambahan"
+            if not selected_id
+            else f"memberi {selected_label} akses edit Pengaturan Sistem penuh"
+        )
+        confirm = QMessageBox.question(
+            self,
+            "Konfirmasi Izin Pengaturan",
+            f"Yakin ingin {action_text}? Hak kelola user dan akses cabang tetap khusus SUPER_ADMIN.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+
+        sukses, pesan = db_service.simpan_user_pengelola_setting(selected_id or None)
+        if not sukses:
+            QMessageBox.critical(
+                self, "Gagal Mengubah Akses Pengaturan",
+                str(pesan or "Penunjukan akses tidak berhasil disimpan."),
+            )
+            return
+
+        self._settings_editor_user_id = selected_id
+        self._render_settings_editor_selector(
+            getattr(self, "_user_access_users", []) or []
+        )
+        QMessageBox.information(self, "Akses Pengaturan Diperbarui", str(pesan))
 
     def _user_terpilih(self):
         row = self.table_user_access.currentRow()
@@ -810,8 +916,7 @@ class TabSettingSistem(QWidget):
     def _update_user_action_state(self):
         if not hasattr(self, "btn_tambah_user"):
             return
-        role_session = str(CURRENT_SESSION.get("role", "ADMIN")).strip().upper()
-        boleh_edit = role_session in {"SUPER", "SUPER_ADMIN"}
+        boleh_edit = self._boleh_kelola_user()
         user = self._user_terpilih()
         punya_pilihan = user is not None
 
@@ -860,7 +965,7 @@ class TabSettingSistem(QWidget):
         return result
 
     def simpan_akses_user(self):
-        if not self._boleh_edit_setting():
+        if not self._boleh_kelola_user():
             QMessageBox.warning(
                 self,
                 "Akses Ditolak",
@@ -1081,7 +1186,7 @@ class TabSettingSistem(QWidget):
         return hasil_dialog.get("payload")
 
     def tambah_user(self):
-        if not self._boleh_edit_setting():
+        if not self._boleh_kelola_user():
             return
         payload = self._buat_dialog_user()
         if not payload:
@@ -1094,7 +1199,7 @@ class TabSettingSistem(QWidget):
         QMessageBox.information(self, "User Dibuat", str(pesan))
 
     def edit_user_terpilih(self):
-        if not self._boleh_edit_setting():
+        if not self._boleh_kelola_user():
             return
         user = self._user_terpilih()
         if not user:
@@ -1111,7 +1216,7 @@ class TabSettingSistem(QWidget):
         QMessageBox.information(self, "User Diperbarui", str(pesan))
 
     def reset_password_user_terpilih(self):
-        if not self._boleh_edit_setting():
+        if not self._boleh_kelola_user():
             return
         user = self._user_terpilih()
         if not user:
@@ -1188,7 +1293,7 @@ class TabSettingSistem(QWidget):
         QMessageBox.information(self, "Password Direset", str(pesan))
 
     def toggle_status_user_terpilih(self):
-        if not self._boleh_edit_setting():
+        if not self._boleh_kelola_user():
             return
         user = self._user_terpilih()
         if not user:
@@ -1341,7 +1446,8 @@ class TabSettingSistem(QWidget):
 
     def validasi_hak_akses_setting(self):
         role = str(CURRENT_SESSION.get("role", "ADMIN")).strip().upper()
-        boleh_edit = role in {"SUPER", "SUPER_ADMIN"}
+        boleh_edit = self._boleh_edit_setting()
+        boleh_kelola_user = self._boleh_kelola_user()
         boleh_lihat_user = role in {"SUPER", "SUPER_ADMIN", "OWNER", "ADMIN"}
 
         self.btn_simpan_all.setEnabled(boleh_edit)
@@ -1362,12 +1468,33 @@ class TabSettingSistem(QWidget):
 
         for widget_type in (QComboBox, QTableWidget):
             for widget in self.findChildren(widget_type):
-                widget.setEnabled(boleh_edit)
+                if widget is self.table_user_access:
+                    widget.setEnabled(boleh_lihat_user)
+                elif widget is self.cmb_settings_editor:
+                    widget.setEnabled(
+                        self._boleh_atur_editor_setting()
+                        and self._settings_editor_load_ok
+                    )
+                elif widget is self.combo_font:
+                    widget.setEnabled(True)
+                else:
+                    widget.setEnabled(boleh_edit)
 
+        # Hak kelola akun, reset password, dan akses cabang tidak ikut diberikan
+        # kepada user yang ditunjuk untuk mengedit Pengaturan Sistem.
         if hasattr(self, "table_user_access"):
             self.table_user_access.setEnabled(boleh_lihat_user)
         if hasattr(self, "btn_simpan_akses_user"):
-            self.btn_simpan_akses_user.setEnabled(boleh_edit)
+            self.btn_simpan_akses_user.setEnabled(boleh_kelola_user)
+        if hasattr(self, "group_settings_editor"):
+            self.group_settings_editor.setVisible(
+                self._boleh_atur_editor_setting()
+            )
+        if hasattr(self, "btn_simpan_settings_editor"):
+            self.btn_simpan_settings_editor.setEnabled(
+                self._boleh_atur_editor_setting()
+                and self._settings_editor_load_ok
+            )
         if hasattr(self, "btn_tambah_user"):
             self._update_user_action_state()
 
@@ -1381,13 +1508,11 @@ class TabSettingSistem(QWidget):
         return conn
 
     def paksa_kapital_lineedit(self, edit_widget):
-        previous_signals_blocked = edit_widget.blockSignals(True)
-        try:
-            pos = edit_widget.cursorPosition()
-            edit_widget.setText(edit_widget.text().upper())
-            edit_widget.setCursorPosition(min(pos, len(edit_widget.text())))
-        finally:
-            edit_widget.blockSignals(previous_signals_blocked)
+        edit_widget.blockSignals(True)
+        pos = edit_widget.cursorPosition()
+        edit_widget.setText(edit_widget.text().upper())
+        edit_widget.setCursorPosition(pos)
+        edit_widget.blockSignals(False)
 
     def setup_tabel_rekening(self, table: QTableWidget):
         pasang_header_wrap(table)
@@ -1499,9 +1624,7 @@ class TabSettingSistem(QWidget):
             self,
             font_terpilih: str,
     ):
-        if not self._boleh_edit_setting():
-            return
-
+        # Pengaturan font tersedia untuk seluruh pengguna.
         font_terpilih = str(
             font_terpilih or ""
         ).strip()
@@ -1736,16 +1859,15 @@ class TabSettingSistem(QWidget):
             conn.close()
 
         table = self.table_numbering
-        previous_signals_blocked = table.blockSignals(True)
-        previous_updates_enabled = table.updatesEnabled()
+        table.blockSignals(True)
         table.setUpdatesEnabled(False)
         try:
             table.setRowCount(0)
             for row in rows:
                 self._insert_numbering_row(*row)
         finally:
-            table.setUpdatesEnabled(previous_updates_enabled)
-            table.blockSignals(previous_signals_blocked)
+            table.setUpdatesEnabled(True)
+            table.blockSignals(False)
 
         table.resizeRowsToContents()
         self.validasi_hak_akses_setting()
@@ -1883,8 +2005,8 @@ class TabSettingSistem(QWidget):
     def load_current_settings(self):
         try:
             settings = refresh_data_client()
-        except Exception:
-            logger.exception("[TabSetting] Gagal refresh pengaturan dari database.")
+        except Exception as exc:
+            print(f"[TabSetting] Gagal refresh pengaturan: {exc}")
             settings = DATA_CLIENT
 
         self.txt_nama_perusahaan.setText(settings.get("nama_perusahaan", ""))
@@ -1905,9 +2027,8 @@ class TabSettingSistem(QWidget):
         self._load_numbering_settings()
 
         def load_rekening(table, values):
-            previous_signals_blocked = table.blockSignals(True)
-            previous_updates_enabled = table.updatesEnabled()
             table.setUpdatesEnabled(False)
+            table.blockSignals(True)
             try:
                 table.setRowCount(0)
                 for value in self._as_list(values):
@@ -1923,8 +2044,8 @@ class TabSettingSistem(QWidget):
                     if bank or norek or nama:
                         self._insert_row_with_button(table, bank, norek, nama)
             finally:
-                table.setUpdatesEnabled(previous_updates_enabled)
-                table.blockSignals(previous_signals_blocked)
+                table.blockSignals(False)
+                table.setUpdatesEnabled(True)
 
         load_rekening(self.table_np, settings.get("rekening_nonpajak", []))
         load_rekening(self.table_p, settings.get("rekening_pajak", []))

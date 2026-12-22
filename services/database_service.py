@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from functools import wraps
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from audit_context import install_sqlite_audit_functions
-from config import CURRENT_SESSION, DATA_CLIENT, CENTRAL_BRANCH_ROLES, CENTRAL_FULL_ACCESS_HOME_BRANCHES, BRANCH_ACCESS_VIEW, cabang_boleh_tulis, mode_akses_cabang
+from config import CURRENT_SESSION, DATA_CLIENT, CENTRAL_BRANCH_ROLES, BRANCH_ACCESS_VIEW, cabang_boleh_tulis, mode_akses_cabang, boleh_edit_pengaturan_session
 from supabase_client import SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, supabase
 import services.numbering_service as numbering_service
 
@@ -7875,6 +7875,45 @@ def _remote_user_list() -> dict:
     }
 
 
+def ambil_user_pengelola_setting() -> str:
+    """Ambil ID satu user aktif yang diberi izin edit Pengaturan dari Supabase."""
+    _pastikan_super_admin()
+    if not _online_user_management_active():
+        raise RuntimeError(
+            "Penetapan pengguna pengelola Pengaturan memerlukan sesi Supabase online."
+        )
+    response = supabase.rpc("kargo_get_settings_editor_user").execute()
+    value = getattr(response, "data", None)
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if isinstance(value, dict):
+        value = value.get("kargo_get_settings_editor_user", value.get("user_id"))
+    return _text(value)
+
+
+def simpan_user_pengelola_setting(id_user=None):
+    """Tetapkan/cabut satu user aktif sebagai editor Pengaturan melalui Supabase RPC."""
+    try:
+        _pastikan_super_admin()
+        if not _online_user_management_active():
+            raise RuntimeError(
+                "Penetapan pengguna pengelola Pengaturan hanya tersedia saat online."
+            )
+        target_id = _text(id_user) or None
+        supabase.rpc(
+            "kargo_set_settings_editor_user",
+            {"p_user_id": target_id},
+        ).execute()
+        return True, (
+            "Izin edit Pengaturan dicabut; hanya SUPER_ADMIN yang dapat mengedit."
+            if not target_id
+            else "Pengguna terpilih berhasil diberi izin edit Pengaturan."
+        )
+    except Exception as exc:
+        logger.exception("[Setting] Gagal menetapkan pengguna pengelola Pengaturan")
+        return False, str(exc)
+
+
 def ambil_data_akses_cabang_user():
     """Ambil daftar akses user remote-first, tetapi langsung gunakan cache saat offline."""
     # Sesi offline hasil pemulihan cache masih dapat menyimpan auth_email, tetapi
@@ -8062,7 +8101,7 @@ def _ambil_data_akses_cabang_user_local():
         role_bersih = _upper(role or "ADMIN") or "ADMIN"
         akses_otomatis = (
             role_bersih in CENTRAL_BRANCH_ROLES
-            or home in CENTRAL_FULL_ACCESS_HOME_BRANCHES
+            or home == "PUSAT"
         )
         user_rows.append({
             "id_user": _text(id_user),
@@ -8083,8 +8122,8 @@ def _simpan_akses_cabang_users_local(user_access_rows):
     """
     Menyimpan branch scope user secara atomic.
 
-    Home branch selalu dipertahankan. Role SUPER dan user home SURABAYA (SBY)
-    otomatis memperoleh seluruh cabang bisnis, sesuai policy login di config.py.
+    Home branch selalu dipertahankan. Role pusat dan user ber-home PUSAT
+    selalu memperoleh seluruh cabang bisnis, sesuai policy login di config.py.
     """
 
     try:
@@ -8130,7 +8169,7 @@ def _simpan_akses_cabang_users_local(user_access_rows):
                 home = _upper(user_row[1])
                 akses_otomatis = (
                     role in CENTRAL_BRANCH_ROLES
-                    or home in CENTRAL_FULL_ACCESS_HOME_BRANCHES
+                    or home == "PUSAT"
                 )
 
                 if akses_otomatis:
@@ -8204,7 +8243,7 @@ def _set_akses_user_cursor(cursor, id_user, role, home, requested=None):
     if home not in valid_branches:
         raise ValueError(f"Home branch '{home}' tidak ditemukan/valid.")
 
-    otomatis = role in CENTRAL_BRANCH_ROLES or home in CENTRAL_FULL_ACCESS_HOME_BRANCHES
+    otomatis = role in CENTRAL_BRANCH_ROLES or home == "PUSAT"
     if otomatis:
         desired = set(valid_branches)
     else:
@@ -8593,6 +8632,10 @@ def simpan_semua_pengaturan_dan_cabang(settings_to_save, branches_to_save):
     """Menyimpan pengaturan dan cabang secara atomic tanpa REPLACE parent row."""
 
     try:
+        if not boleh_edit_pengaturan_session():
+            raise PermissionError(
+                "Akun ini tidak memiliki izin untuk mengubah Pengaturan Sistem."
+            )
         with _db_transaction(immediate=True) as (_, cursor):
             for kunci, nilai in settings_to_save:
                 cursor.execute(

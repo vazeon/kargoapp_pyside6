@@ -1,4 +1,5 @@
 #tabs/tab_manifest.py
+import logging
 import os
 import re
 from PySide6.QtCore import (
@@ -624,6 +625,7 @@ class TabManifest(QWidget):
         self.edit_manifest_id = ""
         self._tanggal_edit_manifest = ""
         self._show_event_pertama = True
+        self._refresh_session_ui_pending = False
         self._sedang_menerapkan_zoom = False
         self._zoom_tabel_manifest_sudah_diterapkan = False
         self._sedang_memuat_tabel = False
@@ -2267,14 +2269,42 @@ class TabManifest(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Gagal cetak: {exc}")
 
+    def _refresh_session_ui_setelah_show(self):
+        """Refresh setelah Qt menyelesaikan layout dan aktivasi halaman tab."""
+        self._refresh_session_ui_pending = False
+        if not self.isVisible():
+            return
+
+        self.refresh_session_ui()
+
+        # Model reset dilakukan setelah halaman benar-benar aktif agar view utama,
+        # frozen columns, dan panel histori menggambar ulang pada viewport yang siap.
+        tabel = getattr(self, "tabel_manifest", None)
+        if tabel is not None:
+            tabel.updateGeometry()
+            tabel.viewport().update()
+            frozen_table = getattr(tabel, "frozen_table", None)
+            if frozen_table is not None:
+                frozen_table.updateGeometry()
+                frozen_table.viewport().update()
+            zoom_helper.sinkronkan_frozen_table(tabel, tertunda=True)
+
+        daftar_histori = getattr(self, "list_histori", None)
+        if daftar_histori is not None:
+            daftar_histori.updateGeometry()
+            daftar_histori.viewport().update()
+
     def showEvent(self, event):
         super().showEvent(event)
 
         if self._show_event_pertama:
             self._show_event_pertama = False
             self.perbarui_tanggal_header()
-        else:
-            self.refresh_session_ui()
+        elif not self._refresh_session_ui_pending:
+            # Jangan reset model di tengah showEvent: QTabWidget masih mengatur
+            # geometry/viewport halaman yang baru saja diaktifkan.
+            self._refresh_session_ui_pending = True
+            QTimer.singleShot(0, self._refresh_session_ui_setelah_show)
 
         if not self._zoom_tabel_manifest_sudah_diterapkan:
             self._terapkan_zoom_tabel_manifest(
