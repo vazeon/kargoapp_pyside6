@@ -16,10 +16,7 @@ class TabKontak(QWidget):
         """Identitas tema untuk menghindari penerapan tema berulang saat showEvent."""
         window = self.window()
         tema = getattr(window, "current_theme", "light")
-        try:
-            scale = round(float(dapatkan_ui_scale()), 4)
-        except Exception:
-            scale = 1.0
+        scale = round(dapatkan_ui_scale(), 4)
         return tema, scale
 
     def init_ui(self):

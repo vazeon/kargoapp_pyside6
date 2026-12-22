@@ -6,10 +6,7 @@ import re
 from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QSize, QTimer
-try:
-    from shiboken6 import isValid as _shiboken_is_valid
-except Exception:  # pragma: no cover - fallback untuk environment non-PySide
-    _shiboken_is_valid = None
+from shiboken6 import isValid as _shiboken_is_valid
 
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -26,9 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from utils.ui_metrics import (
-    BASELINE_HEIGHT,
-    BASELINE_WIDTH,
-    dapatkan_ui_metrics,
+    dapatkan_ukuran_layar_aktif,
     hitung_ui_scale,
     skalakan_px,
     tetapkan_ui_scale_aktif,
@@ -84,10 +79,7 @@ _PX_VALUE_RE = re.compile(r"(?P<number>-?\d+(?:\.\d+)?)px\b", flags=re.IGNORECAS
 
 
 def _scaled_px_token(match: re.Match[str], scale: float) -> str:
-    try:
-        raw = float(match.group("number"))
-    except (TypeError, ValueError):
-        return match.group(0)
+    raw = float(match.group("number"))
     if raw == 0:
         return "0px"
     scaled = round(raw * scale)
@@ -128,10 +120,7 @@ def _property_int(obj: QObject, name: str, current: int) -> int:
         except RuntimeError:
             return int(current)
         return int(current)
-    try:
-        return int(existing)
-    except (TypeError, ValueError, OverflowError):
-        return int(current)
+    return int(existing)
 
 
 def _property_text(obj: QObject, name: str) -> Optional[str]:
@@ -150,10 +139,7 @@ def _optional_positive_int_property(obj: QObject, name: str) -> Optional[int]:
         return None
     if value is None:
         return None
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
+    parsed = int(value)
     return parsed if parsed > 0 else None
 
 
@@ -246,22 +232,9 @@ def _layout_dalam_message_box(layout: QLayout) -> bool:
     return False
 
 
-def _qt_object_alive(obj) -> bool:
-    """Cek wrapper Qt sebelum menyentuh property/method C++-nya."""
-    if obj is None or not isinstance(obj, QObject):
-        return False
-    if _shiboken_is_valid is not None:
-        try:
-            return bool(_shiboken_is_valid(obj))
-        except Exception:
-            pass
-    try:
-        obj.objectName()
-        return True
-    except RuntimeError:
-        return False
-    except Exception:
-        return True
+def _qt_object_alive(obj: QObject) -> bool:
+    """Periksa validitas wrapper Qt melalui Shiboken."""
+    return isinstance(obj, QObject) and bool(_shiboken_is_valid(obj))
 
 
 class ResponsiveUIScaler(QObject):
@@ -295,10 +268,8 @@ class ResponsiveUIScaler(QObject):
         return float(self._scale if self._scale is not None else 1.0)
 
     def _root_available_size(self) -> tuple[int, int]:
+        # apply_now() sudah memastikan root masih valid sebelum helper ini dipanggil.
         root = self._root
-        if root is None:
-            return BASELINE_WIDTH, BASELINE_HEIGHT
-
         try:
             handle = root.windowHandle()
         except RuntimeError:
@@ -313,8 +284,7 @@ class ResponsiveUIScaler(QObject):
             except RuntimeError:
                 pass
 
-        metrics = dapatkan_ui_metrics()
-        return metrics.available_width, metrics.available_height
+        return dapatkan_ukuran_layar_aktif()
 
     def _ensure_screen_connection(self) -> None:
         root = self._root
@@ -374,12 +344,7 @@ class ResponsiveUIScaler(QObject):
             self._apply_pending = False
             return
         self._apply_pending = True
-        timer = getattr(self, "_apply_timer", None)
-        if timer is not None:
-            timer.start()
-        else:
-            # Fallback defensif selama konstruksi/compatibility.
-            QTimer.singleShot(30, self.apply_now)
+        self._apply_timer.start()
 
     def _install_filters(self) -> None:
         root = self._root
@@ -664,9 +629,8 @@ class ResponsiveUIScaler(QObject):
 
     def apply_now(self) -> None:
         self._apply_pending = False
-        timer = getattr(self, "_apply_timer", None)
-        if timer is not None and timer.isActive():
-            timer.stop()
+        if self._apply_timer.isActive():
+            self._apply_timer.stop()
         if self._applying:
             return
 
@@ -708,7 +672,7 @@ class ResponsiveUIScaler(QObject):
                     self._scale_widget_constraints(widget, self._scale)
                 except RuntimeError:
                     # Top-level window dapat dihancurkan oleh deleteLater()
-                    # ketika singleShot(0, apply_now) masih berada di event queue.
+                    # ketika timeout QTimer tertunda masih berada di event queue.
                     continue
 
             for layout in self._iter_layouts():
@@ -726,9 +690,7 @@ class ResponsiveUIScaler(QObject):
     def shutdown(self) -> None:
         """Lepaskan referensi root agar callback queued tidak menyentuh QWidget mati."""
         self._apply_pending = False
-        timer = getattr(self, "_apply_timer", None)
-        if timer is not None:
-            timer.stop()
+        self._apply_timer.stop()
         self._root = None
         self._on_scale_changed = None
         self._spacer_bases.clear()

@@ -97,6 +97,14 @@ def get_main_shell_styles(is_dark: bool) -> str:
         hover_border_rule = ""
         pressed_border_rule = ""
 
+    # Hover khusus ikon menu/refresh dipertahankan seperti style sebelumnya.
+    if is_dark:
+        btn_hover_toolbar_background = "#343A40"
+        btn_pressed_toolbar_background = "#414A54"
+    else:
+        btn_hover_toolbar_background = "#E9EDF2"
+        btn_pressed_toolbar_background = "#DDE3EA"
+
     return f"""
         QWidget#ContainerTopRight {{
             background-color: transparent;
@@ -124,5 +132,68 @@ def get_main_shell_styles(is_dark: bool) -> str:
             color: #f59e0b;
             padding: 5px;
             margin-right: 10px;
+        }}
+
+        /* Selector cabang: ukuran compact khusus toolbar utama. */
+        QComboBox#BranchSelector {{
+            padding: 2px 10px;
+            min-height: 24px;
+            margin-right: 8px;
+        }}
+
+        /* Tombol menu dan refresh: ikon dipusatkan dan transparan saat normal. */
+        QPushButton#AppMenuButton {{
+            font-size: 24pt;
+            text-align: center;
+        }}
+        QPushButton#AppTopRightIconButton {{
+            font-size: 16pt;
+            text-align: center;
+        }}
+        QPushButton#AppMenuButton,
+        QPushButton#AppTopRightIconButton {{
+            background-color: transparent;
+            border: none;
+            border-radius: 8px;
+            padding: 0px;
+        }}
+
+        /* Hover dan pressed lembut, mengikuti tema aktif. */
+        QPushButton#AppMenuButton:hover,
+        QPushButton#AppTopRightIconButton:hover {{
+            background-color: {btn_hover_toolbar_background};
+            border: none;
+            border-radius: 8px;
+        }}
+        QPushButton#AppMenuButton:pressed,
+        QPushButton#AppTopRightIconButton:pressed {{
+            background-color: {btn_pressed_toolbar_background};
+            border: none;
+            border-radius: 8px;
+        }}
+
+        /* Hilangkan frame fokus Qt tanpa menghapus indikator hover. */
+        QPushButton#AppMenuButton:focus,
+        QPushButton#AppTopRightIconButton:focus {{
+            border: none;
+            outline: none;
+        }}
+        QPushButton#AppMenuButton:disabled,
+        QPushButton#AppTopRightIconButton:disabled {{
+            background-color: transparent;
+            border: none;
+        }}
+
+        /* Tombol teks toolbar khusus shell tetap tanpa dekorasi. */
+        QPushButton#AppTopRightTextButton,
+        QPushButton#AppTopRightTextButton:hover,
+        QPushButton#AppTopRightTextButton:pressed,
+        QPushButton#AppTopRightTextButton:focus,
+        QPushButton#AppTopRightTextButton:checked,
+        QPushButton#AppTopRightTextButton:disabled {{
+            background-color: transparent;
+            border: none;
+            border-radius: 0px;
+            padding: 0px;
         }}
     """

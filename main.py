@@ -293,10 +293,7 @@ class MainWindow(QMainWindow):
             return
         if not bool(app.property("_base_style_terpasang")):
             is_dark = self.current_theme == self.THEME_DARK
-            try:
-                scale = dapatkan_ui_scale()
-            except Exception:
-                scale = 1.0
+            scale = dapatkan_ui_scale()
 
             ThemeManager.apply_theme(app, is_dark, scale)
 
@@ -322,10 +319,7 @@ class MainWindow(QMainWindow):
         with db_service.performance_timer(
             "MainWindow.init_ui.shell_theme_preload", threshold=0.01
         ):
-            try:
-                shell_scale = dapatkan_ui_scale()
-            except Exception:
-                shell_scale = 1.0
+            shell_scale = dapatkan_ui_scale()
             ThemeManager.apply_shell_theme(
                 self.tabs,
                 self.custom_tab_bar,
@@ -1122,10 +1116,7 @@ class MainWindow(QMainWindow):
             tab_widget.setUpdatesEnabled(False)
 
             try:
-                try:
-                    scale = dapatkan_ui_scale()
-                except Exception:
-                    scale = 1.0
+                scale = dapatkan_ui_scale()
 
                 with db_service.performance_timer(
                     f"UI.theme.local_apply_widget_theme.{type(tab_widget).__name__}",
@@ -1626,10 +1617,7 @@ class MainWindow(QMainWindow):
     def _terapkan_tema_shell(self, is_dark):
         app = QApplication.instance()
 
-        try:
-            scale = dapatkan_ui_scale()
-        except Exception:
-            scale = 1.0
+        scale = dapatkan_ui_scale()
 
         with db_service.performance_timer(
             "UI.theme.manager_apply", threshold=0.01
@@ -1672,10 +1660,7 @@ class MainWindow(QMainWindow):
             widget_setting = TabSettingSistem(self.dialog_setting)
         layout.addWidget(widget_setting)
 
-        try:
-            scale = dapatkan_ui_scale()
-        except Exception:
-            scale = 1.0
+        scale = dapatkan_ui_scale()
         ThemeManager.apply_widget_theme(
             self.dialog_setting,
             self.current_theme == self.THEME_DARK,
