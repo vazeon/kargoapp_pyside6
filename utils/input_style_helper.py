@@ -7,14 +7,12 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QCalendarWidget,
     QComboBox, QLineEdit, QPlainTextEdit, QTextEdit, QWidget,
 )
-from themes.colors import get_theme_colors
+from themes.colors import THEME_COLORS
 from themes.components.inputs import get_global_input_qss
 from utils.ui_metrics import skalakan_px
 from utils.widget_helpers import blokir_signal_sementara
 
-
 DEFAULT_TINGGI_INPUT = 32
-
 
 def atur_tinggi_input(widgets: Any, tinggi: int | None = None) -> int:
     """Atur tinggi input dari ukuran desain dasar, lalu skalakan sekali."""
@@ -40,7 +38,6 @@ def atur_tinggi_input(widgets: Any, tinggi: int | None = None) -> int:
 
     return tinggi_target
 
-
 def paksa_kapital_lineedit(edit_widget: QLineEdit) -> None:
     """Kapitalkan isi QLineEdit tanpa signal berulang; placeholder tetap."""
     teks_lama = edit_widget.text()
@@ -53,9 +50,7 @@ def paksa_kapital_lineedit(edit_widget: QLineEdit) -> None:
         edit_widget.setText(teks_baru)
         edit_widget.setCursorPosition(min(pos_lama, len(teks_baru)))
 
-
 INPUT_TYPES = (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QAbstractSpinBox)
-
 
 def is_input_form(widget) -> bool:
     """Lewati delegate editor, cellWidget, frozen view, dan input internal."""
@@ -67,7 +62,6 @@ def is_input_form(widget) -> bool:
             return False
         parent = parent.parentWidget()
     return True
-
 
 def _tema_gelap(root) -> bool:
     widget = root
@@ -161,7 +155,7 @@ class _FormInputStyles(QObject):
 
         # Jangan mengganti subcontrol panah, spin button, atau popup kalender.
         if isinstance(widget, (QComboBox, QAbstractSpinBox)):
-            ui = get_theme_colors(self._dark)["ui"]
+            ui = THEME_COLORS["dark" if self._dark else "light"]["ui"]
             palette = widget.palette()
             for role, color in (
                 (QPalette.ColorRole.Base, ui['field_background']),
@@ -208,14 +202,12 @@ class _FormInputStyles(QObject):
         finally:
             self._applying = False
 
-
 class _FormInputStyleEventRouter(QObject):
     """Satu event filter aplikasi untuk seluruh pengelola style input.
 
     Setiap modul tetap memiliki cache dan timer sendiri, tetapi event aplikasi
     dirutekan satu kali agar tidak menumpuk banyak filter global yang identik.
     """
-
     def __init__(self, app: QApplication):
         super().__init__(app)
         self._app = app
@@ -301,7 +293,6 @@ class _FormInputStyleEventRouter(QObject):
                 manager._applying = True
                 manager._apply(watched)
             except RuntimeError:
-                # Abaikan widget yang sedang dihancurkan oleh Qt.
                 pass
             finally:
                 try:
@@ -310,9 +301,7 @@ class _FormInputStyleEventRouter(QObject):
                     pass
         return False
 
-
 _ROUTER_ATTRIBUTE = "_kargo_form_input_style_event_router"
-
 
 def _router_input_styles_global(app):
     """Ambil atau buat router global; hanya satu per QApplication."""

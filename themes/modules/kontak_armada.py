@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Dict, Tuple
 
-from themes.colors import get_theme_colors
+from themes.colors import THEME_COLORS
 from utils.typography import get_font_weights
 
 
@@ -25,7 +25,7 @@ def _warna_tema(is_dark: bool, gelap: str, terang: str) -> str:
 
 def get_kontak_riwayat_styles(is_dark: bool) -> Dict[str, str]:
     """Style bersama untuk subtab Pengirim dan Penerima."""
-    ui = get_theme_colors(is_dark)["ui"]
+    ui = THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]
 
     return {
         "judul": f"""
@@ -55,7 +55,7 @@ def get_kontak_riwayat_styles(is_dark: bool) -> Dict[str, str]:
 
 def get_armada_styles(is_dark: bool, mode: str) -> Dict[str, str]:
     """Menghasilkan style SubTab Truk dan SubTab Armada berdasarkan tema dan mode form."""
-    ui = get_theme_colors(is_dark)["ui"]
+    ui = THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]
     mode_normalized = str(mode or "IDLE").upper()
     is_primary_mode = mode_normalized in {"IDLE", "PREVIEW"}
     warna_btn_utama = "#3b82f6" if is_primary_mode else "#22c55e"

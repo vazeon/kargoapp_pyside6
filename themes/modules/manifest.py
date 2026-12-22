@@ -3,7 +3,7 @@ from typing import Optional, Tuple
 
 from PySide6.QtGui import QColor, QFont
 
-from themes.colors import get_theme_colors
+from themes.colors import THEME_COLORS
 from utils.typography import (
     get_fixed_font_sizes,
     get_fixed_font_sizes_pt,
@@ -27,7 +27,7 @@ def get_manifest_styles(is_dark: bool, is_edit_mode: bool) -> dict:
     page_title_size = sizes["subtitle"]
     subtitle_size = sizes["subtitle"]
 
-    ui = get_theme_colors(is_dark)["ui"]
+    ui = THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]
     placeholder = ui["placeholder_text"]
 
     warna_btn = "#f97316" if is_edit_mode else "#22c55e"

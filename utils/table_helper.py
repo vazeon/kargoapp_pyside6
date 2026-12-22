@@ -35,9 +35,11 @@ def get_table_row_background_color(
     Renderer berbasis QSS dan renderer berbasis QPalette memperoleh warna
     yang sama melalui themes.colors dan themes.palette.
     """
-    from themes.colors import get_table_row_background
+    from themes.colors import TABLE_ROW_COLORS
 
-    return QColor(get_table_row_background(is_dark, is_alternate_row))
+    theme_name = "dark" if bool(is_dark) else "light"
+    row_key = "alternate" if bool(is_alternate_row) else "base"
+    return QColor(TABLE_ROW_COLORS[theme_name][row_key])
 
 
 def _nonaktifkan_highlight_header(tabel) -> None:

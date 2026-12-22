@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from themes.colors import get_theme_colors
+from themes.colors import THEME_COLORS
 from themes.components.table import get_table_styles, TableMetrics
 from utils.typography import get_font_weights, get_master_font, ukuran_font_px_ke_pt
 
@@ -35,7 +35,7 @@ def get_invoice_styles(
     display_size: int,
 ) -> Dict[str, str]:
     """Menghasilkan seluruh style UI Invoice berdasarkan tema dan zoom."""
-    ui = get_theme_colors(is_dark)["ui"]
+    ui = THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]
 
     # InvoiceSheet memakai seleksi sel biasa (copy/paste), bukan mode formulir.
     # Semua aturan tabel bersumber dari komponen bersama.

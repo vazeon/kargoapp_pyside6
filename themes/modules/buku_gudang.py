@@ -7,7 +7,7 @@ from PySide6.QtGui import QColor
 
 import qdarktheme
 
-from themes.colors import get_theme_colors
+from themes.colors import THEME_COLORS
 from utils.typography import get_font_weights, get_master_font, get_fixed_font_sizes
 from utils.ui_metrics import NESTED_TAB_PADDING_H, NESTED_TAB_PADDING_V
 
@@ -35,17 +35,13 @@ QTabBar::tab:hover {{
         _BUKU_GUDANG_TABBAR_QSS_CACHE[tema] = qss
     return qss
 
-
 def _warna_tema(is_dark: bool, gelap: str, terang: str) -> str:
     """Pilih warna tanpa menjauhkan kode warna dari blok style pemakainya."""
     return gelap if is_dark else terang
 
-
-# Ukuran font UI mengikuti token terpusat. Zoom tabel diterapkan terpisah
-# oleh utils.zoom pada widget tabel.
 def get_buku_gudang_styles(is_dark: bool) -> Dict[str, str]:
     """Style Buku Gudang; zoom hanya diterapkan langsung pada tabel."""
-    ui = get_theme_colors(is_dark)["ui"]
+    ui = THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]
     ukuran_judul = _FONT_SIZES["subtitle"]
     ukuran_filter = _FONT_SIZES["body_small"]
 
@@ -184,7 +180,7 @@ def get_buku_gudang_status_colors(
     else:
         return None, None
 
-    colors = get_theme_colors(is_dark)
+    colors = THEME_COLORS["dark" if bool(is_dark) else "light"]
     warna = colors["buku_gudang"]["status"][status_warna]
     background_hex = (
         warna["row_alternate_background"] if is_alternate_row else warna["row_background"]

@@ -8,7 +8,7 @@ Responsive geometry diterapkan satu kali oleh ``utils.ui_scaler``.
 from typing import Optional
 
 from utils.typography import get_master_font
-from themes.colors import get_table_row_background
+from themes.colors import TABLE_ROW_COLORS
 from utils.ui_metrics import TAB_MIN_WIDTH, TAB_PADDING_H, TAB_PADDING_V
 
 
@@ -40,9 +40,8 @@ def get_base_style(
     padding_h = 10
     combo_right = 28
     combo_left = 12
-    table_alternate_background = get_table_row_background(
-        bool(is_dark), True
-    )
+    theme_name = "dark" if bool(is_dark) else "light"
+    table_alternate_background = TABLE_ROW_COLORS[theme_name]["alternate"]
     # Hover lembut ala toolbar browser, dengan kontras yang tetap nyaman
     # pada tema terang maupun gelap.
     if is_dark:

@@ -1,5 +1,5 @@
 # themes/modules/setting.py
-from themes.colors import get_theme_colors
+from themes.colors import THEME_COLORS
 from themes.components.table import get_table_styles, TableMetrics
 from utils.typography import (
     get_fixed_font_sizes,
@@ -8,13 +8,11 @@ from utils.typography import (
     ukuran_font_px_ke_pt,
 )
 
-
 _FONT_WEIGHTS = get_font_weights()
 
 def _warna_tema(is_dark: bool, gelap: str, terang: str) -> str:
     """Pilih warna tanpa menjauhkan kode warna dari blok style pemakainya."""
     return gelap if is_dark else terang
-
 
 def get_setting_styles(
     is_dark: bool,
@@ -22,7 +20,7 @@ def get_setting_styles(
     body_size: int,
     subtitle_size: int,
 ) -> dict:
-    ui = get_theme_colors(is_dark)["ui"]
+    ui = THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]
     display_size = get_fixed_font_sizes()["display"]
     return {
         'table': get_table_styles(

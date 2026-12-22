@@ -5,7 +5,7 @@
 
 # Satu sumber warna untuk zebra semua tabel. Nilai ini dipakai sekaligus oleh
 # QPalette, QSS, dan delegate khusus agar tidak muncul selisih antar-kolom/tab.
-_TABLE_ROW_COLORS = {
+TABLE_ROW_COLORS = {
     "light": {"base": "#ffffff", "alternate": "#fafbfc"},
     "dark": {"base": "#1a1d24", "alternate": "#20242b"},
 }
@@ -16,8 +16,8 @@ THEME_COLORS = {
         "palette": {
             "window": "#f8fafc",
             "window_text": "#0f172a",
-            "base": _TABLE_ROW_COLORS["light"]["base"],
-            "alternate_base": _TABLE_ROW_COLORS["light"]["alternate"],
+            "base": TABLE_ROW_COLORS["light"]["base"],
+            "alternate_base": TABLE_ROW_COLORS["light"]["alternate"],
             "text": "#0f172a",
             "placeholder_text": "#cbd5e1",
             "button": "#e2e8f0",
@@ -53,8 +53,8 @@ THEME_COLORS = {
             "locked_background": "#f1f5f9",
             "locked_text": "#64748b",
             "locked_border": "#cbd5e1",
-            "table_background": _TABLE_ROW_COLORS["light"]["base"],
-            "table_alternate_background": _TABLE_ROW_COLORS["light"]["alternate"],
+            "table_background": TABLE_ROW_COLORS["light"]["base"],
+            "table_alternate_background": TABLE_ROW_COLORS["light"]["alternate"],
             "table_text": "#0f172a",
             "table_header_text": "#4b5c73",
             "table_grid": "#e2e8f0",
@@ -86,8 +86,8 @@ THEME_COLORS = {
         "palette": {
             "window": "#1a1d24",
             "window_text": "#f8fafc",
-            "base": _TABLE_ROW_COLORS["dark"]["base"],
-            "alternate_base": _TABLE_ROW_COLORS["dark"]["alternate"],
+            "base": TABLE_ROW_COLORS["dark"]["base"],
+            "alternate_base": TABLE_ROW_COLORS["dark"]["alternate"],
             "text": "#f8fafc",
             "placeholder_text": "#4c525e",
             "button": "#1e222b",
@@ -123,8 +123,8 @@ THEME_COLORS = {
             "locked_background": "#1e293b",
             "locked_text": "#94a3b8",
             "locked_border": "#475569",
-            "table_background": _TABLE_ROW_COLORS["dark"]["base"],
-            "table_alternate_background": _TABLE_ROW_COLORS["dark"]["alternate"],
+            "table_background": TABLE_ROW_COLORS["dark"]["base"],
+            "table_alternate_background": TABLE_ROW_COLORS["dark"]["alternate"],
             "table_text": "#f8fafc",
             "table_header_text": "#c8d1e0",
             "table_grid": "#334155",
@@ -153,26 +153,3 @@ THEME_COLORS = {
         },
     },
 }
-
-
-def get_theme_colors(is_dark: bool) -> dict:
-    """Mengambil kumpulan warna berdasarkan tema aktif."""
-    return THEME_COLORS["dark" if is_dark else "light"]
-
-
-def get_tooltip_colors(is_dark: bool) -> dict:
-    """Mengambil token tooltip dari warna tema yang sudah ada."""
-    theme = get_theme_colors(is_dark)
-    return {
-        "background": theme["palette"]["window"],
-        "text": theme["ui"]["text_muted"],
-        "border": theme["palette"]["midlight"],
-    }
-
-
-def get_table_row_background(is_dark: bool, is_alternate_row: bool = False) -> str:
-    """Ambil warna baris tabel dari satu token global untuk semua renderer."""
-    mode = "dark" if bool(is_dark) else "light"
-    key = "alternate" if bool(is_alternate_row) else "base"
-    return _TABLE_ROW_COLORS[mode][key]
-

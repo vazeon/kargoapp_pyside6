@@ -9,7 +9,7 @@ widget di luar subtree target tidak ikut ditulis ulang di stylesheet yang salah.
 import re
 from functools import lru_cache
 
-from themes.colors import get_theme_colors
+from themes.colors import THEME_COLORS
 from utils.typography import get_font_weights, get_master_font, get_fixed_font_sizes
 from utils.ui_metrics import (
     MAIN_TAB_BAR_MIN_HEIGHT,
@@ -76,7 +76,7 @@ def get_main_tab_bar_style(*, qdark_stylesheet: str = "") -> str:
 
 def get_main_shell_styles(is_dark: bool) -> str:
     """Style komponen di dalam ContainerTopRight saja."""
-    colors = get_theme_colors(is_dark)
+    colors = THEME_COLORS["dark" if bool(is_dark) else "light"]
     palette = colors["palette"]
     ui = colors["ui"]
 

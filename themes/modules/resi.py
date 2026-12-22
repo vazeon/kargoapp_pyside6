@@ -1,7 +1,7 @@
 # themes/modules/resi.py
 from PySide6.QtGui import QColor, QFont
 
-from themes.colors import get_table_row_background, get_theme_colors
+from themes.colors import TABLE_ROW_COLORS, THEME_COLORS
 from utils.typography import (
     get_font_weights,
     get_master_font,
@@ -18,7 +18,7 @@ def _warna_tema(is_dark: bool, gelap: str, terang: str) -> str:
 
 def _autocomplete_hover_color(is_dark: bool, alpha: int) -> str:
     """Warna hover autocomplete berupa tint aksen lembut sesuai tema aktif."""
-    accent = QColor(get_theme_colors(is_dark)["ui"]["selection_background"])
+    accent = QColor(THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]["selection_background"])
     red, green, blue, _ = accent.getRgb()
     alpha = max(0, min(255, int(alpha)))
     return f"rgba({red}, {green}, {blue}, {alpha})"
@@ -93,11 +93,11 @@ def get_resi_rekening_styles(is_dark: bool) -> dict:
 
 def get_resi_detail_barang_theme(is_dark: bool) -> dict:
     """Warna dan style khusus tabel Detail Barang tanpa mengubah scrollbar."""
-    ui = get_theme_colors(is_dark)["ui"]
+    ui = THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]
 
     return {
-        "background": get_table_row_background(is_dark, False),
-        "alternate_background": get_table_row_background(is_dark, True),
+        "background": TABLE_ROW_COLORS["dark" if bool(is_dark) else "light"]["base"],
+        "alternate_background": TABLE_ROW_COLORS["dark" if bool(is_dark) else "light"]["alternate"],
         "text": ui["text_primary"],
         "grid": _warna_tema(is_dark, "#2d3139", "#e2e8f0"),
         "selection_background": ui["selection_background"],
@@ -183,7 +183,7 @@ def get_resi_styles(
     body_small_size = sizes["body_small"]
     caption_size = sizes["caption"]
 
-    ui = get_theme_colors(is_dark)["ui"]
+    ui = THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]
     placeholder = ui["placeholder_text"]
 
     input_style = f"""

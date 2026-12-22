@@ -1,7 +1,7 @@
 # themes/components/inputs.py
 """QSS input form. Penerapan ke widget dikelola utils.input_style_helper."""
 
-from themes.colors import get_theme_colors
+from themes.colors import THEME_COLORS
 
 
 _TEXT_SELECTORS = (
@@ -32,7 +32,7 @@ def get_global_input_qss(is_dark: bool, readonly: bool = False) -> str:
     Tombol/panah ComboBox dan spin/date tetap memakai style aplikasi.
     QSS fokus ada di sini; helper menangani palet kontrol tersebut.
     """
-    ui = get_theme_colors(is_dark)["ui"]
+    ui = THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"]
     muted_bg = "#20242b" if is_dark else "#f8fafc"
     background = muted_bg if readonly else ui["field_background"]
     text = ui["text_muted"] if readonly else ui["table_text"]

@@ -2,7 +2,7 @@
 from typing import Dict, Any, Optional
 from dataclasses import dataclass, field
 
-from themes.colors import get_table_row_background, get_theme_colors
+from themes.colors import TABLE_ROW_COLORS, THEME_COLORS
 
 from utils.typography import dapatkan_font_aplikasi_aktif, get_fixed_font_sizes_pt
 
@@ -31,14 +31,12 @@ def get_table_styles(
 ) -> str:
     metrics = metrics or TableMetrics()
 
+    theme_name = "dark" if bool(is_dark) else "light"
     if ui_colors is None:
-        ui_colors = get_theme_colors(is_dark)["ui"]
-
-    # Warna baris selalu berasal dari satu token global, termasuk ketika
-    # pemanggil mengirim ui_colors khusus. Parameter khusus tetap dapat
-    # mengatur teks, grid, seleksi, dan fokus; zebra tidak boleh bercabang.
-    bg = get_table_row_background(is_dark, False)
-    alt_bg = get_table_row_background(is_dark, True)
+        ui_colors = THEME_COLORS[theme_name]["ui"]
+    row_colors = TABLE_ROW_COLORS[theme_name]
+    bg = row_colors["base"]
+    alt_bg = row_colors["alternate"]
     text_color = ui_colors["table_text"]
     header_text_color = ui_colors.get("table_header_text") or (
         "#C8D1E0" if is_dark else "#4B5C73"
@@ -202,7 +200,7 @@ def get_table_input_styles(
         theme: Optional[Dict[str, Any]] = None,
         metrics: Optional[TableMetrics] = None,
 ) -> str:
-    ui = dict(get_theme_colors(is_dark)["ui"])
+    ui = dict(THEME_COLORS["dark" if bool(is_dark) else "light"]["ui"])
     if theme is not None:
         for source, target in (
                 ("background", "table_background"),
