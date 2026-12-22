@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from utils.tooltip_helper import set_tooltip
+
 
 class DataImportDialogs:
     """Kumpulan dialog import agar perilaku antar-modul konsisten."""
@@ -164,7 +166,7 @@ class DataImportDialogs:
                 row_index, 1, QTableWidgetItem(str(plan.get("no_resi") or "-"))
             )
             diff_item = QTableWidgetItem(cls._teks_perubahan_resi(plan))
-            diff_item.setToolTip(diff_item.text())
+            set_tooltip(diff_item, diff_item.text())
             table.setItem(row_index, 2, diff_item)
         table.resizeRowsToContents()
         layout.addWidget(table, 1)

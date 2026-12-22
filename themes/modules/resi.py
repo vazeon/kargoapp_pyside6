@@ -460,9 +460,7 @@ def get_resi_styles(
 
 def get_btn_clear_container_style(is_dark: bool = False) -> str:
     """Style QToolButton reset/clear container khusus untuk Tab Resi."""
-    ui = get_theme_colors(is_dark)["ui"]
     sizes = get_fixed_font_sizes()
-    caption_size = sizes["caption"]
     title_size = sizes["title"]
     return f"""
         QToolButton {{
@@ -484,15 +482,5 @@ def get_btn_clear_container_style(is_dark: bool = False) -> str:
             background-color: transparent;
             /* Opsional: Efek sedikit geser ke bawah saat diklik agar terasa 'membal' */
             padding-top: 2px;
-        }}
-        QToolTip {{
-            background-color: {ui["field_background"]};
-            color: {_warna_tema(is_dark, "#ffffff", "#000000")};
-            border: 1px solid {_warna_tema(is_dark, "#4c525e", "#d1d5db")};
-            padding: 2px 5px;
-            border-radius: 3px;
-            font-size: {caption_size}px;
-            font-weight: {_FONT_WEIGHTS["regular"]};
-            font-family: '{get_master_font()}';
         }}
     """

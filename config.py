@@ -66,9 +66,8 @@ db_aktif = _normalisasi_path_database(
 )
 
 # Hak akses cabang operasional Mahkota:
-# - SUPER: full ke semua cabang.
-# - User home SBY: full ke SBY + JKT.
-# - User home cabang non-pusat (mis. JKT): full ke home, view-only ke cabang lain.
+# - SUPER dan user home SURABAYA (SBY): FULL ke seluruh cabang.
+# - User home cabang lain: FULL ke home, VIEW ONLY ke semua cabang lainnya.
 CENTRAL_BRANCH_ROLES = {"SUPER_ADMIN"}
 CENTRAL_FULL_ACCESS_HOME_BRANCHES = {"SBY"}
 BRANCH_ACCESS_FULL = "FULL"
@@ -81,10 +80,10 @@ def _session_default(database_path: str) -> Dict[str, Any]:
         "nama_lengkap": "",
         "auth_email": "",
         "role": "",
-        "kode_cabang": "PUSAT",
-        "nama_cabang": "KANTOR PUSAT",
-        "home_kode_cabang": "PUSAT",
-        "home_nama_cabang": "KANTOR PUSAT",
+        "kode_cabang": "",
+        "nama_cabang": "",
+        "home_kode_cabang": "",
+        "home_nama_cabang": "",
         "allowed_branches": [],
         "active_access_mode": BRANCH_ACCESS_FULL,
         "db_name": database_path,
@@ -139,8 +138,6 @@ DEVELOPER_USERNAME = str(
 # .env lokal tetap dibaca oleh supabase_client.py melalui load_dotenv().
 DEVELOPER_PASSWORD = str(os.getenv("KARGO_DEV_PASSWORD", "") or "")
 
-# Alias legacy tetap dipertahankan tanpa mengekspos password ketika belum
-# dikonfigurasi di environment lokal.
 DEVELOPER_ACCOUNTS = (
     {DEVELOPER_USERNAME: DEVELOPER_PASSWORD}
     if DEVELOPER_PASSWORD
@@ -153,8 +150,6 @@ DEV_PREFIX_RULES = {
     "DEFAULT": "SYS",
 }
 
-# Model role final: SUPER (database/RLS) dan SUPER_ADMIN (legacy UI internal).
-# ADMIN mencakup semua role non-SUPER dari data lama.
 ROLE_SUPER_DB = "SUPER"
 ROLE_SUPER_APP = "SUPER_ADMIN"
 ROLE_ADMIN_APP = "ADMIN"
@@ -176,13 +171,7 @@ def _verifikasi_login_supabase(
     allow_offline_fallback: bool = True,
     cancel_event=None,
 ) -> Optional[Tuple[bool, str, str]]:
-    """
-    Login melalui Supabase Auth.
 
-    Pada login interaktif, kegagalan setelah Auth dibersihkan seperti biasa.
-    Pada pemulihan session background, kegagalan jaringan sementara tidak boleh
-    menghapus CURRENT_SESSION atau membatalkan session yang sedang dipakai.
-    """
     CURRENT_SESSION["db_name"] = db_aktif
     authenticated = False
     login_complete = False
@@ -212,12 +201,6 @@ def _verifikasi_login_supabase(
             return False, None, None
         authenticated = True
         _check_cancelled()
-
-        # Query baca dijalankan berurutan secara konservatif. Ini menghindari
-        # permintaan paralel tepat setelah token baru diterbitkan, yang pada
-        # sebagian project Supabase dapat bertepatan dengan PGRST303.
-        # Hanya error JWT-issued-at-future yang mendapat satu retry terbatas;
-        # validasi login tetap wajib berhasil sebelum sesi diterima.
         _emit_login_progress(progress_callback, "MEMUAT PROFIL...")
 
         def _is_jwt_issued_at_future(exc: BaseException) -> bool:
@@ -237,8 +220,6 @@ def _verifikasi_login_supabase(
                             progress_callback,
                             "MENYESUAIKAN KONEKSI SERVER...",
                         )
-                        # Retry terbatas untuk error timestamp yang sporadis.
-                        # Tidak mengubah token maupun melemahkan validasi JWT.
                         if cancel_event is not None:
                             if cancel_event.wait(1.0):
                                 raise InterruptedError(
@@ -291,9 +272,11 @@ def _verifikasi_login_supabase(
         if status_user != "AKTIF":
             return False, None, None
 
-        kode_cabang = str(
-            profile.get("kode_cabang") or "PUSAT"
-        ).strip().upper()
+        kode_cabang = str(profile.get("kode_cabang") or "").strip().upper()
+        if not kode_cabang:
+            raise RuntimeError(
+                "Akun Supabase belum memiliki kode_cabang. Lengkapi penetapan cabang user."
+            )
 
         role_db = str(
             profile.get("role") or "ADMIN"
@@ -310,9 +293,6 @@ def _verifikasi_login_supabase(
             profile.get("auth_email") or email
         ).strip()
 
-        # Daftar cabang yang sudah dimuat bersamaan dengan profil juga dipakai
-        # untuk menemukan cabang utama dan menyiapkan branch scope; tidak perlu
-        # melakukan request data_cabang kedua pada alur login.
         server_branch_rows = [
             row for row in (cabang_response.data or [])
             if isinstance(row, dict)
@@ -325,8 +305,6 @@ def _verifikasi_login_supabase(
             None,
         )
         if cabang is None:
-            # Setara dengan query .single() sebelumnya: login online tidak
-            # boleh diteruskan bila cabang utama user tidak ada di server.
             raise RuntimeError(
                 f"Cabang utama '{kode_cabang}' tidak ditemukan di data_cabang."
             )
@@ -383,17 +361,12 @@ def _verifikasi_login_supabase(
                     flush=True,
                 )
 
-            # Dalam proses pemulihan background, pertahankan session aplikasi
-            # dan token yang baru diterbitkan. Worker berikutnya dapat mencoba
-            # lagi setelah jaringan pulih; jangan sign_out/reset pada timeout.
             if authenticated and preserve_session_on_network_failure:
                 raise
         else:
             print(f"WARNING: Login Supabase gagal: {exc}", flush=True)
         return False, None, None
     finally:
-        # Kegagalan definitif dibersihkan; timeout atau pembatalan worker
-        # bukan alasan untuk logout dari aplikasi.
         cancelled = cancel_event is not None and cancel_event.is_set()
         transient_recovery_failure = (
             preserve_session_on_network_failure
@@ -426,13 +399,7 @@ def _verifikasi_login_developer(
     ):
         return None
 
-    # Bersihkan state aplikasi secara lokal saja. Jangan memanggil sign_out()
-    # karena DEV_SUPER harus bisa berjalan tanpa request Supabase apa pun.
     reset_current_session()
-
-    # Pastikan sesi developer selalu diarahkan ke DB sandbox, bukan DB online.
-    # Inisialisasi schema lokal sebelum memuat branch scope agar login pertama
-    # (saat file database sandbox belum ada) tetap bersih tanpa query yang gagal.
     from database_manager import init_db
 
     CURRENT_SESSION["db_name"] = init_db(
@@ -541,50 +508,20 @@ def _ambil_cabang_diizinkan(
     home_kode_cabang: str,
     is_developer: bool = False,
 ):
-    """Ambil scope cabang dari cache SQLite dengan policy yang sama seperti online.
-
-    Fallback offline tidak boleh memperlebar hak akses. SUPER dan user home SBY
-    memperoleh seluruh cabang bisnis; user cabang lain hanya memperoleh home +
-    baris yang memang ada di user_cabang_access.
-    """
-    home = str(home_kode_cabang or "PUSAT").strip().upper() or "PUSAT"
+    home = str(home_kode_cabang or "").strip().upper()
     role_bersih = str(role or CURRENT_SESSION.get("role") or "ADMIN").strip().upper()
-    user_id_bersih = str(id_user or "").strip()
-    otomatis_full = (
-        bool(is_developer)
-        or role_bersih in CENTRAL_BRANCH_ROLES
-        or home in CENTRAL_FULL_ACCESS_HOME_BRANCHES
-        or home == "PUSAT"
-    )
 
     with sqlite3.connect(database_path, timeout=20.0) as conn:
-        if otomatis_full:
-            rows = conn.execute(
-                """
-                SELECT kode_cabang, nama_cabang, resi_prefix, aturan_prefix
-                FROM data_cabang
-                WHERE UPPER(kode_cabang) <> 'DEV_SYS'
-                ORDER BY CASE WHEN UPPER(kode_cabang) = ? THEN 0 ELSE 1 END,
-                         nama_cabang COLLATE NOCASE, kode_cabang
-                """,
-                (home,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT DISTINCT
-                    c.kode_cabang, c.nama_cabang, c.resi_prefix, c.aturan_prefix
-                FROM data_cabang AS c
-                LEFT JOIN user_cabang_access AS a
-                    ON a.kode_cabang = c.kode_cabang
-                   AND a.id_user = ?
-                WHERE UPPER(c.kode_cabang) <> 'DEV_SYS'
-                  AND (UPPER(c.kode_cabang) = ? OR a.id_user IS NOT NULL)
-                ORDER BY CASE WHEN UPPER(c.kode_cabang) = ? THEN 0 ELSE 1 END,
-                         c.nama_cabang COLLATE NOCASE, c.kode_cabang
-                """,
-                (user_id_bersih, home, home),
-            ).fetchall()
+        rows = conn.execute(
+            """
+            SELECT kode_cabang, nama_cabang, resi_prefix, aturan_prefix
+            FROM data_cabang
+            WHERE UPPER(kode_cabang) <> 'DEV_SYS'
+            ORDER BY CASE WHEN UPPER(kode_cabang) = ? THEN 0 ELSE 1 END,
+                     nama_cabang COLLATE NOCASE, kode_cabang
+            """,
+            (home,),
+        ).fetchall()
 
     hasil = []
     for kode, nama, prefix, aturan in rows:
@@ -599,13 +536,12 @@ def _ambil_cabang_diizinkan(
             "aturan_prefix": _parse_prefix_rules(aturan, prefix_bersih),
             "access_mode": _mode_akses_cabang(
                 kode_bersih,
-                home_kode_cabang=home_kode_cabang,
-                role=role,
+                home_kode_cabang=home,
+                role=role_bersih,
                 is_developer=is_developer,
             ),
         })
     return hasil
-
 
 def _ambil_cabang_diizinkan_supabase(
     *,
@@ -613,20 +549,10 @@ def _ambil_cabang_diizinkan_supabase(
     role: str,
     branch_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Ambil branch scope online dari Supabase, lalu normalisasi ke format UI."""
+    """Muat seluruh cabang operasional dari Supabase untuk dropdown."""
     user_id = str(CURRENT_SESSION.get("id_user") or "").strip()
     if not user_id or not str(CURRENT_SESSION.get("auth_email") or "").strip():
-        return []
-
-    # Untuk role SUPER dan home pusat/SBY, kebijakan di bawah memberi akses
-    # ke seluruh cabang bisnis tanpa membaca user_cabang_access. Hindari request
-    # yang hasilnya memang tidak dipakai; aturan akses tetap identik.
-    role_super = role in CENTRAL_BRANCH_ROLES
-    all_branches_allowed = (
-        role_super
-        or home == "PUSAT"
-        or home in CENTRAL_FULL_ACCESS_HOME_BRANCHES
-    )
+        raise RuntimeError("Identitas sesi online belum lengkap untuk memuat daftar cabang.")
 
     if branch_rows is None:
         with _performance_phase("BranchScope.supabase_data_cabang_query"):
@@ -640,41 +566,12 @@ def _ambil_cabang_diizinkan_supabase(
             )
         branch_rows = branch_response.data or []
     else:
-        # Salinan defensif: jangan mengubah daftar yang diterima dari caller.
         branch_rows = [row for row in branch_rows if isinstance(row, dict)]
 
-    allowed_codes = set()
-    if not all_branches_allowed:
-        with _performance_phase("BranchScope.supabase_user_access_query"):
-            access_response = (
-                supabase
-                .table("user_cabang_access")
-                .select("kode_cabang")
-                .eq("id_user", user_id)
-                .execute()
-            )
-        allowed_codes = {
-            str(row.get("kode_cabang") or "").strip().upper()
-            for row in (access_response.data or [])
-            if str(row.get("kode_cabang") or "").strip()
-        }
-
-    # SUPER tetap full access walaupun tabel access sedang kosong.
     hasil = []
     for row in branch_rows:
         kode = str(row.get("kode_cabang") or "").strip().upper()
-        if not kode:
-            continue
-        if all_branches_allowed:
-            # SUPER, akun pusat/fallback, dan user home SBY boleh membuka
-            # seluruh cabang bisnis (SBY + JKT) tanpa harus bergantung
-            # pada baris user_cabang_access satu per satu.
-            boleh = True
-        else:
-            # User cabang non-pusat hanya mendapat home + cabang yang
-            # memang diberikan melalui user_cabang_access.
-            boleh = kode in allowed_codes or kode == home
-        if not boleh:
+        if not kode or kode == "DEV_SYS":
             continue
         prefix = str(row.get("resi_prefix") or "INV").strip().upper() or "INV"
         hasil.append({
@@ -689,25 +586,36 @@ def _ambil_cabang_diizinkan_supabase(
                 is_developer=False,
             ),
         })
-    hasil.sort(key=lambda item: (0 if item["kode_cabang"] == home else 1, item["nama_cabang"].lower(), item["kode_cabang"]))
+    hasil.sort(
+        key=lambda item: (
+            0 if item["kode_cabang"] == home else 1,
+            item["nama_cabang"].lower(),
+            item["kode_cabang"],
+        )
+    )
     return hasil
-
 
 def refresh_akses_cabang_session(
     *,
     supabase_branch_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Segarkan branch scope; Supabase menjadi sumber utama untuk akun online."""
+    """Segarkan daftar cabang dari Supabase; cache lokal hanya untuk offline."""
     database_path = str(CURRENT_SESSION.get("db_name") or db_aktif)
     home = str(
         CURRENT_SESSION.get("home_kode_cabang")
         or CURRENT_SESSION.get("kode_cabang")
-        or "PUSAT"
+        or ""
     ).strip().upper()
     role = str(CURRENT_SESSION.get("role") or "ADMIN").strip().upper()
     is_developer = bool(CURRENT_SESSION.get("is_developer"))
 
+    if not is_developer and not home:
+        raise RuntimeError(
+            "Akun belum memiliki cabang utama. Periksa kode_cabang user pada Supabase."
+        )
+
     branches = []
+    online_source_succeeded = False
     if not is_developer and str(CURRENT_SESSION.get("auth_email") or "").strip():
         try:
             with _performance_phase("BranchScope.supabase_total"):
@@ -716,9 +624,19 @@ def refresh_akses_cabang_session(
                     role=role,
                     branch_rows=supabase_branch_rows,
                 )
+            online_source_succeeded = True
         except Exception as exc:
-            # Offline-first: cache lokal tetap dipakai saat Supabase sementara tidak tersedia.
-            print(f"INFO: Branch scope Supabase tidak tersedia, memakai cache lokal: {exc}")
+            # Cache lokal hanya dipakai untuk kegagalan jaringan. Error skema,
+            # izin Supabase, atau identitas sesi harus terlihat dan tidak boleh
+            # diam-diam diganti dengan katalog lokal yang mungkin sudah usang.
+            if not _is_network_error(exc):
+                raise RuntimeError(
+                    f"Gagal memuat daftar cabang dari Supabase: {exc}"
+                ) from exc
+            print(f"INFO: Jaringan Supabase tidak tersedia, mencoba cache lokal: {exc}")
+
+    if online_source_succeeded and not branches:
+        raise RuntimeError("Tabel data_cabang Supabase tidak memiliki cabang operasional.")
 
     if not branches:
         try:
@@ -735,34 +653,37 @@ def refresh_akses_cabang_session(
             branches = []
 
     if not branches:
-        branches = [{
-            "kode_cabang": str(CURRENT_SESSION.get("kode_cabang") or home),
-            "nama_cabang": str(CURRENT_SESSION.get("nama_cabang") or home),
-            "resi_prefix": str(CURRENT_SESSION.get("resi_prefix") or "INV"),
-            "aturan_prefix": dict(CURRENT_SESSION.get("aturan_prefix") or {}),
-            "access_mode": _mode_akses_cabang(
-                CURRENT_SESSION.get("kode_cabang") or home,
-                home_kode_cabang=home,
-                role=role,
-                is_developer=is_developer,
-            ),
-        }]
+        if is_developer:
+            raise RuntimeError("Daftar cabang operasional di database sandbox belum tersedia.")
+        raise RuntimeError(
+            "Daftar cabang tidak dapat dimuat dari Supabase maupun cache lokal. "
+            "Pastikan tabel data_cabang memiliki cabang aktif."
+        )
 
     CURRENT_SESSION["allowed_branches"] = branches
     allowed_codes = {item["kode_cabang"] for item in branches}
-    current = str(CURRENT_SESSION.get("kode_cabang") or home).strip().upper()
-    if current not in allowed_codes:
-        current = home if home in allowed_codes else branches[0]["kode_cabang"]
-        aktifkan_cabang_session(current, refresh_access=False)
+    current = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()
+
+    if is_developer and current == "DEV_SYS":
+        target = branches[0]["kode_cabang"]
+    else:
+        target = current if current in allowed_codes else home
+        if not target or target not in allowed_codes:
+            raise RuntimeError(
+                f"Cabang utama akun {home or '(kosong)'} tidak ditemukan pada tabel data_cabang."
+            )
+
+    if target != current:
+        if not aktifkan_cabang_session(target, refresh_access=False):
+            raise RuntimeError(f"Cabang {target} gagal diaktifkan pada sesi pengguna.")
     else:
         CURRENT_SESSION["active_access_mode"] = _mode_akses_cabang(
-            current,
+            target,
             home_kode_cabang=home,
             role=role,
             is_developer=is_developer,
         )
     return branches
-
 
 def aktifkan_cabang_session(kode_cabang: Any, *, refresh_access: bool = True) -> bool:
     """Ganti cabang operasional aktif setelah memvalidasi branch scope user."""
@@ -795,8 +716,10 @@ def _terapkan_session_user(username: str, row) -> str:
         nama_cabang, resi_prefix, aturan_prefix, _status_user,
     ) = row
     resolved_prefix = str(resi_prefix or "INV").strip().upper() or "INV"
-    kode_home = str(kode_cabang or "PUSAT").strip().upper()
-    nama_home = str(nama_cabang or "KANTOR PUSAT").strip()
+    kode_home = str(kode_cabang or "").strip().upper()
+    if not kode_home:
+        raise RuntimeError("Akun lokal belum memiliki kode_cabang yang valid.")
+    nama_home = str(nama_cabang or kode_home).strip()
     db_role_bersih = str(db_role or "ADMIN").strip().upper()
     role_app = ROLE_SUPER_APP if db_role_bersih in {"SUPER", "SUPER_ADMIN"} else ROLE_ADMIN_APP
 
@@ -859,8 +782,10 @@ def _verifikasi_login_offline_cache(
                 "access_mode": str(item.get("access_mode") or BRANCH_ACCESS_FULL).strip().upper(),
             })
 
-        home = str(cached_profile.get("home_kode_cabang") or cached_profile.get("kode_cabang") or "PUSAT").strip().upper()
+        home = str(cached_profile.get("home_kode_cabang") or cached_profile.get("kode_cabang") or "").strip().upper()
         current = str(cached_profile.get("kode_cabang") or home).strip().upper()
+        if not home or not current:
+            return None
         if not normalized_branches:
             normalized_branches = [{
                 "kode_cabang": current,
@@ -897,6 +822,7 @@ def _verifikasi_login_offline_cache(
             "is_offline_session": True,
             "db_name": db_aktif,
         })
+        refresh_akses_cabang_session()
         return True, CURRENT_SESSION["role"], CURRENT_SESSION["nama_lengkap"]
 
     # Backward-compatible fallback: cache profil lama yang tersimpan di SQLite.
@@ -931,6 +857,8 @@ def _verifikasi_login_offline_cache(
          resi_prefix, aturan_prefix, status_user) = row
         if str(status_user or "AKTIF").strip().upper() != "AKTIF":
             return None
+        if not str(kode_cabang or "").strip():
+            return None
         username = str(ident).strip().upper()
         role = ROLE_SUPER_APP if str(db_role or "ADMIN").strip().upper() in {"SUPER", "SUPER_ADMIN"} else ROLE_ADMIN_APP
         CURRENT_SESSION.update({
@@ -939,10 +867,10 @@ def _verifikasi_login_offline_cache(
             "nama_lengkap": str(nama_lengkap or username).strip(),
             "auth_email": "",
             "role": role,
-            "kode_cabang": str(kode_cabang or "PUSAT").strip().upper(),
-            "nama_cabang": str(nama_cabang or kode_cabang or "PUSAT").strip(),
-            "home_kode_cabang": str(kode_cabang or "PUSAT").strip().upper(),
-            "home_nama_cabang": str(nama_cabang or kode_cabang or "PUSAT").strip(),
+            "kode_cabang": str(kode_cabang or "").strip().upper(),
+            "nama_cabang": str(nama_cabang or kode_cabang or "").strip(),
+            "home_kode_cabang": str(kode_cabang or "").strip().upper(),
+            "home_nama_cabang": str(nama_cabang or kode_cabang or "").strip(),
             "resi_prefix": str(resi_prefix or "INV").strip().upper() or "INV",
             "aturan_prefix": _parse_prefix_rules(aturan_prefix, resi_prefix),
             "is_developer": False,

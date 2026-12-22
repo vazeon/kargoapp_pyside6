@@ -49,6 +49,7 @@ from services.export.manager import ExportManager
 from services.export.worker import ExportWorker
 from services.export.exporters.manifest import ManifestExporter
 from utils.number_preview_worker import NumberPreviewWorker
+from utils.tooltip_helper import format_tooltip_text
 from utils.input_style_helper import (
     atur_tinggi_input,
     paksa_kapital_lineedit,
@@ -79,6 +80,9 @@ from utils.table_helper import (
 )
 from utils.smooth_scroll_helper import pasang_scroll_halus
 from utils.date_ind_format import format_tanggal_ke_ui
+
+
+logger = logging.getLogger(__name__)
 
 
 def _get_manifest_delegate_colors(
@@ -170,7 +174,7 @@ class ManifestTableModel(QAbstractTableModel):
             return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 
         if role == Qt.ItemDataRole.ToolTipRole and column == MANIFEST_KOL_KET:
-            return "Klik dua kali untuk mengisi atau mengubah keterangan resi."
+            return format_tooltip_text("Klik dua kali untuk mengisi atau mengubah keterangan resi.")
 
         if role == Qt.ItemDataRole.DisplayRole:
             value = row.values[column]
@@ -657,7 +661,10 @@ class TabManifest(QWidget):
 
     @staticmethod
     def _kode_cabang_aktif():
-        return CURRENT_SESSION.get("kode_cabang", "PUSAT")
+        kode_cabang = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()
+        if not kode_cabang:
+            raise RuntimeError("Kode cabang belum tersedia pada sesi aktif.")
+        return kode_cabang
 
     def init_ui(self):
         layout_utama = QHBoxLayout(self)
@@ -828,12 +835,24 @@ class TabManifest(QWidget):
         self.lbl_input_note = self._buat_label_input_manifest("Note:")
 
         self.cb_filter_wilayah = QComboBox()
-        self.cb_filter_wilayah.addItems(
-            DATA_CLIENT.get(
-                "provinsi_tujuan",
-                ["PROVINSI A", "PROVINSI B", "PROVINSI C"],
+        wilayah_raw = DATA_CLIENT.get("provinsi_tujuan")
+        if not isinstance(wilayah_raw, (list, tuple)) or not wilayah_raw:
+            raise RuntimeError(
+                "Konfigurasi provinsi_tujuan belum tersedia atau tidak valid."
             )
-        )
+        daftar_wilayah = []
+        wilayah_terlihat = set()
+        for wilayah in wilayah_raw:
+            if not isinstance(wilayah, str):
+                raise ValueError("Setiap provinsi_tujuan harus berupa teks.")
+            nama_wilayah = " ".join(wilayah.strip().upper().split())
+            if not nama_wilayah or nama_wilayah in wilayah_terlihat:
+                raise ValueError(
+                    f"Nama wilayah kosong atau duplikat: {wilayah!r}."
+                )
+            daftar_wilayah.append(nama_wilayah)
+            wilayah_terlihat.add(nama_wilayah)
+        self.cb_filter_wilayah.addItems(daftar_wilayah)
         self._konfigurasi_widget_expanding(self.cb_filter_wilayah, 100)
         self.cb_filter_wilayah.currentTextChanged.connect(self.on_wilayah_changed)
 
@@ -1157,12 +1176,12 @@ class TabManifest(QWidget):
 
         try:
             daftar = db_service.ambil_daftar_jenis_truk() or []
-        except Exception as exc:
-            print(f"[Manifest] Gagal memuat pilihan jenis truk: {exc}")
+        except Exception:
+            logger.exception("Gagal memuat pilihan jenis truk; memakai daftar bawaan layanan.")
             daftar = list(getattr(db_service, "JENIS_TRUK_DEFAULT", ()))
 
         daftar = [str(jenis).strip() for jenis in daftar if str(jenis or "").strip()]
-        combo.blockSignals(True)
+        signals_were_blocked = combo.blockSignals(True)
         try:
             combo.clear()
             combo.addItem("- Pilih jenis -")
@@ -1187,7 +1206,7 @@ class TabManifest(QWidget):
                 combo.setCurrentIndex(0)
                 self.txt_jenis_truk_lain.clear()
         finally:
-            combo.blockSignals(False)
+            combo.blockSignals(signals_were_blocked)
 
         self.on_jenis_truk_manifest_changed(combo.currentIndex())
 
@@ -1231,11 +1250,15 @@ class TabManifest(QWidget):
             self.model_autocomplete_sopir.setStringList(sopirs)
 
             self.txt_no_pol.setCompleter(None)
-        except Exception as e:
+        except Exception:
+            logger.exception("Gagal memuat autocomplete truk dan sopir.")
+            self._pastikan_completer_sopir()
+            self.model_autocomplete_sopir.setStringList([])
             QMessageBox.warning(
                 self,
                 "Warning Database",
-                f"Gagal memuat autocomplete truk: {e}",
+                "Gagal memuat autocomplete truk dan sopir. "
+                "Data tetap dapat diisi secara manual.",
             )
         finally:
             self.setup_autocomplete_kapal()
@@ -1289,11 +1312,17 @@ class TabManifest(QWidget):
             self.model_autocomplete_kapal.setStringList(
                 sorted(item["nama"] for item in master_by_key.values())
             )
-        except Exception as exc:
+        except Exception:
+            self._kapal_master_by_key = {}
+            model = getattr(self, "model_autocomplete_kapal", None)
+            if model is not None:
+                model.setStringList([])
+            logger.exception("Gagal memuat autocomplete kapal.")
             QMessageBox.warning(
                 self,
                 "Warning Database",
-                f"Gagal memuat autocomplete kapal: {exc}",
+                "Gagal memuat autocomplete kapal. "
+                "Nama kapal dapat diisi manual, tetapi master kapal belum dapat diverifikasi.",
             )
 
     def _cari_master_kapal(self, nama):
@@ -1323,22 +1352,11 @@ class TabManifest(QWidget):
                     index_tujuan
                 )
 
-        detail_tooltip = []
-        if tujuan:
-            detail_tooltip.append(f"Tujuan: {tujuan}")
-        if data.get("keterangan"):
-            detail_tooltip.append(
-                f"Keterangan: {data['keterangan']}"
-            )
-        self.txt_nama_kapal.setToolTip(
-            "\n".join(detail_tooltip)
-        )
 
     def autofill_kapal_dari_input(self):
         """Menangkap nama yang diketik manual tetapi sebenarnya sudah terdaftar."""
         nama = self.txt_nama_kapal.text().strip()
         if not nama:
-            self.txt_nama_kapal.setToolTip("")
             return
 
         data = self._cari_master_kapal(nama)
@@ -1359,8 +1377,8 @@ class TabManifest(QWidget):
             if callable(refresh):
                 try:
                     refresh()
-                except RuntimeError:
-                    pass
+                except Exception:
+                    logger.exception("Gagal menyegarkan Subtab Kapal setelah perubahan master.")
             break
 
     def pastikan_kapal_terdaftar(self, nama_kapal):
@@ -1406,7 +1424,12 @@ class TabManifest(QWidget):
         return True, nama_resmi
 
     def on_sopir_selected(self, sopir):
-        row = db_service.ambil_detail_truk_by_sopir(sopir)
+        try:
+            row = db_service.ambil_detail_truk_by_sopir(sopir)
+        except Exception:
+            logger.exception("Gagal mengambil detail truk berdasarkan sopir.")
+            return
+
         if row:
             no_polisi = row[0] if len(row) > 0 else ""
             jenis_truk = row[1] if len(row) > 1 else ""
@@ -1418,7 +1441,7 @@ class TabManifest(QWidget):
             if jenis_truk:
                 self.set_jenis_truk_manifest(jenis_truk)
 
-            if ket_truk and str(ket_truk).strip() not in ('', '-'):
+            if ket_truk and str(ket_truk).strip() not in ("", "-"):
                 self.txt_keterangan.setText(str(ket_truk))
 
     @staticmethod
@@ -1453,7 +1476,6 @@ class TabManifest(QWidget):
 
         if self.is_edit_mode:
             self.txt_no_manifest.setText(self.edit_manifest_id)
-            self.txt_no_manifest.setToolTip("Nomor Manifest yang sedang diedit.")
             return
 
         # Preview adalah pembacaan read-only. Nomor final tetap dialokasikan
@@ -1482,24 +1504,16 @@ class TabManifest(QWidget):
         if not nomor:
             return
         self.txt_no_manifest.setText(nomor)
-        self.txt_no_manifest.setToolTip(
-            "Nomor perkiraan dari counter penomoran. "
-            "Nomor final dikonfirmasi server saat Simpan."
-        )
 
     def _gagal_preview_no_manifest(self, generation, pesan):
         if generation != self._preview_no_manifest_generation or self.is_edit_mode:
             return
         self.txt_no_manifest.setText("—")
-        self.txt_no_manifest.setToolTip(
-            "Preview nomor Manifest belum tersedia. "
-            f"Nomor final tetap diminta saat Simpan. Detail: {pesan}"
-        )
 
     def refresh_tahun_filter(self):
         pilihan_sebelumnya = self.cb_tahun_filter.currentText().strip()
         tahun_sekarang = str(QDate.currentDate().year())
-        self.cb_tahun_filter.blockSignals(True)
+        signals_were_blocked = self.cb_tahun_filter.blockSignals(True)
 
         try:
             rows = db_service.ambil_daftar_tahun_manifest(
@@ -1527,14 +1541,14 @@ class TabManifest(QWidget):
                 index_target if index_target >= 0 else 0
             )
 
-        except Exception as exc:
-            print(f"[Manifest] Gagal memuat daftar tahun: {exc}")
+        except Exception:
+            logger.exception("Gagal memuat daftar tahun Manifest.")
             self.cb_tahun_filter.clear()
-            self.cb_tahun_filter.addItems(["Semua", tahun_sekarang])
-            self.cb_tahun_filter.setCurrentIndex(1)
+            self.cb_tahun_filter.addItem("Semua")
+            self.cb_tahun_filter.setCurrentIndex(0)
 
         finally:
-            self.cb_tahun_filter.blockSignals(False)
+            self.cb_tahun_filter.blockSignals(signals_were_blocked)
 
     def _format_cell_resi_manifest(self, data, column):
         value = str(data) if data is not None else ""
@@ -1597,7 +1611,8 @@ class TabManifest(QWidget):
                 for index in range(tabel.columnCount())
             }
 
-        tabel.blockSignals(True)
+        signals_were_blocked = tabel.blockSignals(True)
+        updates_were_enabled = tabel.updatesEnabled()
         tabel.setUpdatesEnabled(False)
 
         try:
@@ -1620,8 +1635,8 @@ class TabManifest(QWidget):
                 f"Gagal memuat data resi manifest:\n{exc}",
             )
         finally:
-            tabel.blockSignals(False)
-            tabel.setUpdatesEnabled(True)
+            tabel.blockSignals(signals_were_blocked)
+            tabel.setUpdatesEnabled(updates_were_enabled)
             tabel.viewport().update()
             self._sedang_memuat_tabel = False
 
@@ -1702,6 +1717,7 @@ class TabManifest(QWidget):
 
     @db_service.profile_performance("Manifest.load_history", threshold=0.05)
     def load_histori(self):
+        updates_were_enabled = self.list_histori.updatesEnabled()
         self.list_histori.setUpdatesEnabled(False)
         self.list_histori.clear()
         is_dark = self._tema_gelap_aktif()
@@ -1748,7 +1764,7 @@ class TabManifest(QWidget):
                 f"Gagal memuat histori manifest:\n{exc}",
             )
         finally:
-            self.list_histori.setUpdatesEnabled(True)
+            self.list_histori.setUpdatesEnabled(updates_were_enabled)
             self.list_histori.viewport().update()
 
     def ekspor_manifest_excel(self):
@@ -2029,9 +2045,16 @@ class TabManifest(QWidget):
         self.txt_note_manifest.clear()
 
     def _tanggal_manifest_aktif(self):
-        if self.is_edit_mode and self._tanggal_edit_manifest:
-            return self._tanggal_edit_manifest
-        return QDate.currentDate().toString("yyyy-MM-dd")
+        if not self.is_edit_mode:
+            return QDate.currentDate().toString("yyyy-MM-dd")
+
+        tanggal = QDate.fromString(self._tanggal_edit_manifest, "yyyy-MM-dd")
+        if not tanggal.isValid():
+            raise ValueError(
+                "Tanggal Manifest yang sedang diedit tidak valid. "
+                "Muat ulang histori sebelum menyimpan perubahan."
+            )
+        return tanggal.toString("yyyy-MM-dd")
 
     def _siapkan_proses_manifest(self):
         # ID lama wajib ada saat edit. Untuk Manifest baru, nomor final belum
@@ -2082,7 +2105,6 @@ class TabManifest(QWidget):
             if self._timer_preview_no_manifest.isActive():
                 self._timer_preview_no_manifest.stop()
             self.txt_no_manifest.setText(str(hasil).strip().upper())
-            self.txt_no_manifest.setToolTip("Nomor Manifest resmi yang berhasil disimpan.")
         return True
 
     def _selesaikan_proses_manifest(self):
@@ -2127,9 +2149,9 @@ class TabManifest(QWidget):
             str(tanggal_manifest or "").strip(),
             "yyyy-MM-dd",
         )
-        if tanggal.isValid():
-            return tanggal.toString("dd/MM/yyyy")
-        return QDate.currentDate().toString("dd/MM/yyyy")
+        if not tanggal.isValid():
+            raise ValueError("Tanggal Manifest tidak valid; proses cetak dibatalkan.")
+        return tanggal.toString("dd/MM/yyyy")
 
     @staticmethod
     def _data_dari_item_histori(item):
@@ -2619,16 +2641,34 @@ class TabManifest(QWidget):
             QMessageBox.warning(self, "Peringatan", "Nomor manifest tidak valid.")
             return
 
+        tanggal = str(tanggal_manifest or "").strip()
+        if not QDate.fromString(tanggal, "yyyy-MM-dd").isValid():
+            QMessageBox.warning(
+                self,
+                "Edit Manifest",
+                "Tanggal Manifest tidak valid. Data edit tidak dibuka agar tanggal tidak berubah.",
+            )
+            return
+
+        try:
+            nama_kapal, note_manifest = self._muat_metadata_edit_manifest(
+                m_id,
+                nama_kapal,
+                note_manifest,
+            )
+        except Exception as exc:
+            logger.exception("Gagal memuat metadata Manifest %s untuk diedit.", m_id)
+            QMessageBox.critical(
+                self,
+                "Edit Manifest",
+                f"Metadata Manifest tidak dapat dimuat:\n{exc}",
+            )
+            return
+
         self.is_edit_mode = True
         self.edit_manifest_id = m_id
-        self._tanggal_edit_manifest = str(tanggal_manifest or "").strip()
+        self._tanggal_edit_manifest = tanggal
         self._kosongkan_input_manifest()
-
-        nama_kapal, note_manifest = self._muat_metadata_edit_manifest(
-            m_id,
-            nama_kapal,
-            note_manifest,
-        )
         self.txt_nama_kapal.setText(nama_kapal)
         self.txt_note_manifest.setText(note_manifest)
         self._isi_detail_truk_edit(truk_str, note_manifest)

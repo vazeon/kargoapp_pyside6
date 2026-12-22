@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDateEdit,
-    QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -42,6 +41,7 @@ from services.export.manager import ExportManager
 from services.export.worker import ExportWorker
 from services.export.exporters.manifest_penagihan import export_manifest_penagihan
 from utils.date_ind_format import format_tanggal_ke_ui
+from utils.tooltip_helper import set_tooltip
 from utils.number_formatters import format_ke_rupiah
 from utils.typography import (
     APPLICATION_NAME,
@@ -375,7 +375,10 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
 
     @staticmethod
     def _kode_cabang_aktif() -> str:
-        return str(CURRENT_SESSION.get("kode_cabang") or "PUSAT").strip().upper()
+        kode_cabang = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()
+        if not kode_cabang:
+            raise RuntimeError("Kode cabang aktif tidak tersedia pada sesi pengguna.")
+        return kode_cabang
 
     def _bangun_ui(self):
         layout = QVBoxLayout(self)
@@ -391,7 +394,7 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
         tahun_sekarang = datetime.now().year
         self.btn_tahun = QPushButton(str(tahun_sekarang), self)
         self.btn_tahun.setFixedSize(90, 30)
-        self.btn_tahun.setToolTip("Pilih tahun keberangkatan")
+        set_tooltip(self.btn_tahun, "Pilih tahun keberangkatan")
         self.menu_tahun = QMenu(self)
         self.btn_tahun.setMenu(self.menu_tahun)
         self._bangun_menu_tahun()
@@ -399,7 +402,7 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
 
         self.btn_bulan = QPushButton(NAMA_BULAN[datetime.now().month - 1], self)
         self.btn_bulan.setFixedSize(115, 30)
-        self.btn_bulan.setToolTip("Pilih bulan keberangkatan")
+        set_tooltip(self.btn_bulan, "Pilih bulan keberangkatan")
         self.menu_bulan = QMenu(self)
         self.btn_bulan.setMenu(self.menu_bulan)
         self._bangun_menu_bulan()
@@ -410,7 +413,7 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
         baris_filter.addWidget(self.lbl_ringkasan, 1)
 
         self.btn_refresh = QPushButton("Perbarui")
-        self.btn_refresh.setToolTip("Muat ulang data manifest dan tagihan")
+        set_tooltip(self.btn_refresh, "Muat ulang data manifest dan tagihan")
         self.btn_refresh.clicked.connect(self.refresh_session_ui)
         baris_filter.addWidget(self.btn_refresh)
 
@@ -1175,8 +1178,9 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                 })
             self._groups[-1]["items"].append(row)
 
+        sedang_memuat_sebelumnya = self._sedang_memuat
+        sinyal_sebelumnya = self.tabel.blockSignals(True)
         self._sedang_memuat = True
-        self.tabel.blockSignals(True)
         try:
             self.tabel.clearSpans()
             self.tabel.clearContents()
@@ -1277,7 +1281,7 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                                     _DelegateZebraResi.ROLE_GROUP_BOTTOM, True
                                 )
                         if column in KOLOM_DATA_PENAGIHAN:
-                            cell.setToolTip(
+                            set_tooltip(cell,
                                 "Klik kanan pada baris ini lalu pilih Edit untuk mengubah nilai."
                             )
                         if column in (6, 7, 8):
@@ -1295,22 +1299,22 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                         if column in (9, 10):
                             cell.setData(Qt.ItemDataRole.UserRole, item_data.get("invoice_ref"))
                         if column == 9 and item_data.get("invoice_ref"):
-                            cell.setToolTip("Klik kanan untuk melihat Invoice terkait.")
+                            set_tooltip(cell, "Klik kanan untuk melihat Invoice terkait.")
                             if item_data["invoice_ref"].get("status") == "LUNAS":
                                 font = QFont(cell.font())
                                 font.setWeight(QFont.Weight(_FONT_WEIGHTS["bold"]))
                                 cell.setFont(font)
                                 cell.setForeground(QColor("#18834B"))
                         elif column == 9 and item_data.get("resi_lunas_langsung"):
-                            cell.setToolTip("Pembayaran langsung melalui Resi sudah lunas.")
+                            set_tooltip(cell, "Pembayaran langsung melalui Resi sudah lunas.")
                             font = QFont(cell.font())
                             font.setWeight(QFont.Weight(_FONT_WEIGHTS["bold"]))
                             cell.setFont(font)
                             cell.setForeground(QColor("#18834B"))
                         elif column == 10 and item_data.get("invoice_ref"):
-                            cell.setToolTip("Klik kanan untuk melihat riwayat pembayaran Invoice.")
+                            set_tooltip(cell, "Klik kanan untuk melihat riwayat pembayaran Invoice.")
                         elif column == 10 and item_data.get("pembayaran") == "TF (RESI)":
-                            cell.setToolTip(
+                            set_tooltip(cell,
                                 "Klik kanan lalu pilih Tandai Lunas setelah transfer benar-benar diterima."
                                 if not item_data.get("tanggal_pembayaran_resi")
                                 else "Pembayaran TF (RESI) sudah dicatat lunas."
@@ -1325,8 +1329,8 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                                         jumlah_resi=jumlah_resi,
                                         total_tagihan=total_tagihan)
         finally:
-            self.tabel.blockSignals(False)
-            self._sedang_memuat = False
+            self.tabel.blockSignals(sinyal_sebelumnya)
+            self._sedang_memuat = sedang_memuat_sebelumnya
 
         jumlah_manifest = len(self._groups)
         jumlah_resi_label = format(jumlah_resi, ",").replace(",", ".")
@@ -2224,7 +2228,7 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
         try:
             self._upsert_detail_penagihan(no_resi, field, nilai)
             item.setBackground(QColor("#C6E0B4"))
-            item.setToolTip("Tersimpan pada rekap penagihan.")
+            set_tooltip(item, "Tersimpan pada rekap penagihan.")
         except (sqlite3.Error, PermissionError, ValueError) as exc:
             QMessageBox.warning(
                 self,

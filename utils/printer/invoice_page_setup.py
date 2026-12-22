@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from utils.typography import APPLICATION_NAME, ORGANIZATION_NAME
+from utils.tooltip_helper import set_tooltip
 
 
 _SETTINGS_GROUP = "invoice/page_setup"
@@ -254,7 +255,7 @@ class InvoicePageSetupDialog(QDialog):
         output_form.addRow("Gridlines", self.chk_gridlines)
         self.spin_repeat_header_rows = QSpinBox()
         self.spin_repeat_header_rows.setRange(0, 20)
-        self.spin_repeat_header_rows.setToolTip(
+        set_tooltip(self.spin_repeat_header_rows,
             "Jumlah baris teratas yang diulang pada setiap halaman. Isi 0 untuk menonaktifkan."
         )
         output_form.addRow("Repeat Header Rows", self.spin_repeat_header_rows)
@@ -463,7 +464,7 @@ class InvoicePageSetupPanel(QWidget):
         output_form.addRow("Gridlines", self.chk_gridlines)
         self.spin_repeat_header_rows = QSpinBox()
         self.spin_repeat_header_rows.setRange(0, 20)
-        self.spin_repeat_header_rows.setToolTip(
+        set_tooltip(self.spin_repeat_header_rows,
             "Jumlah baris teratas yang diulang pada setiap halaman; 0 untuk nonaktif."
         )
         output_form.addRow("Repeat Header Rows", self.spin_repeat_header_rows)

@@ -1,10 +1,9 @@
 # tabs/tab_setting.py
 import json
+import logging
 import re
 import threading
-import uuid
-from datetime import datetime
-from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -24,13 +23,11 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMessageBox,
     QPushButton,
-    QSpinBox,
     QSizePolicy,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
-    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -56,6 +53,9 @@ from utils.typography import (
     get_font_weights,
     perbarui_font_master,
 )
+
+
+logger = logging.getLogger(__name__)
 
 _FONT_WEIGHTS = get_font_weights()
 
@@ -95,7 +95,7 @@ def _ambil_data_akses_user_di_latar(signals, request_id):
     try:
         payload = db_service.ambil_data_akses_cabang_user() or {}
     except Exception as exc:
-        print(f"[TabSetting] Gagal memuat akses user: {exc}")
+        logger.exception("[TabSetting] Gagal memuat akses user di thread latar.")
         payload = {"branches": [], "users": [], "_error": str(exc)}
 
     try:
@@ -115,6 +115,7 @@ class TabSettingSistem(QWidget):
         self._setting_theme_timer.timeout.connect(self.sesuaikan_tema_lokal)
         self._user_access_request_id = 0
         self._user_access_signal_refs = {}
+        self._user_access_loaded_once = False
         self.init_ui()
         self.load_current_settings()
         app = QApplication.instance()
@@ -628,14 +629,74 @@ class TabSettingSistem(QWidget):
         if request_id != self._user_access_request_id:
             return
 
-        if not isinstance(payload, dict):
-            payload = {}
-        if payload.get("_error"):
-            print(f"[TabSetting] Gagal memuat akses user: {payload['_error']}")
+        def tampilkan_status_gagal(pesan):
+            logger.error("[TabSetting] Data akses user tidak tersedia: %s", pesan)
+            # Jangan menghapus data terakhir yang berhasil dimuat hanya karena
+            # refresh berikutnya gagal. Pada pemuatan pertama, tampilkan status
+            # yang jelas agar tabel kosong tidak disangka sebagai daftar user kosong.
+            if getattr(self, "_user_access_loaded_once", False):
+                return
+            table = self.table_user_access
+            previous_signals_blocked = table.blockSignals(True)
+            previous_updates_enabled = table.updatesEnabled()
+            table.setUpdatesEnabled(False)
+            try:
+                table.clear()
+                table.setColumnCount(1)
+                table.setHorizontalHeaderLabels(["Status"])
+                table.setRowCount(1)
+                table.setItem(
+                    0, 0,
+                    QTableWidgetItem(f"Gagal memuat akses user: {pesan}"),
+                )
+                table.horizontalHeader().setSectionResizeMode(
+                    0, QHeaderView.ResizeMode.Stretch
+                )
+            finally:
+                table.setUpdatesEnabled(previous_updates_enabled)
+                table.blockSignals(previous_signals_blocked)
 
-        branches = list(payload.get("branches") or [])
-        users = list(payload.get("users") or [])
-        self._render_user_branch_access(branches, users)
+        if not isinstance(payload, dict):
+            tampilkan_status_gagal("Respons pemuatan akses user tidak valid.")
+            return
+
+        error = str(payload.get("_error") or "").strip()
+        if error:
+            tampilkan_status_gagal(error)
+            return
+
+        branches_raw = payload.get("branches")
+        users_raw = payload.get("users")
+        if not isinstance(branches_raw, (list, tuple)) or not isinstance(users_raw, (list, tuple)):
+            tampilkan_status_gagal("Format daftar cabang atau pengguna tidak valid.")
+            return
+
+        branches = [
+            item for item in branches_raw
+            if isinstance(item, dict) and str(item.get("kode_cabang") or "").strip()
+        ]
+        users = [
+            item for item in users_raw
+            if isinstance(item, dict) and str(item.get("id_user") or "").strip()
+        ]
+        if not branches:
+            tampilkan_status_gagal("Daftar cabang belum tersedia dari database.")
+            return
+
+        if len(branches) != len(branches_raw) or len(users) != len(users_raw):
+            logger.warning(
+                "[TabSetting] Mengabaikan record akses user tidak valid (cabang=%d, user=%d).",
+                len(branches_raw) - len(branches),
+                len(users_raw) - len(users),
+            )
+
+        try:
+            self._render_user_branch_access(branches, users)
+        except Exception:
+            logger.exception("[TabSetting] Gagal menampilkan matriks akses user.")
+            tampilkan_status_gagal("Data berhasil diambil, tetapi gagal ditampilkan.")
+            return
+        self._user_access_loaded_once = True
 
     def _render_user_branch_access(self, branches, users):
         """Render hasil fetch pada thread UI Qt."""
@@ -652,8 +713,9 @@ class TabSettingSistem(QWidget):
 
         table = self.table_user_access
 
-        # Optimasi Rendering Tabel
-        table.blockSignals(True)
+        # Optimasi rendering tanpa mengubah status signal/update milik pemanggil.
+        previous_signals_blocked = table.blockSignals(True)
+        previous_updates_enabled = table.updatesEnabled()
         table.setUpdatesEnabled(False)
         try:
             table.clear()
@@ -720,8 +782,8 @@ class TabSettingSistem(QWidget):
                         item.setFlags(flags & ~Qt.ItemFlag.ItemIsUserCheckable)
                     table.setItem(row_index, branch_offset, item)
         finally:
-            table.setUpdatesEnabled(True)
-            table.blockSignals(False)
+            table.setUpdatesEnabled(previous_updates_enabled)
+            table.blockSignals(previous_signals_blocked)
 
         if users and table.currentRow() < 0:
             table.selectRow(0)
@@ -1319,11 +1381,13 @@ class TabSettingSistem(QWidget):
         return conn
 
     def paksa_kapital_lineedit(self, edit_widget):
-        edit_widget.blockSignals(True)
-        pos = edit_widget.cursorPosition()
-        edit_widget.setText(edit_widget.text().upper())
-        edit_widget.setCursorPosition(pos)
-        edit_widget.blockSignals(False)
+        previous_signals_blocked = edit_widget.blockSignals(True)
+        try:
+            pos = edit_widget.cursorPosition()
+            edit_widget.setText(edit_widget.text().upper())
+            edit_widget.setCursorPosition(min(pos, len(edit_widget.text())))
+        finally:
+            edit_widget.blockSignals(previous_signals_blocked)
 
     def setup_tabel_rekening(self, table: QTableWidget):
         pasang_header_wrap(table)
@@ -1672,15 +1736,16 @@ class TabSettingSistem(QWidget):
             conn.close()
 
         table = self.table_numbering
-        table.blockSignals(True)
+        previous_signals_blocked = table.blockSignals(True)
+        previous_updates_enabled = table.updatesEnabled()
         table.setUpdatesEnabled(False)
         try:
             table.setRowCount(0)
             for row in rows:
                 self._insert_numbering_row(*row)
         finally:
-            table.setUpdatesEnabled(True)
-            table.blockSignals(False)
+            table.setUpdatesEnabled(previous_updates_enabled)
+            table.blockSignals(previous_signals_blocked)
 
         table.resizeRowsToContents()
         self.validasi_hak_akses_setting()
@@ -1818,8 +1883,8 @@ class TabSettingSistem(QWidget):
     def load_current_settings(self):
         try:
             settings = refresh_data_client()
-        except Exception as exc:
-            print(f"[TabSetting] Gagal refresh pengaturan: {exc}")
+        except Exception:
+            logger.exception("[TabSetting] Gagal refresh pengaturan dari database.")
             settings = DATA_CLIENT
 
         self.txt_nama_perusahaan.setText(settings.get("nama_perusahaan", ""))
@@ -1840,8 +1905,9 @@ class TabSettingSistem(QWidget):
         self._load_numbering_settings()
 
         def load_rekening(table, values):
+            previous_signals_blocked = table.blockSignals(True)
+            previous_updates_enabled = table.updatesEnabled()
             table.setUpdatesEnabled(False)
-            table.blockSignals(True)
             try:
                 table.setRowCount(0)
                 for value in self._as_list(values):
@@ -1857,8 +1923,8 @@ class TabSettingSistem(QWidget):
                     if bank or norek or nama:
                         self._insert_row_with_button(table, bank, norek, nama)
             finally:
-                table.blockSignals(False)
-                table.setUpdatesEnabled(True)
+                table.setUpdatesEnabled(previous_updates_enabled)
+                table.blockSignals(previous_signals_blocked)
 
         load_rekening(self.table_np, settings.get("rekening_nonpajak", []))
         load_rekening(self.table_p, settings.get("rekening_pajak", []))

@@ -76,8 +76,6 @@ class _LazyTabPage(QWidget):
         self._factory = factory
         self._content = None
         self._loading = False
-        # Scroll behavior only needs to be configured once for the widgets
-        # already created inside this lazy page.
         self._scrolling_configured = False
 
         layout = QVBoxLayout(self)
@@ -160,8 +158,6 @@ class MainWindow(QMainWindow):
     SETTINGS_APPLICATION = APPLICATION_NAME
     THEME_LIGHT = "light"
     THEME_DARK = "dark"
-    # Batas minimum menjaga toolbar/tab tetap usable saat window di-resize.
-    # Ukuran aktual akan disesuaikan dengan area kerja monitor yang tersedia.
     MIN_WINDOW_WIDTH = 1024
     MIN_WINDOW_HEIGHT = 640
 
@@ -188,8 +184,6 @@ class MainWindow(QMainWindow):
         self._close_sync_deadline = None
         self._shutdown_worker_abandoned = False
 
-        # Profiling first-visible work is opt-in and only active when requested.
-        # It helps distinguish lazy construction from each tab's first showEvent.
         self._tab_first_show_profile_enabled = (
             os.environ.get("KARGO_PERF_LOG", "").strip() == "1"
         )
@@ -201,9 +195,6 @@ class MainWindow(QMainWindow):
         self._siapkan_tema_aplikasi(app)
         self.init_ui()
 
-        # Bangun tab Invoice saat MainWindow belum ditampilkan. Dengan demikian,
-        # QWebEngineView dibuat langsung di parent/layout finalnya, bukan dibuat
-        # terpisah lalu dipindahkan (reparent) ketika tab diklik.
         try:
             with db_service.performance_timer(
                 "MainWindow.prepare_invoice_native_surface", threshold=0.01
@@ -224,8 +215,6 @@ class MainWindow(QMainWindow):
                 flush=True,
             )
 
-        # Tetapkan normal geometry sebelum dashboard pertama kali dimaksimalkan.
-        # Ini membuat ukuran saat Windows melakukan restore-on-drag konsisten.
         self._siapkan_geometri_jendela()
 
         self._ui_scaler = ResponsiveUIScaler(
@@ -249,10 +238,6 @@ class MainWindow(QMainWindow):
             on_success=self._sync_ui_bridge.completed.emit,
         )
 
-        # Warm up lazy tabs gradually while the user is idle. QWidget creation
-        # must stay on the GUI thread, so this shifts first-open work away from
-        # the first click without delaying the initial dashboard or changing
-        # the existing lazy-tab architecture.
         self._siapkan_pemanasan_tab_tunda()
 
     def _muat_tema_tersimpan(self):
@@ -282,9 +267,6 @@ class MainWindow(QMainWindow):
         area_width = max(1, int(area.width()))
         area_height = max(1, int(area.height()))
 
-        # Jangan biarkan layout utama terjepit sampai kontrol/header bertumpuk.
-        # Pada monitor kecil, batas minimum mengikuti area kerja agar window
-        # tetap dapat ditampilkan penuh.
         self.setMinimumSize(
             min(self.MIN_WINDOW_WIDTH, area_width),
             min(self.MIN_WINDOW_HEIGHT, area_height),
@@ -297,8 +279,6 @@ class MainWindow(QMainWindow):
         except (RuntimeError, TypeError, ValueError):
             pass
 
-        # Instalasi baru atau geometry lama yang tidak valid: buat ukuran
-        # restore yang proporsional terhadap area kerja monitor utama.
         width = min(area_width, max(960, round(area_width * 0.86)))
         height = min(area_height, max(640, round(area_height * 0.86)))
 
@@ -321,7 +301,7 @@ class MainWindow(QMainWindow):
             ThemeManager.apply_theme(app, is_dark, scale)
 
         app.setPalette(get_theme_palette(self.current_theme == self.THEME_DARK))
-        apply_tooltip_style(self.current_theme == self.THEME_DARK)
+        apply_tooltip_style()
 
     def _saat_ui_scale_berubah(self, scale):
         """Sinkronkan stylesheet/theme saat window berpindah screen/density."""
@@ -335,15 +315,10 @@ class MainWindow(QMainWindow):
 
     @db_service.profile_performance("MainWindow.init_ui", threshold=0.05)
     def init_ui(self):
-        # Subfase ini hanya mengukur, tidak mengubah urutan atau perilaku UI.
         with db_service.performance_timer("MainWindow.init_ui.shell", threshold=0.02):
             self._bangun_shell_utama()
         with db_service.performance_timer("MainWindow.init_ui.top_controls", threshold=0.02):
             self._bangun_kontrol_kanan()
-
-        # Pasang stylesheet shell sebelum halaman Resi dibuat dan dimasukkan ke
-        # QTabWidget. Mengubah stylesheet QTabWidget setelah seluruh subtree Resi
-        # terpasang dapat memicu pemrosesan ulang style pada banyak widget.
         with db_service.performance_timer(
             "MainWindow.init_ui.shell_theme_preload", threshold=0.01
         ):
@@ -403,7 +378,6 @@ class MainWindow(QMainWindow):
         self.container_top_right.setObjectName("ContainerTopRight")
 
         layout = QHBoxLayout(self.container_top_right)
-        # Controls dibuat rapat dan sedikit lebih turun agar sejajar dengan tab bar.
         layout.setContentsMargins(0, 0, 6, 6)
         layout.setSpacing(0)
 
@@ -426,10 +400,8 @@ class MainWindow(QMainWindow):
         self.btn_setting.setObjectName("AppMenuButton")
         set_tooltip(self.btn_setting, "Menu aplikasi")
         self.btn_setting.setAccessibleName("Menu aplikasi")
-        # Aturan visual dipusatkan di themes/base.py; area klik dibuat ringkas.
         self.btn_setting.setFlat(True)
         self.btn_setting.setCursor(Qt.CursorShape.PointingHandCursor)
-        # Ukuran glyph menu diatur terpusat melalui themes/base.py.
         self._bangun_menu_aplikasi()
 
         self.btn_refresh_data = self._buat_tombol_top_right(
@@ -466,8 +438,6 @@ class MainWindow(QMainWindow):
         self.menu_ekspor.setObjectName("MenuEkspor")
         self.menu_ekspor.setMinimumWidth(205)
 
-        # Urutan menu mengikuti alur modul yang ditetapkan: Resi, Buku Gudang,
-        # Manifest, Manifest Penagihan, lalu Invoice.
         self.aksi_ekspor_resi = self.menu_ekspor.addAction("Resi")
         self.aksi_ekspor_buku_gudang = self.menu_ekspor.addAction("Buku Gudang")
         self.aksi_ekspor_manifest = self.menu_ekspor.addAction("Manifest")
@@ -603,11 +573,6 @@ class MainWindow(QMainWindow):
     def _jalankan_ekspor_modul(self, halaman, nama_method, label):
         """Aktifkan modul tujuan lalu panggil dialog ekspor yang sudah tersedia."""
         try:
-            # Ekspor adalah aksi global: jangan pindahkan tab aktif hanya untuk
-            # membuka dialog. Khusus Tab Resi, perpindahan tab menjalankan
-            # showEvent() yang juga meminta preview nomor Resi secara otomatis;
-            # preview tersebut tidak diperlukan untuk proses ekspor dan dapat
-            # memunculkan efek samping yang tidak terkait dengan dialog.
             widget = self._konten_tab(halaman, muat=False)
             if widget is None:
                 widget = self._konten_tab(halaman, muat=True)
@@ -617,8 +582,6 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-            # Pengaman untuk pemanggilan ketika sinyal currentChanged belum
-            # menyelesaikan konfigurasi lazy tab (misalnya pemanggilan internal).
             if isinstance(halaman, _LazyTabPage):
                 if not halaman._scrolling_configured:
                     self._konfigurasi_scrolling_widget(widget)
@@ -748,8 +711,6 @@ class MainWindow(QMainWindow):
             aksi_gelap.setChecked(tema_gelap)
 
     def _bangun_tab_utama(self):
-        # Resi adalah tab yang dibangun langsung saat startup. Ukur terpisah
-        # dari placeholder lazy tab agar biaya konstruksi terlihat jelas.
         with db_service.performance_timer("MainWindow.construct_tab_resi", threshold=0.02):
             self.tab_resi_widget = TabResi()
         self.tabs.addTab(self.tab_resi_widget, "Data Resi")
@@ -792,8 +753,6 @@ class MainWindow(QMainWindow):
 
     def _buat_tab_invoice(self):
         from tabs.tab_invoice import TabInvoice
-        # Berikan parent LazyTab sejak konstruksi agar seluruh ancestor WebView
-        # sudah final sebelum native rendering surface disiapkan.
         return TabInvoice(self.tab_invoice)
 
     @staticmethod
@@ -807,8 +766,6 @@ class MainWindow(QMainWindow):
         return TabArmada()
 
     _TAB_PREWARM_IDLE_MS = 200
-    # Break warm-up into short GUI-thread phases so a single callback does not
-    # combine construction, theming and access setup into one long UI pause.
     _TAB_PREWARM_PHASE_GAP_MS = 15
     _TAB_PREWARM_ACTIVITY_EVENTS = frozenset({
         QEvent.Type.MouseButtonPress,
@@ -842,8 +799,6 @@ class MainWindow(QMainWindow):
             app.installEventFilter(self)
             self._tab_prewarm_filter_installed = True
 
-        # Start after the main window construction. User activity continually
-        # resets this timer, so warm-up yields to normal interaction.
         self._jadwalkan_pemanasan_tab_tunda()
 
     def _jadwalkan_pemanasan_tab_tunda(self, delay_ms=None):
@@ -879,8 +834,7 @@ class MainWindow(QMainWindow):
 
             candidate_type = type(candidate)
             module_name = getattr(candidate_type, "__module__", "")
-            # Only track tab classes that define their own showEvent; this
-            # avoids producing one PERF line for each ordinary input/control.
+
             if (
                 not module_name.startswith("tabs.")
                 or "showEvent" not in getattr(candidate_type, "__dict__", {})
@@ -945,7 +899,6 @@ class MainWindow(QMainWindow):
             self._hentikan_pemanasan_tab_tunda()
             return
 
-        # Avoid doing hidden-tab work while this window is not the active UI.
         if not self.isVisible():
             self._jadwalkan_pemanasan_tab_tunda(750)
             return
@@ -974,8 +927,6 @@ class MainWindow(QMainWindow):
                 self._hentikan_pemanasan_tab_tunda()
                 return
 
-            # Mark before construction so failures cannot create a timer loop.
-            # A failed tab remains loadable on demand when the user selects it.
             self._tab_prewarm_attempted.add(id(page))
             self._tab_prewarm_current_page = page
             self._tab_prewarm_stage = "load"
@@ -1003,8 +954,6 @@ class MainWindow(QMainWindow):
 
             elif stage == "theme":
                 widget = page.loaded_widget
-                # If the user opened this tab between phases, the regular tab
-                # activation path has already applied the current theme.
                 if widget is not None and self.tabs.currentWidget() is not page:
                     with db_service.performance_timer(
                         "UI.tab_prewarm.apply_theme", threshold=0.001
@@ -1014,8 +963,6 @@ class MainWindow(QMainWindow):
 
             elif stage == "access":
                 widget = page.loaded_widget
-                # Access is checked by normal activation when this page is
-                # already visible; do not repeat the same work here.
                 if widget is not None and self.tabs.currentWidget() is not page:
                     with db_service.performance_timer(
                         "UI.tab_prewarm.apply_access", threshold=0.001
@@ -1024,7 +971,6 @@ class MainWindow(QMainWindow):
                 completed_page = True
 
             else:
-                # Recover safely if an unexpected stage value is present.
                 completed_page = True
 
         except Exception as error:
@@ -1038,7 +984,6 @@ class MainWindow(QMainWindow):
                 flush=True,
             )
             traceback.print_exc()
-            # Do not keep retrying a failed constructor indefinitely.
             self._tab_prewarm_current_page = None
             self._tab_prewarm_stage = None
             self._tab_prewarm_work_seconds = 0.0
@@ -1074,16 +1019,12 @@ class MainWindow(QMainWindow):
                 for candidate in pages
             )
             if remaining:
-                # Pause between separate tabs; each tab's phases are split
-                # so input events can be handled between construction/theme/access.
                 self._jadwalkan_pemanasan_tab_tunda(self._TAB_PREWARM_IDLE_MS)
             else:
                 self._hentikan_pemanasan_tab_tunda()
             return
 
         self._tab_prewarm_stage = next_stage
-        # Yield the event loop between stages. If the user interacts during
-        # this gap, eventFilter extends the timer to the normal idle interval.
         self._jadwalkan_pemanasan_tab_tunda(self._TAB_PREWARM_PHASE_GAP_MS)
 
     def _hentikan_pemanasan_tab_tunda(self):
@@ -1236,9 +1177,6 @@ class MainWindow(QMainWindow):
             return
 
         if isinstance(page, _LazyTabPage) and not page._scrolling_configured:
-            # Scroll mode setup was being repeated on every visit to every
-            # lazy tab. Configure the widgets present at initial construction
-            # once; normal data refresh and tab callbacks remain unchanged.
             with db_service.performance_timer(
                 "UI.tab_activation.configure_scrolling", threshold=0.01
             ):
@@ -1255,9 +1193,6 @@ class MainWindow(QMainWindow):
         ):
             self._terapkan_mode_akses_widget(tab_aktif)
 
-        # Mulai hitung idle setelah aktivasi selesai, bukan sejak mouse press.
-        # Pemanasan berikutnya hanya berjalan jika pengguna benar-benar berhenti
-        # berinteraksi selama interval singkat ini.
         self._jadwalkan_pemanasan_tab_tunda()
 
     def _on_auto_sync_completed(self, result):
@@ -1275,8 +1210,6 @@ class MainWindow(QMainWindow):
             pushed_rows = 0
 
         if promoted_drafts or pushed_rows:
-            # Draft offline kini menjadi Resi resmi di SQLite. Segarkan histori
-            # jika Tab Resi sedang terlihat, dan invalidasi cache modul gudang.
             tab_resi = getattr(self, "tab_resi_widget", None)
             if tab_resi is not None and tab_resi.isVisible():
                 self._panggil_opsional(tab_resi, "auto_refresh_histori")
@@ -1290,14 +1223,10 @@ class MainWindow(QMainWindow):
             if callable(invalidate):
                 invalidate(refresh_active=True)
 
-            # Perbarui tab turunan yang sedang terbuka tanpa memaksa lazy tab
-            # yang belum pernah dibuka untuk dikonstruksi dari background sync.
             for nama_halaman in ("tab_manifest", "tab_manifest_penagihan"):
                 halaman = getattr(self, nama_halaman, None)
                 widget = self._konten_tab(halaman, muat=False) if halaman is not None else None
                 if widget is not None and widget.isVisible():
-                    # refresh_session_ui pada kedua tab mempertahankan draft/form
-                    # yang sedang diedit sambil memuat ulang sumber data operasional.
                     self._panggil_opsional(widget, "refresh_session_ui")
 
         relevant_keys = (
@@ -1385,7 +1314,6 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _button_write_related(widget) -> bool:
-        # Aksi sesi seperti LOGOUT harus selalu aktif, termasuk pada mode VIEW ONLY.
         if bool(widget.property("access_safe_action")):
             return False
         text = " ".join(str(widget.text() or "").upper().split())
@@ -1418,11 +1346,8 @@ class MainWindow(QMainWindow):
         ).strip().upper()
         view_only = mode == BRANCH_ACCESS_VIEW
 
-        # Cache the child list once. The old implementation traversed the
-        # complete widget tree again before applying table/button restrictions.
         children = widget.findChildren(QWidget)
 
-        # Modul yang memahami struktur editornya sendiri mendapat prioritas.
         targets = (widget, *children)
         for target in targets:
             handler = getattr(target, "set_branch_access_mode", None)
@@ -1457,38 +1382,46 @@ class MainWindow(QMainWindow):
                 continue
 
     def _sinkronkan_pemilih_cabang(self):
+        """Tampilkan seluruh cabang dari branch scope dan pilih cabang sesi/home."""
         branches = CURRENT_SESSION.get("allowed_branches") or []
-        current = str(CURRENT_SESSION.get("kode_cabang") or "PUSAT").strip().upper()
+        current = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()
+        home = str(CURRENT_SESSION.get("home_kode_cabang") or "").strip().upper()
 
         self._sedang_sinkron_cabang = True
         self.cmb_cabang_aktif.blockSignals(True)
         try:
             self.cmb_cabang_aktif.clear()
             for item in branches:
+                if not isinstance(item, dict):
+                    continue
                 kode = str(item.get("kode_cabang") or "").strip().upper()
                 if not kode:
                     continue
-                # Label combobox dibuat sederhana: hanya nama kota/cabang.
-                # Kode cabang dan status akses tetap disimpan pada data item
-                # sehingga logika session tidak berubah.
-                nama_cabang = {
-                    "SBY": "SURABAYA",
-                    "JKT": "JAKARTA",
-                }.get(kode)
-                if not nama_cabang:
-                    nama_cabang = str(item.get("nama_cabang") or kode).strip()
-                    for suffix in (" (PUSAT)", " (CABANG)", " PUSAT", " CABANG"):
-                        if nama_cabang.upper().endswith(suffix):
-                            nama_cabang = nama_cabang[:-len(suffix)].strip()
-                            break
-                self.cmb_cabang_aktif.addItem(nama_cabang, kode)
 
-            index = self.cmb_cabang_aktif.findData(current)
+                nama_cabang = str(item.get("nama_cabang") or kode).strip()
+                self.cmb_cabang_aktif.addItem(nama_cabang or kode, kode)
+
+            index = self.cmb_cabang_aktif.findData(current) if current else -1
+            if index < 0 and home:
+                index = self.cmb_cabang_aktif.findData(home)
+                if index >= 0:
+                    if not aktifkan_cabang_session(home, refresh_access=False):
+                        raise RuntimeError(
+                            f"Cabang utama akun {home} tidak dapat diaktifkan dari branch scope."
+                        )
             if index < 0 and self.cmb_cabang_aktif.count() > 0:
-                index = 0
+                raise RuntimeError(
+                    "Cabang utama akun tidak ditemukan pada daftar cabang dari Supabase. "
+                    "Periksa data_cabang dan penetapan cabang user."
+                )
             if index >= 0:
                 self.cmb_cabang_aktif.setCurrentIndex(index)
-            self.cmb_cabang_aktif.setEnabled(self.cmb_cabang_aktif.count() > 1)
+            jumlah_cabang = self.cmb_cabang_aktif.count()
+            if jumlah_cabang == 0:
+                raise RuntimeError(
+                    "Daftar cabang kosong. Login tidak menyiapkan data cabang dari Supabase."
+                )
+            self.cmb_cabang_aktif.setEnabled(jumlah_cabang > 1)
         finally:
             self.cmb_cabang_aktif.blockSignals(False)
             self._sedang_sinkron_cabang = False
@@ -1506,8 +1439,6 @@ class MainWindow(QMainWindow):
             self._sinkronkan_pemilih_cabang()
             return
 
-        # aktifkan_cabang_session sudah memvalidasi branch scope dari sumber
-        # otoritatif. Jangan mengulang query yang sama saat menyegarkan UI.
         self.update_session_ui(refresh_branch_access=False)
 
     @db_service.profile_performance("UI.update_session", threshold=0.05)
@@ -1526,12 +1457,15 @@ class MainWindow(QMainWindow):
             'nama_perusahaan',
             'PT EKSPEDISI KARGO',
         )
-        nama_cabang = CURRENT_SESSION.get('nama_cabang', 'PUSAT')
+        kode_cabang_aktif = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()
+        nama_cabang = str(
+            CURRENT_SESSION.get("nama_cabang") or kode_cabang_aktif
+        ).strip()
+        if not kode_cabang_aktif:
+            nama_cabang = "CABANG BELUM DIMUAT"
         self.setWindowTitle(
             f"{nama_perusahaan} - {nama_cabang} - PANEL ADMIN v1.0"
         )
-        # Status akses tidak ditampilkan di header. Mode FULL/VIEW ONLY
-        # tetap dipakai secara internal untuk mengunci/membuka operasi tulis.
         self.lbl_info_cabang.clear()
         set_tooltip(self.lbl_info_cabang, "")
 
@@ -1617,8 +1551,6 @@ class MainWindow(QMainWindow):
             )
             set_window_attribute.restype = ctypes.c_long
 
-            # Attribute 20 digunakan pada Windows modern. Attribute 19 adalah
-            # fallback untuk beberapa build Windows 10 yang lebih lama.
             for attribute in (20, 19):
                 result = set_window_attribute(
                     hwnd,
@@ -1629,7 +1561,6 @@ class MainWindow(QMainWindow):
                 if result == 0:  # S_OK
                     return
         except (AttributeError, OSError, TypeError, ValueError):
-            # Pengaturan title bar hanya kosmetik; jangan sampai mengganggu UI.
             return
 
     @db_service.profile_performance("UI.set_theme", threshold=0.05)
@@ -1722,13 +1653,9 @@ class MainWindow(QMainWindow):
                 scale,
             )
 
-        # ThemeManager dapat menerapkan ulang stylesheet shell. Pasang standar
-        # tooltip setelah stylesheet dan palette aplikasi selesai diperbarui.
-        apply_tooltip_style(is_dark)
+        apply_tooltip_style()
         self._sinkronkan_aksi_tema()
 
-        # Title bar adalah area native Windows, terpisah dari stylesheet Qt.
-        # Terapkan setelah window handle siap; fungsi membaca tema terbaru.
         QTimer.singleShot(0, self._terapkan_titlebar_native_windows)
 
     def buka_dasbor_pengaturan(self):
@@ -1753,9 +1680,6 @@ class MainWindow(QMainWindow):
             scale,
         )
 
-        # TabSettingSistem menangani mode read-only berdasarkan role melalui
-        # validasi hak akses internal. Tidak ada overlay/warning yang menutupi
-        # halaman Settings untuk user non-SUPER.
         try:
             self.dialog_setting.exec()
         finally:
@@ -1851,12 +1775,8 @@ class MainWindow(QMainWindow):
         try:
             from session_store import clear_last_login
 
-            # Credential auto-login dihapus segera setelah user menekan Logout.
             clear_last_login()
 
-            # Hentikan scheduling sync, tetapi JANGAN reset session atau sign-out
-            # sebelum worker yang sedang aktif benar-benar selesai. Ini mencegah
-            # worker lama memakai DB/session milik akun baru.
             auto_sync = getattr(self, "_auto_sync", None)
             if auto_sync is not None:
                 auto_sync.stop(wait=False)
@@ -1909,8 +1829,6 @@ class MainWindow(QMainWindow):
         if auto_sync is not None and auto_sync.is_running():
             return
 
-        # DEV_SUPER tidak memiliki sesi Supabase. Jalur logout developer hanya
-        # membersihkan state lokal dan tidak menjalankan worker sign-out online.
         thread = getattr(self, "_logout_signout_thread", None)
         if thread is None and not bool(getattr(self, "_logout_was_developer", False)):
             thread = threading.Thread(
@@ -1939,8 +1857,6 @@ class MainWindow(QMainWindow):
                 flush=True,
             )
 
-        # Logout online tetap menyelesaikan sign-out dahulu. Untuk DEV_SUPER,
-        # tidak ada Auth Supabase yang disentuh; hanya state lokal dibersihkan.
         try:
             from config import reset_current_session
             reset_current_session()
@@ -2002,9 +1918,6 @@ class MainWindow(QMainWindow):
             and auto_sync.is_running()
             and not self._shutdown_worker_abandoned
         ):
-            # Hentikan scheduling dan minta worker berhenti pada batas operasi.
-            # Penantian dibatasi agar request jaringan yang macet tidak menahan
-            # proses penutupan tanpa batas.
             event.ignore()
             self._hentikan_pemanasan_tab_tunda()
             auto_sync.stop(wait=False)
@@ -2053,9 +1966,6 @@ class MainWindow(QMainWindow):
             return
 
         if worker_running:
-            # Worker dibuat daemon dan sudah menerima cancellation request.
-            # Jika satu request jaringan tetap macet, jangan tahan GUI/proses;
-            # thread akan dihentikan bersama proses aplikasi setelah close.
             self._shutdown_worker_abandoned = True
             print(
                 "[SHUTDOWN] Batas tunggu tercapai; aplikasi ditutup tanpa menunggu request jaringan selesai.",
@@ -2207,9 +2117,6 @@ def jalankan_aplikasi():
             CURRENT_SESSION.get("db_name", db_path)
             or db_path
         ).strip()
-        # Database sudah disiapkan sebelum layar login ditampilkan.
-        # DEV_SUPER juga menginisialisasi sandbox saat validasi akunnya.
-        # Hindari pemeriksaan schema/migrasi berulang ketika dashboard dibuka.
         if os.path.isabs(nama_db_aktif):
             db_path_aktif = os.path.normpath(nama_db_aktif)
         else:
@@ -2227,9 +2134,6 @@ def jalankan_aplikasi():
             main_window = MainWindow()
             window_holder["main"] = main_window
 
-        # Seluruh jalur login yang sukses sudah menyiapkan allowed_branches:
-        # online/developer/offline-cache. Gunakan snapshot sesi itu untuk
-        # tampilan pertama, agar tidak mengulang request akses yang baru selesai.
         main_window.update_session_ui(refresh_branch_access=False)
         if os.environ.get("KARGO_PERF_LOG", "").strip() == "1":
             try:
@@ -2244,8 +2148,6 @@ def jalankan_aplikasi():
         with db_service.performance_timer(
             "Dashboard.present_window", threshold=0.02
         ):
-            # Pecah pengukuran tanpa mengubah urutan atau perilaku presentasi.
-            # Data ini membantu membedakan biaya layout/show dari aktivasi window.
             with db_service.performance_timer(
                 "Dashboard.show_maximized", threshold=0.001
             ):

@@ -441,9 +441,6 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
             fields[key].setPlaceholderText(placeholder)
         fields["provinsi"].addItems(self._daftar_provinsi_session())
         fields["pembayaran"].addItems(self._daftar_pembayaran_session())
-        fields["provinsi"].setToolTip(
-            "Pilihan mengikuti pengaturan provinsi_tujuan pada database/session aktif."
-        )
         if initial_data:
             fields["nama"].setText(str(initial_data.get("nama", "") or ""))
             fields["no_hp"].setText(str(initial_data.get("no_hp", "") or ""))

@@ -123,17 +123,6 @@ def get_buku_gudang_styles(is_dark: bool) -> Dict[str, str]:
     }
 
 
-def get_buku_gudang_tooltip_style(is_dark: bool) -> str:
-    """Style tooltip modul; aturan visual tetap berada di lapisan tema."""
-    text = _warna_tema(is_dark, "#F2F2F2", "#202124")
-    background = _warna_tema(is_dark, "#252525", "#FFFFFF")
-    border = _warna_tema(is_dark, "#555555", "#C9CDD2")
-    return (
-        f"QToolTip {{ color: {text}; background-color: {background}; "
-        f"border: 1px solid {border}; padding: 5px; }}"
-    )
-
-
 def get_buku_gudang_menu_style(font_size: Optional[int] = None, is_dark: bool = False) -> str:
     """Menghasilkan style menu Buku Gudang untuk mode terang/gelap."""
     ukuran = f"font-size: {font_size}px;" if font_size is not None else ""

@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from functools import wraps
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from audit_context import install_sqlite_audit_functions
-from config import CURRENT_SESSION, DATA_CLIENT, CENTRAL_BRANCH_ROLES, BRANCH_ACCESS_VIEW, cabang_boleh_tulis, mode_akses_cabang
+from config import CURRENT_SESSION, DATA_CLIENT, CENTRAL_BRANCH_ROLES, CENTRAL_FULL_ACCESS_HOME_BRANCHES, BRANCH_ACCESS_VIEW, cabang_boleh_tulis, mode_akses_cabang
 from supabase_client import SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, supabase
 import services.numbering_service as numbering_service
 
@@ -124,14 +124,33 @@ def _close(conn):
         conn.close()
 
 def _kode_cabang_aktif(kode_cabang=None):
-    """Menghasilkan kode cabang baku untuk operasi yang memakai cabang aktif."""
-    return _upper(
-        kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT") or "PUSAT"
-    )
+    """Ambil cabang pada scope sesi; tidak menebak PUSAT atau cabang lain."""
+    kode = _upper(kode_cabang or CURRENT_SESSION.get("kode_cabang"))
+    if not kode:
+        return ""
+
+    daftar_akses = CURRENT_SESSION.get("allowed_branches") or []
+    kode_diizinkan = {
+        _upper(item.get("kode_cabang"))
+        for item in daftar_akses
+        if isinstance(item, dict) and _upper(item.get("kode_cabang"))
+    }
+    if kode_diizinkan:
+        return kode if kode in kode_diizinkan else ""
+
+    # Mode sesi yang belum membawa daftar akses hanya boleh memakai cabang
+    # yang benar-benar ditetapkan sebagai cabang aktif, bukan kode lain dari caller.
+    cabang_aktif_sesi = _upper(CURRENT_SESSION.get("kode_cabang"))
+    return kode if cabang_aktif_sesi and kode == cabang_aktif_sesi else ""
+
 
 def _pastikan_boleh_tulis_cabang(kode_cabang=None):
-    """Blok mutation lokal saat user membuka cabang dalam mode VIEW ONLY."""
+    """Blok mutation bila cabang tidak valid atau sesi hanya memiliki akses baca."""
     kode = _kode_cabang_aktif(kode_cabang)
+    if not kode:
+        raise PermissionError(
+            "Kode cabang aktif tidak tersedia. Silakan pilih cabang yang valid atau login ulang."
+        )
     if not cabang_boleh_tulis(kode):
         raise PermissionError(
             f"Cabang {kode} sedang dalam mode VIEW ONLY. Data cabang ini tidak dapat diubah oleh akun ini."
@@ -509,9 +528,9 @@ def cari_histori_resi(keyword, kode_cabang):
     """Pencarian live histori resi pada cabang aktif."""
 
     keyword = str(keyword or "").strip().lower()
-    kode_cabang = str(
-        kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT")
-    ).strip().upper()
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
+    if not kode_cabang:
+        return []
     pattern = f"%{keyword}%"
     try:
         return _fetchall(
@@ -967,10 +986,9 @@ def clear_autocomplete_cache(kode_cabang=None):
 
 def ambil_data_autocomplete(kode_cabang):
     """Menyediakan daftar Pengirim/Penerima yang selalu konsisten dengan SQLite lokal."""
-    kode_cabang = str(kode_cabang or CURRENT_SESSION.get(
-        'kode_cabang',
-        'PUSAT',
-    )).strip().upper()
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
+    if not kode_cabang:
+        return [], []
 
     conn = None
     try:
@@ -2030,9 +2048,7 @@ def _catat_audit_resi(
 def ambil_audit_resi(no_resi, kode_cabang=None, limit=200):
     """Ambil audit manual Edit Resi/Buku Gudang untuk nomor atau varian suffix pajaknya."""
 
-    cabang = str(
-        kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT")
-    ).strip().upper()
+    cabang = _kode_cabang_aktif(kode_cabang)
     kandidat = sorted(_varian_nomor_resi_pajak(no_resi))
     if not kandidat or not cabang:
         return []
@@ -2313,7 +2329,7 @@ def simpan_transaksi_resi(data, *, return_final_number=False, return_status=Fals
 
     no_resi = str(data.get("no_resi", "")).strip().upper()
     kode_cabang = str(
-        data.get("kode_cabang") or CURRENT_SESSION.get("kode_cabang", "PUSAT")
+        data.get("kode_cabang") or CURRENT_SESSION.get("kode_cabang") or ""
     ).strip().upper()
     has_atomic_numbering = isinstance(data.get("_atomic_resi"), dict)
     if not no_resi and not has_atomic_numbering:
@@ -2928,13 +2944,17 @@ def update_transaksi_resi(data):
         data.get("no_resi_lama") or data.get("no_resi") or ""
     ).strip().upper()
     kode_cabang = str(
-        data.get("kode_cabang") or CURRENT_SESSION.get("kode_cabang", "PUSAT")
+        data.get("kode_cabang") or CURRENT_SESSION.get("kode_cabang") or ""
     ).strip().upper()
     jenis_pajak = (
         str(data.get("jenis_pajak", "NONPAJAK")).strip().upper() or "NONPAJAK"
     )
     no_resi_baru = sesuaikan_nomor_resi_dengan_pajak(no_resi_lama, jenis_pajak)
 
+    if not kode_cabang:
+        return False, KesalahanTransaksiResi(
+            KODE_DB_ERROR, "Kode cabang tidak boleh kosong."
+        )
     try:
         _pastikan_boleh_tulis_cabang(kode_cabang)
     except PermissionError as exc:
@@ -2943,10 +2963,6 @@ def update_transaksi_resi(data):
     if not no_resi_lama:
         return False, KesalahanTransaksiResi(
             KODE_DB_ERROR, "Nomor resi tidak boleh kosong."
-        )
-    if not kode_cabang:
-        return False, KesalahanTransaksiResi(
-            KODE_DB_ERROR, "Kode cabang tidak boleh kosong."
         )
     if not no_resi_baru:
         return False, KesalahanTransaksiResi(
@@ -3393,7 +3409,9 @@ def ambil_fingerprint_data_buku_gudang(kode_cabang, wilayah, tahun_terpilih):
     sengaja dipanggil saat cache wilayah akan digunakan kembali, bukan pada
     setiap repaint atau scroll tabel.
     """
-    cabang = str(kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT")).strip().upper()
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if not cabang:
+        return None
     wilayah = str(wilayah or "")
     tahun = str(tahun_terpilih or "").strip()
     pola_wilayah = f"%{wilayah}%"
@@ -3903,9 +3921,9 @@ def update_detail_barang_dari_buku_gudang(no_resi, kode_cabang, detail_barang):
     """
 
     no_resi = str(no_resi or "").strip().upper()
-    kode_cabang = str(kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT")).strip().upper()
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
 
-    if not no_resi:
+    if not no_resi or not kode_cabang:
         return False
     try:
         _pastikan_boleh_tulis_cabang(kode_cabang)
@@ -3995,9 +4013,9 @@ def update_baris_buku_gudang(
     """Simpan perubahan Resi dari layar Buku Gudang secara atomic dan revision-safe."""
 
     no_resi = str(no_resi or "").strip().upper()
-    kode_cabang = str(
-        kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT")
-    ).strip().upper()
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
+    if not no_resi or not kode_cabang:
+        return False
     safe_updates, item_updates = _siapkan_update_buku_gudang(
         updates_dict, barang_payload
     )
@@ -4056,8 +4074,11 @@ def tandai_resi_selesai_massal(resi_terpilih, kode_cabang):
     ))
     if not daftar_resi:
         return True
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if not cabang:
+        return False
     try:
-        _pastikan_boleh_tulis_cabang(kode_cabang)
+        _pastikan_boleh_tulis_cabang(cabang)
     except PermissionError:
         return False
 
@@ -4066,7 +4087,6 @@ def tandai_resi_selesai_massal(resi_terpilih, kode_cabang):
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
-        cabang = str(kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT")).strip().upper()
         for no_resi in daftar_resi:
             if not _update_buku_gudang_cursor(
                 cursor, no_resi, cabang, {"status_resi": "SELESAI"}, {}, None, None
@@ -4787,9 +4807,7 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
     if status not in {"BELUM LUNAS", "LUNAS", "MACET", "BATAL"}:
         return False, "Status penagihan tidak valid."
 
-    cabang = str(
-        kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT")
-    ).strip().upper()
+    cabang = _kode_cabang_aktif(kode_cabang)
     try:
         _pastikan_boleh_tulis_cabang(cabang)
     except PermissionError as exc:
@@ -4930,7 +4948,7 @@ def cek_proteksi_invoice_resi(no_resi, perubahan=None, kode_cabang=None):
         """,
         (
             str(no_resi or "").strip().upper(),
-            str(kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT")).strip().upper(),
+            _kode_cabang_aktif(kode_cabang),
         ),
     )
     if row is None:
@@ -4991,9 +5009,9 @@ def cek_revision_resi(no_resi, expected_revision, kode_cabang=None):
     except (TypeError, ValueError):
         return False, None
 
-    cabang = str(
-        kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT") or "PUSAT"
-    ).strip().upper()
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if not cabang:
+        return False, None
     try:
         conn = get_db_connection()
         row = conn.execute(
@@ -5028,9 +5046,7 @@ def ambil_resi_belum_ditagihkan(
 ):
     """Ambil Resi yang belum terhubung ke Invoice aktif untuk Billing Queue."""
 
-    cabang = str(
-        kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT") or "PUSAT"
-    ).strip().upper()
+    cabang = _kode_cabang_aktif(kode_cabang) if not semua_cabang else ""
     keyword = str(keyword or "").strip().casefold()
     try:
         batas = max(1, min(int(limit), 5000))
@@ -5058,18 +5074,49 @@ def ambil_resi_belum_ditagihkan(
     ]
     params = []
 
+    session_allowed = {
+        _upper(item.get("kode_cabang"))
+        for item in (CURRENT_SESSION.get("allowed_branches") or [])
+        if isinstance(item, dict) and _upper(item.get("kode_cabang"))
+    }
+    if not session_allowed:
+        cabang_sesi = _kode_cabang_aktif()
+        if cabang_sesi:
+            session_allowed = {cabang_sesi}
+
     if semua_cabang:
-        allowed = [
-            str(item or "").strip().upper()
+        requested = [
+            _upper(item)
             for item in (kode_cabang_list or [])
-            if str(item or "").strip()
+            if _upper(item)
         ]
-        allowed = list(dict.fromkeys(allowed))
-        if allowed:
-            placeholders = ",".join("?" for _ in allowed)
-            where.append(f"r.kode_cabang IN ({placeholders})")
-            params.extend(allowed)
+        requested = list(dict.fromkeys(requested))
+        if not requested:
+            raise ValueError(
+                "Daftar cabang yang diizinkan kosong; Billing Queue lintas cabang dibatalkan."
+            )
+        if not session_allowed:
+            raise PermissionError(
+                "Daftar akses cabang sesi tidak tersedia. Billing Queue lintas cabang dibatalkan."
+            )
+        tidak_diizinkan = set(requested) - session_allowed
+        if tidak_diizinkan:
+            raise PermissionError(
+                "Billing Queue meminta cabang di luar akses sesi: "
+                + ", ".join(sorted(tidak_diizinkan))
+            )
+        placeholders = ",".join("?" for _ in requested)
+        where.append(f"r.kode_cabang IN ({placeholders})")
+        params.extend(requested)
     else:
+        if not cabang:
+            raise ValueError(
+                "Kode cabang aktif tidak tersedia. Pilih cabang yang valid atau login ulang."
+            )
+        if session_allowed and cabang not in session_allowed:
+            raise PermissionError(
+                f"Cabang {cabang} tidak tercantum dalam akses cabang sesi."
+            )
         where.append("r.kode_cabang = ?")
         params.append(cabang)
     if tanggal_awal:
@@ -7110,9 +7157,9 @@ def ambil_invoice_by_no(no_invoice):
 
 def ambil_semua_master_pengirim(kode_cabang):
     """Menarik semua data pelanggan tetap pengirim di cabang saat ini"""
-    kode_cabang = str(
-        kode_cabang or CURRENT_SESSION.get('kode_cabang', 'PUSAT')
-    ).strip()
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
+    if not kode_cabang:
+        return []
     try:
         return _fetchall(
             """
@@ -7134,10 +7181,8 @@ def ambil_semua_master_pengirim(kode_cabang):
 def ambil_histori_transaksi_by_pengirim(nama_pengirim, kode_cabang):
     """Melacak histori resi berdasarkan nama pengirim."""
     nama_pengirim = str(nama_pengirim or "").strip()
-    kode_cabang = str(
-        kode_cabang or CURRENT_SESSION.get('kode_cabang', 'PUSAT')
-    ).strip()
-    if not nama_pengirim:
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
+    if not nama_pengirim or not kode_cabang:
         return []
     try:
         return _fetchall(
@@ -7262,9 +7307,9 @@ def ambil_histori_transaksi_by_penerima(nama_penerima, kode_cabang):
 
 def ambil_semua_master_penerima_full(kode_cabang):
     """Mengambil data lengkap master penerima ter-optimasi dengan GROUP BY."""
-    kode_cabang = str(
-        kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT")
-    ).strip().upper()
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
+    if not kode_cabang:
+        return []
     try:
         return _fetchall(
             """
@@ -7370,7 +7415,7 @@ def update_master_penerima_dari_tabel(
     id_penerima, kode_cabang, nama, no_hp, alamat, kota, provinsi, pembayaran
 ):
     id_penerima = _text(id_penerima)
-    kode_cabang = _text(kode_cabang or CURRENT_SESSION.get("kode_cabang", "PUSAT"))
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
     nama, no_hp, alamat, kota, provinsi = (
         _upper(nama), _text(no_hp), _upper(alamat), _upper(kota), _upper(provinsi)
     )
@@ -8017,7 +8062,7 @@ def _ambil_data_akses_cabang_user_local():
         role_bersih = _upper(role or "ADMIN") or "ADMIN"
         akses_otomatis = (
             role_bersih in CENTRAL_BRANCH_ROLES
-            or home == "PUSAT"
+            or home in CENTRAL_FULL_ACCESS_HOME_BRANCHES
         )
         user_rows.append({
             "id_user": _text(id_user),
@@ -8038,8 +8083,8 @@ def _simpan_akses_cabang_users_local(user_access_rows):
     """
     Menyimpan branch scope user secara atomic.
 
-    Home branch selalu dipertahankan. Role pusat dan user ber-home PUSAT
-    selalu memperoleh seluruh cabang bisnis, sesuai policy login di config.py.
+    Home branch selalu dipertahankan. Role SUPER dan user home SURABAYA (SBY)
+    otomatis memperoleh seluruh cabang bisnis, sesuai policy login di config.py.
     """
 
     try:
@@ -8085,7 +8130,7 @@ def _simpan_akses_cabang_users_local(user_access_rows):
                 home = _upper(user_row[1])
                 akses_otomatis = (
                     role in CENTRAL_BRANCH_ROLES
-                    or home == "PUSAT"
+                    or home in CENTRAL_FULL_ACCESS_HOME_BRANCHES
                 )
 
                 if akses_otomatis:
@@ -8159,7 +8204,7 @@ def _set_akses_user_cursor(cursor, id_user, role, home, requested=None):
     if home not in valid_branches:
         raise ValueError(f"Home branch '{home}' tidak ditemukan/valid.")
 
-    otomatis = role in CENTRAL_BRANCH_ROLES or home == "PUSAT"
+    otomatis = role in CENTRAL_BRANCH_ROLES or home in CENTRAL_FULL_ACCESS_HOME_BRANCHES
     if otomatis:
         desired = set(valid_branches)
     else:

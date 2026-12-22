@@ -13,6 +13,8 @@ from .invoice_page_setup import (
     simpan_page_setup,
 )
 
+from utils.tooltip_helper import set_tooltip
+
 from PySide6.QtCore import QEventLoop, QMarginsF, QRectF, QSize, QSizeF, QTimer, QUrl, Qt
 from PySide6.QtGui import QDesktopServices, QPageLayout, QPageSize, QPainter
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
@@ -343,9 +345,9 @@ class InvoicePdfPreviewDialog(QDialog):
         for button in (self.btn_print, self.btn_save, self.btn_share):
             button.setEnabled(active)
             if not self._actions_enabled and self._actions_disabled_reason:
-                button.setToolTip(self._actions_disabled_reason)
+                set_tooltip(button, self._actions_disabled_reason)
             elif active:
-                button.setToolTip("")
+                set_tooltip(button, "")
 
     @staticmethod
     def _pdf_status(document) -> str:

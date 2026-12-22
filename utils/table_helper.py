@@ -521,7 +521,6 @@ class ModelTableModel(QAbstractTableModel):
         self._alignments: tuple = ()
         self._row_backgrounds: dict[int, object] = {}
         self._row_foregrounds: dict[int, object] = {}
-        self._tooltips: dict[tuple[int, int], str] = {}
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self._rows)
@@ -547,14 +546,11 @@ class ModelTableModel(QAbstractTableModel):
             return self._row_backgrounds.get(row)
         if role == Qt.ItemDataRole.ForegroundRole:
             return self._row_foregrounds.get(row)
-        if role == Qt.ItemDataRole.ToolTipRole:
-            return self._tooltips.get((row, col))
         return None
 
     def flags(self, index):
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
-        # Edit dilakukan melalui dialog/panel, bukan perubahan langsung pada sel.
         return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
@@ -574,7 +570,6 @@ class ModelTableModel(QAbstractTableModel):
         self._search_rows = [tuple(str(value or "").casefold() for value in row) for row in self._rows]
         self._row_backgrounds.clear()
         self._row_foregrounds.clear()
-        self._tooltips.clear()
         self.endResetModel()
 
     def setColumnCount(self, count: int):
@@ -587,7 +582,6 @@ class ModelTableModel(QAbstractTableModel):
         self._search_rows = []
         self._row_backgrounds.clear()
         self._row_foregrounds.clear()
-        self._tooltips.clear()
         self.endResetModel()
 
     def setRows(
@@ -618,7 +612,6 @@ class ModelTableModel(QAbstractTableModel):
             self._alignments = tuple(alignments)
         self._row_backgrounds = dict(row_backgrounds or {})
         self._row_foregrounds = dict(row_foregrounds or {})
-        self._tooltips.clear()
         self.endResetModel()
 
     def rowValues(self, row: int) -> tuple:

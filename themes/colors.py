@@ -18,8 +18,6 @@ THEME_COLORS = {
             "window_text": "#0f172a",
             "base": _TABLE_ROW_COLORS["light"]["base"],
             "alternate_base": _TABLE_ROW_COLORS["light"]["alternate"],
-            "tooltip_base": "#ffffff",
-            "tooltip_text": "#0f172a",
             "text": "#0f172a",
             "placeholder_text": "#cbd5e1",
             "button": "#e2e8f0",
@@ -90,8 +88,6 @@ THEME_COLORS = {
             "window_text": "#f8fafc",
             "base": _TABLE_ROW_COLORS["dark"]["base"],
             "alternate_base": _TABLE_ROW_COLORS["dark"]["alternate"],
-            "tooltip_base": "#0f172a",
-            "tooltip_text": "#f8fafc",
             "text": "#f8fafc",
             "placeholder_text": "#4c525e",
             "button": "#1e222b",
@@ -162,6 +158,17 @@ THEME_COLORS = {
 def get_theme_colors(is_dark: bool) -> dict:
     """Mengambil kumpulan warna berdasarkan tema aktif."""
     return THEME_COLORS["dark" if is_dark else "light"]
+
+
+def get_tooltip_colors(is_dark: bool) -> dict:
+    """Mengambil token tooltip dari warna tema yang sudah ada."""
+    theme = get_theme_colors(is_dark)
+    return {
+        "background": theme["palette"]["window"],
+        "text": theme["ui"]["text_muted"],
+        "border": theme["palette"]["midlight"],
+    }
+
 
 def get_table_row_background(is_dark: bool, is_alternate_row: bool = False) -> str:
     """Ambil warna baris tabel dari satu token global untuk semua renderer."""

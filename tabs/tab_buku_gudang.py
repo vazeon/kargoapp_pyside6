@@ -9,7 +9,6 @@ from weakref import ref
 from PySide6.QtCore import (
     QAbstractTableModel,
     QDate,
-    QEvent,
     QSettings,
     QLocale,
     QTimer,
@@ -29,10 +28,8 @@ from PySide6.QtWidgets import (
     QCompleter,
     QCheckBox,
     QDateEdit,
-    QFileDialog,
     QDialog,
     QDialogButtonBox,
-    QFormLayout,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -40,13 +37,11 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
-    QProgressDialog,
     QPushButton,
     QStyledItemDelegate,
     QStyle,
     QTableWidget,
     QTableWidgetItem,
-    QTextEdit,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -82,18 +77,17 @@ from utils.number_formatters import (
     angka_indonesia_to_decimal,
 )
 from utils.date_ind_format import format_tanggal_ke_ui
+from utils.tooltip_helper import set_tooltip
 from utils.table_helper import (
-    atur_editor_sel,
     setup_tabel_modern,
     pasang_header_wrap,
     terapkan_tema_tabel,
 )
-from utils.validators import UppercaseValidator, get_decimal_validator, get_integer_validator
+from utils.validators import UppercaseValidator
 from themes.modules.buku_gudang import (
     get_buku_gudang_tabbar_styles,
     get_buku_gudang_menu_style,
     get_buku_gudang_styles,
-    get_buku_gudang_tooltip_style,
     get_buku_gudang_status_colors,
 )
 from utils.input_style_helper import atur_tinggi_input, paksa_kapital_lineedit, terapkan_style_input_global
@@ -141,63 +135,23 @@ class _BukuGudangRow:
     """Satu resi dalam slot tetap; tidak membuat objek Qt untuk setiap sel."""
 
     __slots__ = (
-        "values", "no_resi", "detail_id", "revision", "invoice_no",
-        "invoice_status", "status_highlight", "detail_rows",
-        "search_text", "tooltips",
+        "values", "no_resi", "status_highlight", "detail_count", "search_text",
     )
 
-    def __init__(self, values, roles=None, tooltips=None):
+    def __init__(self, values, roles=None):
         roles = roles or {}
         self.values = tuple("" if value is None else str(value) for value in values)
         self.no_resi = roles.get(TabBukuGudang.ROLE_NO_RESI)
-        self.detail_id = roles.get(TabBukuGudang.ROLE_DETAIL_ID)
-        self.revision = roles.get(TabBukuGudang.ROLE_REVISION)
-        self.invoice_no = roles.get(TabBukuGudang.ROLE_INVOICE_NO)
-        self.invoice_status = roles.get(TabBukuGudang.ROLE_INVOICE_STATUS)
         self.status_highlight = roles.get(TabBukuGudang.ROLE_STATUS_HIGHLIGHT)
-        self.detail_rows = roles.get(TabBukuGudang.ROLE_DETAIL_ROWS)
+        self.detail_count = max(1, int(roles.get(TabBukuGudang.ROLE_DETAIL_COUNT, 1) or 1))
         self.search_text = str(roles.get(TabBukuGudang.ROLE_SEARCH_TEXT, "") or "")
-        self.tooltips = dict(tooltips) if tooltips else None
 
     def role_value(self, role):
         if role == TabBukuGudang.ROLE_NO_RESI:
             return self.no_resi
-        if role == TabBukuGudang.ROLE_DETAIL_ID:
-            return self.detail_id
-        if role == TabBukuGudang.ROLE_REVISION:
-            return self.revision
-        if role == TabBukuGudang.ROLE_INVOICE_NO:
-            return self.invoice_no
-        if role == TabBukuGudang.ROLE_INVOICE_STATUS:
-            return self.invoice_status
-        if role == TabBukuGudang.ROLE_STATUS_HIGHLIGHT:
-            return self.status_highlight
-        if role == TabBukuGudang.ROLE_DETAIL_ROWS:
-            return self.detail_rows
         if role == TabBukuGudang.ROLE_SEARCH_TEXT:
             return self.search_text
         return None
-
-    def set_role_value(self, role, value):
-        if role == TabBukuGudang.ROLE_NO_RESI:
-            self.no_resi = value
-        elif role == TabBukuGudang.ROLE_DETAIL_ID:
-            self.detail_id = value
-        elif role == TabBukuGudang.ROLE_REVISION:
-            self.revision = value
-        elif role == TabBukuGudang.ROLE_INVOICE_NO:
-            self.invoice_no = value
-        elif role == TabBukuGudang.ROLE_INVOICE_STATUS:
-            self.invoice_status = value
-        elif role == TabBukuGudang.ROLE_STATUS_HIGHLIGHT:
-            self.status_highlight = value
-        elif role == TabBukuGudang.ROLE_DETAIL_ROWS:
-            self.detail_rows = value
-        elif role == TabBukuGudang.ROLE_SEARCH_TEXT:
-            self.search_text = str(value or "")
-        else:
-            return False
-        return True
 
 
 class BukuGudangTableModel(QAbstractTableModel):
@@ -235,12 +189,10 @@ class BukuGudangTableModel(QAbstractTableModel):
             if column < len(self._alignments):
                 return self._alignments[column]
             return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
-        if role == Qt.ItemDataRole.ToolTipRole:
-            return row.tooltips.get(column) if row.tooltips is not None else None
         if role == TabBukuGudang.ROLE_STATUS_HIGHLIGHT:
             return row.status_highlight
         if role == TabBukuGudang.ROLE_DETAIL_COUNT:
-            return len(row.detail_rows) if row.detail_rows else 1
+            return row.detail_count
         if column == 0:
             return row.role_value(int(role))
         return None
@@ -267,55 +219,6 @@ class BukuGudangTableModel(QAbstractTableModel):
             return self._alignments[column]
         return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
 
-    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
-        if not index.isValid():
-            return False
-
-        row_number = index.row()
-        column = index.column()
-        if (
-            row_number < 0
-            or row_number >= len(self._rows)
-            or column < 0
-            or column >= self._column_count
-        ):
-            return False
-
-        role_id = int(role)
-        is_display_role = role in (
-            Qt.ItemDataRole.DisplayRole,
-            Qt.ItemDataRole.EditRole,
-        )
-        is_tooltip_role = role == Qt.ItemDataRole.ToolTipRole
-        is_writable_row_role = (
-            column == 0 and role_id in TabBukuGudang.MODEL_WRITABLE_ROLES
-        )
-
-        if not (is_display_role or is_tooltip_role or is_writable_row_role):
-            return False
-
-        row = self._rows[row_number]
-        if row is None:
-            row = _BukuGudangRow([""] * self._column_count)
-            self._rows[row_number] = row
-
-        if is_display_role:
-            values = list(row.values)
-            values[column] = str(value or "")
-            row.values = tuple(values)
-        elif is_tooltip_role:
-            if value is None:
-                if row.tooltips is not None:
-                    row.tooltips.pop(column, None)
-            else:
-                if row.tooltips is None:
-                    row.tooltips = {}
-                row.tooltips[column] = str(value)
-        elif not row.set_role_value(role_id, value):
-            return False
-
-        self.dataChanged.emit(index, index, [role_id])
-        return True
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if role != Qt.ItemDataRole.DisplayRole:
@@ -366,10 +269,10 @@ class BukuGudangTableModel(QAbstractTableModel):
         self.endRemoveRows()
         return True
 
-    def setRowData(self, row_number, values, roles=None, tooltips=None):
+    def setRowData(self, row_number, values, roles=None):
         if row_number < 0 or row_number >= len(self._rows):
             return False
-        self._rows[row_number] = _BukuGudangRow(values, roles, tooltips)
+        self._rows[row_number] = _BukuGudangRow(values, roles)
         if self._pending_first_row is None:
             self._pending_first_row = row_number
             self._pending_last_row = row_number
@@ -404,7 +307,7 @@ class BukuGudangTableModel(QAbstractTableModel):
     def detailCountAt(self, row_number):
         if 0 <= row_number < len(self._rows):
             row = self._rows[row_number]
-            return len(row.detail_rows) if row is not None and row.detail_rows else 1
+            return row.detail_count if row is not None else 1
         return 1
 
     def sort(self, column, order=Qt.SortOrder.AscendingOrder):
@@ -441,17 +344,10 @@ class _BukuGudangItemProxy:
         value = self._table.model().data(self._index(), Qt.ItemDataRole.DisplayRole)
         return str(value or "")
 
-    def setText(self, value):
-        return self.setData(value, Qt.ItemDataRole.DisplayRole)
 
     def data(self, role=Qt.ItemDataRole.UserRole):
         return self._table.model().data(self._index(), role)
 
-    def setData(self, value, role=Qt.ItemDataRole.UserRole):
-        return self._table.model().setData(self._index(), value, role)
-
-    def setToolTip(self, value):
-        return self.setData(value, Qt.ItemDataRole.ToolTipRole)
 
     def row(self):
         return self._row
@@ -494,8 +390,8 @@ class BukuGudangTableView(FrozenTableView):
     def removeRow(self, row):
         return self._buku_gudang_model.removeRows(row, 1)
 
-    def setRowData(self, row, values, roles=None, tooltips=None):
-        return self._buku_gudang_model.setRowData(row, values, roles, tooltips)
+    def setRowData(self, row, values, roles=None):
+        return self._buku_gudang_model.setRowData(row, values, roles)
 
     def searchText(self, row):
         return self._buku_gudang_model.searchText(row)
@@ -505,11 +401,6 @@ class BukuGudangTableView(FrozenTableView):
             return None
         return _BukuGudangItemProxy(self, row, column)
 
-    def setItem(self, row, column, item):
-        if item is None or not (0 <= row < self.rowCount() and 0 <= column < self.columnCount()):
-            return
-        proxy = _BukuGudangItemProxy(self, row, column)
-        proxy.setText(item.text())
 
     def itemAt(self, position):
         index = self.indexAt(position)
@@ -524,14 +415,6 @@ class BukuGudangTableView(FrozenTableView):
             if index.isValid()
         ]
 
-    def setCellWidget(self, row, column, widget):
-        index = self.model().index(row, column)
-        if index.isValid():
-            self.setIndexWidget(index, widget)
-
-    def cellWidget(self, row, column):
-        index = self.model().index(row, column)
-        return self.indexWidget(index) if index.isValid() else None
 
     def currentRow(self):
         index = self.currentIndex()
@@ -947,6 +830,24 @@ class DatabaseWorkerBukuGudang(QThread):
                 self.tahun,
                 self.filters,
             ) or []
+            required_columns = int(DBIndex.JUMLAH_INVOICE) + 1
+            for row_number, row in enumerate(rows, start=1):
+                try:
+                    column_count = len(row)
+                except TypeError as error:
+                    raise ValueError(
+                        f"Baris hasil query Buku Gudang ke-{row_number} bukan record yang valid."
+                    ) from error
+                if column_count < required_columns:
+                    raise ValueError(
+                        f"Baris hasil query Buku Gudang ke-{row_number} memiliki "
+                        f"{column_count} kolom; minimal {required_columns} kolom diperlukan."
+                    )
+                if not str(row[DBIndex.RESI] or "").strip():
+                    raise ValueError(
+                        f"Baris hasil query Buku Gudang ke-{row_number} tidak memiliki nomor Resi."
+                    )
+
             jumlah_resi_unik = len({
                 str(row[DBIndex.RESI] or "").strip().upper()
                 for row in rows
@@ -1010,6 +911,10 @@ class DatabaseWorkerBukuGudang(QThread):
                         for row in rows
                     ]
                 except Exception:
+                    logger.exception(
+                        "[BukuGudang] Gagal melengkapi nama kapal dari histori Manifest; "
+                        "data Resi tetap ditampilkan tanpa nama kapal."
+                    )
                     rows = [tuple(row) + ("",) for row in rows]
 
             if not self.isInterruptionRequested():
@@ -1017,28 +922,8 @@ class DatabaseWorkerBukuGudang(QThread):
                 if not self.isInterruptionRequested():
                     self.data_ready.emit(groups)
         except Exception as e:
+            logger.exception("[BukuGudang] Worker gagal memuat data wilayah %s.", self.wilayah)
             self.error_occurred.emit(str(e))
-
-
-class BukuGudangApprovalDialog(QDialog):
-    def __init__(self, action, detail, parent=None):
-        super().__init__(parent)
-        terapkan_style_input_global(self)
-        self.setWindowTitle("Konfirmasi Approval")
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(f"Aksi: {action}"))
-        layout.addWidget(QLabel(detail))
-        self.alasan = QTextEdit()
-        self.alasan.setPlaceholderText("Alasan tindakan...")
-        layout.addWidget(self.alasan)
-        self.btn_ok = QPushButton("Setujui")
-        self.btn_cancel = QPushButton("Batal")
-        row = QHBoxLayout()
-        row.addWidget(self.btn_cancel)
-        row.addWidget(self.btn_ok)
-        layout.addLayout(row)
-        self.btn_ok.clicked.connect(self.accept)
-        self.btn_cancel.clicked.connect(self.reject)
 
 
 class TabBukuGudang(QWidget):
@@ -1086,35 +971,13 @@ class TabBukuGudang(QWidget):
     }
 
     ROLE_NO_RESI = 256
-    ROLE_DETAIL_ID = ROLE_NO_RESI + 1
-    ROLE_IS_PARENT = ROLE_NO_RESI + 2
-    ROLE_URUTAN_DETAIL = ROLE_NO_RESI + 3
-    ROLE_REVISION = ROLE_NO_RESI + 4
-    ROLE_INVOICE_NO = ROLE_NO_RESI + 5
-    ROLE_INVOICE_DATE = ROLE_NO_RESI + 6
-    ROLE_INVOICE_STATUS = ROLE_NO_RESI + 7
-    ROLE_INVOICE_COUNT = ROLE_NO_RESI + 8
     ROLE_STATUS_HIGHLIGHT = ROLE_NO_RESI + 9
-    ROLE_DETAIL_ROWS = ROLE_NO_RESI + 10
     ROLE_SEARCH_TEXT = ROLE_NO_RESI + 11
     ROLE_DETAIL_COUNT = ROLE_NO_RESI + 12
-    MODEL_WRITABLE_ROLES = frozenset({
-        ROLE_NO_RESI,
-        ROLE_DETAIL_ID,
-        ROLE_REVISION,
-        ROLE_INVOICE_NO,
-        ROLE_INVOICE_STATUS,
-        ROLE_STATUS_HIGHLIGHT,
-        ROLE_DETAIL_ROWS,
-        ROLE_SEARCH_TEXT,
-    })
 
     RENDER_BATCH_SIZE = 100
     RENDER_TIME_BUDGET = 0.008
 
-    AUTOCOMPLETE_CACHE_TTL = 60.0
-
-    KOLOM_PENCARIAN = tuple(range(KOL_RESI, KOL_KETERANGAN + 1))
     DEFAULT_LEBAR_KOLOM = BUKU_GUDANG_DEFAULT_COLUMN_WIDTHS
 
     HEADERS = (
@@ -1124,7 +987,6 @@ class TabBukuGudang(QWidget):
         "PAYMENT", "KETERANGAN",
     )
 
-    KOLOM_NUMERIK = (KOL_KOLI, KOL_BERAT, KOL_CBM, KOL_ONGKIR)
     KOLOM_DESIMAL = (KOL_BERAT, KOL_CBM)
     KOLOM_RATA_KANAN = (KOL_KOLI, KOL_BERAT, KOL_CBM, KOL_ONGKIR)
     KOLOM_TANGGAL = (KOL_MASUK, KOL_KELUAR)
@@ -1134,24 +996,9 @@ class TabBukuGudang(QWidget):
         KOL_BERAT: DBIndex.BERAT,
         KOL_CBM: DBIndex.CBM,
     }
-    KOLOM_DB = {
-        KOL_PENGIRIM: "pengirim",
-        KOL_KOTA_ASAL: "kota_asal",
-        KOL_PENERIMA: "penerima",
-        KOL_KOTA_TUJUAN: "kota_tujuan",
-        KOL_NAMA_BARANG: "nama_barang",
-        KOL_KOLI: "koli",
-        KOL_BERAT: "berat",
-        KOL_CBM: "cbm",
-        KOL_ONGKIR: "total_ongkir",
-        KOL_PAYMENT: "pembayaran",
-        KOL_KETERANGAN: "ket_buku_gudang",
-    }
-
     def __init__(self):
         super().__init__()
         self.tabs_list = []
-        self.row_sedang_diedit = -1
         self._show_event_pertama = True
         self._tabel_lebar_pending = None
         sekarang = datetime.now()
@@ -1164,7 +1011,6 @@ class TabBukuGudang(QWidget):
         self._table_state = {}
 
         self._cache_lebar_kolom_dasar = None
-        self._autocomplete_cache = {}
         self._export_manager = ExportManager(self)
 
         self.ALIGNMENT_KOLOM = tuple(
@@ -1258,10 +1104,7 @@ class TabBukuGudang(QWidget):
 
     def _bangun_tabs_wilayah(self):
         self.tabs_wilayah = QTabWidget()
-        provinsi_tujuan = DATA_CLIENT.get(
-            "provinsi_tujuan",
-            ["PROVINSI A", "PROVINSI B", "PROVINSI C"],
-        )
+        provinsi_tujuan = DATA_CLIENT.get("provinsi_tujuan") or []
         for wilayah in provinsi_tujuan:
             widget_tabel = self.create_tabel_tab(wilayah)
             self.tabs_list.append(widget_tabel)
@@ -1279,9 +1122,6 @@ class TabBukuGudang(QWidget):
         self.refresh_session_ui()
         self.sesuaikan_tema_lokal()
 
-    def minta_approval_aksi(self, aksi, detail):
-        dialog = BukuGudangApprovalDialog(aksi, detail, self)
-        return dialog.exec() == QDialog.DialogCode.Accepted
 
     def _ambil_baris_terseleksi(self, tabel):
         """Ambil nomor baris yang dipilih tanpa bergantung pada mode fitur tertentu."""
@@ -1376,72 +1216,10 @@ class TabBukuGudang(QWidget):
             return None
         return hasil
 
-    def _cari_tab_invoice(self):
-        """Cari Tab Invoice yang mendukung pembukaan invoice tersimpan."""
-        win = self.window()
-        if not win:
-            return None
-
-        tab_invoice = getattr(win, "tab_invoice", None)
-        if callable(getattr(tab_invoice, "load_invoice_by_no", None)):
-            return tab_invoice
-
-        for widget in win.findChildren(QWidget):
-            if (
-                widget.__class__.__name__ == "TabInvoice"
-                and callable(getattr(widget, "load_invoice_by_no", None))
-            ):
-                return widget
-
-        for widget in win.findChildren(QWidget):
-            if (
-                callable(getattr(widget, "load_invoice_by_no", None))
-                and hasattr(widget, "tabel_item_invoice")
-            ):
-                return widget
-        return None
-
-    def _pindah_ke_tab_invoice(self, tab_invoice):
-        win = self.window()
-        if not win or not tab_invoice:
-            return False
-
-        tabs_utama = getattr(win, 'tabs_utama', None)
-        if isinstance(tabs_utama, QTabWidget) and tabs_utama.indexOf(tab_invoice) != -1:
-            tabs_utama.setCurrentWidget(tab_invoice)
-            return True
-
-        for tab_widget in win.findChildren(QTabWidget):
-            idx = tab_widget.indexOf(tab_invoice)
-            if idx != -1:
-                tab_widget.setCurrentIndex(idx)
-                return True
-
-        return False
-
     def _no_resi_dari_baris(self, tabel, row):
         item = tabel.item(row, self.KOL_RESI)
-        if item is None:
-            return ""
-        no_resi = item.data(self.ROLE_NO_RESI)
-        if no_resi:
-            return str(no_resi).strip()
-        teks = item.text().strip()
-        return teks if teks and not teks.startswith("↳") else ""
+        return str(item.data(self.ROLE_NO_RESI) or "").strip() if item is not None else ""
 
-    def _detail_id_dari_baris(self, tabel, row):
-        item = tabel.item(row, self.KOL_RESI)
-        return item.data(self.ROLE_DETAIL_ID) if item is not None else None
-
-    def _revision_dari_baris(self, tabel, row):
-        item = tabel.item(row, self.KOL_RESI)
-        if item is None:
-            return None
-        revision = item.data(self.ROLE_REVISION)
-        try:
-            return int(revision)
-        except (TypeError, ValueError):
-            return None
 
     def _konfigurasi_tabel_gudang(self, tabel):
         tabel.setColumnCount(len(self.HEADERS))
@@ -1628,7 +1406,7 @@ class TabBukuGudang(QWidget):
             filters.pop(db_service.BukuGudangFilter.STATUS_PENAGIHAN, None)
 
         return (
-            str(self._kode_cabang_aktif() or "PUSAT").strip().upper(),
+            self._kode_cabang_aktif(),
             str(tab_widget.wilayah or ""),
             tahun_query,
             filters,
@@ -1653,9 +1431,16 @@ class TabBukuGudang(QWidget):
         cabang, wilayah, tahun, _filters, _search_all_year = (
             self._parameter_query_buku_gudang(tab_widget)
         )
-        return db_service.ambil_fingerprint_data_buku_gudang(
-            cabang, wilayah, tahun
-        )
+        try:
+            return db_service.ambil_fingerprint_data_buku_gudang(
+                cabang, wilayah, tahun
+            )
+        except Exception:
+            logger.exception(
+                "[BukuGudang] Gagal mengambil fingerprint cache wilayah=%s tahun=%s",
+                wilayah, tahun,
+            )
+            return None
 
     def _periksa_cache_wilayah(self, tab_widget):
         fingerprint = self._ambil_fingerprint_wilayah(tab_widget)
@@ -1717,7 +1502,6 @@ class TabBukuGudang(QWidget):
             refresh_active
             and active_tab is not None
             and self.isVisible()
-            and getattr(self, "row_sedang_diedit", -1) == -1
         ):
             self.load_data(active_tab)
 
@@ -1733,23 +1517,6 @@ class TabBukuGudang(QWidget):
         self._pastikan_data_wilayah_dimuat(active_tab)
         self._jadwalkan_posisi_awal_bawah(active_tab)
 
-    def eventFilter(self, obj, event):
-        if isinstance(obj, (QLineEdit, QComboBox)):
-            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
-                if getattr(self, 'row_sedang_diedit', -1) != -1:
-                    self.refresh_session_ui()
-                    return True
-
-        if isinstance(obj, QLineEdit):
-            is_numeric = getattr(obj, 'is_numeric_col', False)
-            if event.type() == QEvent.Type.FocusIn:
-                if is_numeric and obj.text().strip() == "-":
-                    obj.setText("")
-            elif event.type() == QEvent.Type.FocusOut:
-                if is_numeric and obj.text().strip() == "":
-                    obj.setText("-")
-
-        return super().eventFilter(obj, event)
 
     def _tema_gelap_aktif(self):
         window = self.window()
@@ -1769,16 +1536,6 @@ class TabBukuGudang(QWidget):
         ).strip().lower()
         return tema_tersimpan == "dark"
 
-    def _sinkronkan_editor_inline(self, tabel):
-        row = getattr(self, "row_sedang_diedit", -1)
-        if row < 0 or row >= tabel.rowCount():
-            return
-
-        for column in range(self.KOL_PENGIRIM, self.KOL_KETERANGAN + 1):
-            editor = tabel.cellWidget(row, column)
-            if isinstance(editor, QLineEdit):
-                editor.setStyleSheet(self.inline_editor_style)
-                atur_editor_sel(editor)
 
     def _buat_style_buku_gudang(self, is_dark):
         styles = konversi_style_font_ke_point(
@@ -1789,15 +1546,12 @@ class TabBukuGudang(QWidget):
     def _terapkan_tema_ke_tabel(self, tabel, is_dark, styles):
         tabel.setUpdatesEnabled(False)
         try:
-            self._sinkronkan_editor_inline(tabel)
-
             z = zoom_helper.dapatkan_zoom_level(self.__class__.__name__)
             zoom_metrics = zoom_helper.dapatkan_metrik_zoom(z)
             terapkan_tema_tabel(
                 tabel,
                 is_dark,
                 font_size_pt=zoom_metrics.font_base_pt,
-                extra_stylesheet=self._tooltip_qss(is_dark),
             )
             perlu_geometri_awal = not getattr(
                 tabel,
@@ -1844,7 +1598,6 @@ class TabBukuGudang(QWidget):
             tabel,
             is_dark,
             font_size_pt=zoom_metrics.font_base_pt,
-            extra_stylesheet=self._tooltip_qss(is_dark),
         )
         zoom_helper.terapkan_zoom_tabel(
             tabel,
@@ -1863,7 +1616,6 @@ class TabBukuGudang(QWidget):
             is_dark = self._tema_gelap_aktif()
             if getattr(tabel, "_buku_gudang_theme_dark", None) != bool(is_dark):
                 styles_statis = self._buat_style_buku_gudang(is_dark)
-                self.inline_editor_style = styles_statis["inline_editor"]
                 self._terapkan_tema_ke_tabel(tabel, is_dark, styles_statis)
 
         self._pastikan_data_wilayah_dimuat(active_widget)
@@ -1882,7 +1634,6 @@ class TabBukuGudang(QWidget):
             pass
 
         styles_statis = self._buat_style_buku_gudang(is_dark)
-        self.inline_editor_style = styles_statis["inline_editor"]
 
         self.lbl_judul.setStyleSheet(styles_statis["lbl_judul"])
 
@@ -2068,10 +1819,11 @@ class TabBukuGudang(QWidget):
 
         if hasattr(self, "btn_bulan"):
             self.btn_bulan.setText(label)
-            daftar = ", ".join(NAMA_BULAN[nomor - 1] for nomor in pilihan)
-            self.btn_bulan.setToolTip(
-                f"Bulan terpilih: {daftar}" if daftar else "Tidak ada bulan terpilih"
-            )
+            if 1 < len(pilihan) < 12:
+                daftar = ", ".join(NAMA_BULAN[nomor - 1] for nomor in pilihan)
+                set_tooltip(self.btn_bulan, f"Bulan terpilih: {daftar}")
+            else:
+                set_tooltip(self.btn_bulan, "")
 
     def _on_checkbox_semua_bulan_changed(self, checked):
         if self._sinkronisasi_checkbox_bulan:
@@ -2176,7 +1928,10 @@ class TabBukuGudang(QWidget):
 
     @staticmethod
     def _kode_cabang_aktif():
-        return CURRENT_SESSION.get("kode_cabang", "PUSAT")
+        kode_cabang = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()
+        if not kode_cabang:
+            raise RuntimeError("Kode cabang belum tersedia pada sesi aktif.")
+        return kode_cabang
 
     def _buat_menu_buku_gudang(self):
         menu = QMenu()
@@ -2229,7 +1984,7 @@ class TabBukuGudang(QWidget):
             return editor
         if editor_type == "payment":
             editor = QComboBox()
-            editor.addItems(["TF (INVOICE)", "TF (RESI)", "CASH"])
+            editor.addItems(["", "TF (INVOICE)", "TF (RESI)", "CASH"])
             return editor
         return QLineEdit()
 
@@ -2247,6 +2002,25 @@ class TabBukuGudang(QWidget):
         layout = QVBoxLayout(container)
         layout.addWidget(QLabel(f"Filter {self.HEADERS[col]}:"))
         editor = self._buat_editor_filter(self.get_editor_type(col))
+        tab_widget = self._ambil_tab_widget_dari_tabel(tabel)
+        filter_key = self.FILTER_KEY_BY_COLUMN.get(col)
+        nilai_aktif = (
+            tab_widget.filter_data.get(filter_key)
+            if tab_widget is not None and filter_key is not None else None
+        )
+        if nilai_aktif not in (None, ""):
+            if isinstance(editor, QDateEdit):
+                tanggal_aktif = QDate.fromString(str(nilai_aktif), "yyyy-MM-dd")
+                if tanggal_aktif.isValid():
+                    editor.setDate(tanggal_aktif)
+            elif isinstance(editor, QComboBox):
+                index_aktif = editor.findText(
+                    str(nilai_aktif), Qt.MatchFlag.MatchFixedString
+                )
+                if index_aktif >= 0:
+                    editor.setCurrentIndex(index_aktif)
+            elif isinstance(editor, QLineEdit):
+                editor.setText(str(nilai_aktif))
         layout.addWidget(editor)
 
         action = QWidgetAction(menu)
@@ -2311,119 +2085,35 @@ class TabBukuGudang(QWidget):
         menu.close()
 
     def _jumlah_resi_context(self, tabel, row):
-        baris_awal = {item.row() for item in tabel.selectedItems()}
+        baris_awal = {
+            item.row() for item in tabel.selectedItems()
+            if not tabel.isRowHidden(item.row())
+        }
         if row not in baris_awal:
+            tabel.clearSelection()
             tabel.selectRow(row)
 
-        resi = {
-            self._no_resi_dari_baris(tabel, baris)
-            for baris in {item.row() for item in tabel.selectedItems()}
-            if self._no_resi_dari_baris(tabel, baris)
+        baris_terpilih = {
+            item.row() for item in tabel.selectedItems()
+            if not tabel.isRowHidden(item.row())
         }
+        resi = set()
+        for baris in baris_terpilih:
+            no_resi = self._no_resi_dari_baris(tabel, baris)
+            if no_resi:
+                resi.add(no_resi)
         return len(resi)
 
-    def _buat_action_context(self, menu, item, item_resi, row, jumlah_resi):
-        mode_normal = self.row_sedang_diedit == -1
-
+    def _buat_action_context(self, menu, item, jumlah_resi):
         if jumlah_resi > 1:
-            return (
-                None,
-                None,
-                None,
-                menu.addAction("✅ Tandai 'SELESAI' Massal") if mode_normal else None,
-                None,
-            )
+            return None, menu.addAction("✅ Tandai 'SELESAI' Massal")
 
-        no_invoice = (
-            str(item_resi.data(self.ROLE_INVOICE_NO) or "").strip().upper()
-            if item_resi else ""
-        )
-        action_lihat = menu.addAction("📄 Lihat Invoice") if mode_normal else None
-        if action_lihat:
-            action_lihat.setEnabled(bool(no_invoice))
-
-        return (
-            menu.addAction("✏️ Edit Baris Ini") if mode_normal else None,
-            menu.addAction("💾 Simpan Perubahan") if self.row_sedang_diedit == row else None,
-            menu.addAction("❌ Batalkan Edit") if self.row_sedang_diedit == row else None,
+        action_edit = menu.addAction("✏️ Edit Baris Ini")
+        action_selesai = (
             menu.addAction("✅ Tandai 'SELESAI'")
-            if item.column() == self.KOL_STATUS and mode_normal else None,
-            action_lihat,
+            if item.column() == self.KOL_STATUS else None
         )
-
-    def _actions_status_penagihan(self, menu, item, item_resi):
-        if item is None or item.column() != self.KOL_STATUS_PENAGIHAN or item_resi is None:
-            return {}
-        no_invoice = str(item_resi.data(self.ROLE_INVOICE_NO) or "").strip().upper()
-        if not no_invoice:
-            return {}
-
-        status = str(item_resi.data(self.ROLE_INVOICE_STATUS) or "").strip().upper()
-        menu.addSeparator()
-        action_lunas = menu.addAction("Tandai LUNAS")
-        action_macet = menu.addAction("Tandai MACET")
-        action_reset = menu.addAction("Kembalikan ke Belum Lunas")
-
-        action_lunas.setEnabled(status != StatusTagihan.LUNAS)
-        action_macet.setEnabled(status != StatusTagihan.MACET)
-        action_reset.setEnabled(status in {StatusTagihan.LUNAS, StatusTagihan.MACET})
-
-        return {
-            action_lunas: (no_invoice, StatusTagihan.LUNAS),
-            action_macet: (no_invoice, StatusTagihan.MACET),
-            action_reset: (no_invoice, StatusTagihan.BELUM_LUNAS),
-        }
-
-    def _konfirmasi_status_penagihan(self, no_invoice, status_baru):
-        if status_baru == "LUNAS":
-            pesan = (
-                f"Tandai Invoice {no_invoice} sebagai LUNAS?\n\n"
-                "Seluruh Resi aktif dalam Invoice ini akan otomatis ditandai SELESAI."
-            )
-        elif status_baru == "MACET":
-            pesan = (
-                f"Tandai Invoice {no_invoice} sebagai MACET?\n\n"
-                "Status Resi tidak akan diubah dan highlight merah akan menjadi prioritas."
-            )
-        else:
-            pesan = (
-                f"Kembalikan Invoice {no_invoice} ke BELUM LUNAS?\n\n"
-                "Status Resi yang sudah SELESAI tidak akan dibatalkan otomatis."
-            )
-        jawaban = QMessageBox.question(
-            self,
-            "Konfirmasi Status Penagihan",
-            pesan,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        return jawaban == QMessageBox.StandardButton.Yes
-
-    def ubah_status_penagihan_invoice(self, no_invoice, status_baru):
-        invoice = str(no_invoice or "").strip().upper()
-        status = str(getattr(status_baru, "value", status_baru) or "").strip().upper()
-        if not invoice or not self._konfirmasi_status_penagihan(invoice, status):
-            return False
-        try:
-            sukses, pesan = db_service.ubah_status_penagihan_invoice(
-                invoice, status, self._kode_cabang_aktif()
-            )
-            if not sukses:
-                QMessageBox.warning(
-                    self, "Status Penagihan", pesan or "Status penagihan gagal diperbarui."
-                )
-                return False
-            self.refresh_session_ui()
-            QMessageBox.information(
-                self, "Status Penagihan", pesan or f"Invoice {invoice} diperbarui."
-            )
-            return True
-        except Exception as error:
-            QMessageBox.critical(
-                self, "Error", f"Gagal mengubah status penagihan:\n{error}"
-            )
-            self.refresh_session_ui()
-            return False
+        return action_edit, action_selesai
 
     def buka_popup_edit_buku_gudang(self, tabel, row):
         try:
@@ -2436,6 +2126,7 @@ class TabBukuGudang(QWidget):
             header = snapshot["header"]
             data = {
                 **header,
+                "kode_cabang": cabang,
                 "no_resi": no_resi,
                 "wilayah": getattr(self._ambil_tab_widget_dari_tabel(tabel), "wilayah", ""),
                 "keterangan": header.get("ket_buku_gudang") or "",
@@ -2466,8 +2157,6 @@ class TabBukuGudang(QWidget):
                         "Perubahan belum tersimpan. Resi mungkin sudah berubah atau database gagal diakses. "
                         "Isian tetap ada di editor. Jika resi sudah berubah, tutup editor dan muat ulang tabel.",
                     )
-                else:
-                    self._autocomplete_cache.pop(cabang, None)
                 return berhasil
 
             hasil = open_buku_gudang_edit_popup(self, data, on_save=simpan)
@@ -2504,153 +2193,20 @@ class TabBukuGudang(QWidget):
             tabel.clearSelection()
             tabel.selectRow(row)
         menu = self._buat_menu_buku_gudang()
-        item_resi = tabel.item(row, self.KOL_RESI)
-        actions_penagihan = self._actions_status_penagihan(menu, item, item_resi)
         actions = self._buat_action_context(
-            menu, item, item_resi, row, self._jumlah_resi_context(tabel, row)
+            menu, item, self._jumlah_resi_context(tabel, row)
         )
         action = menu.exec(menu_global_pos)
         if action is None:
             return
 
-        if action in actions_penagihan:
-            no_invoice, status_baru = actions_penagihan[action]
-            self.ubah_status_penagihan_invoice(no_invoice, status_baru)
-            return
+        edit, selesai = actions
 
-        edit, simpan, batal, selesai, lihat_invoice = actions
-
-        if action == lihat_invoice:
-            no_invoice = (
-                str(item_resi.data(self.ROLE_INVOICE_NO) or "").strip()
-                if item_resi else ""
-            )
-            if no_invoice:
-                self.buka_invoice_dari_buku_gudang(no_invoice)
-        elif action == edit:
+        if action == edit:
             self.buka_popup_edit_buku_gudang(tabel, row)
-        elif action == simpan:
-            self.eksekusi_simpan_baris_ke_db(tabel, row)
-        elif action == batal:
-            self.refresh_session_ui()
         elif action == selesai:
             self.tandai_selesai_massal(tabel)
 
-    def _pasang_validator_editor_inline(self, editor, col):
-        if col == self.KOL_KOLI:
-            editor.setValidator(
-                get_integer_validator(parent=editor, minimum=0, maximum=999_999)
-            )
-        elif col == self.KOL_ONGKIR:
-            editor.setValidator(
-                get_integer_validator(parent=editor, minimum=0, maximum=2_147_483_647)
-            )
-        elif col in self.KOLOM_DESIMAL:
-            editor.setValidator(
-                get_decimal_validator(
-                    parent=editor,
-                    decimals=2,
-                    minimum=0.0,
-                    maximum=999_999_999.99,
-                )
-            )
-        else:
-            editor.textChanged.connect(
-                lambda _, le=editor: paksa_kapital_lineedit(le)
-            )
-
-    def _ambil_autocomplete_nama_buku_gudang(self):
-        cabang = self._kode_cabang_aktif()
-        sekarang = perf_counter()
-        cache = self._autocomplete_cache.get(cabang)
-        if cache is not None and (sekarang - cache[0]) < self.AUTOCOMPLETE_CACHE_TTL:
-            return cache[1]
-
-        try:
-            pengirim, penerima = db_service.ambil_data_autocomplete(cabang)
-        except Exception:
-            return [], []
-
-        def normalisasi(data):
-            return sorted({
-                str(item).strip().upper()
-                for item in (data or [])
-                if str(item).strip()
-            })
-
-        hasil = (normalisasi(pengirim), normalisasi(penerima))
-        self._autocomplete_cache[cabang] = (sekarang, hasil)
-        return hasil
-
-    @staticmethod
-    def _pasang_autocomplete_nama(editor, daftar_nama):
-        if not isinstance(editor, QLineEdit) or not daftar_nama:
-            return
-
-        completer = QCompleter(daftar_nama, editor)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        completer.setFilterMode(Qt.MatchFlag.MatchStartsWith)
-        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
-        completer.setMaxVisibleItems(BUKU_GUDANG_AUTOCOMPLETE_MAX_VISIBLE_ITEMS)
-        editor.setCompleter(completer)
-        editor.textEdited.connect(
-            lambda text, c=completer: c.complete() if str(text).strip() else None
-        )
-
-    def _buat_editor_inline(self, tabel, row, col, teks_asal):
-        if col == self.KOL_PAYMENT:
-            editor = QComboBox()
-            editor.addItems(["", "TF (INVOICE)", "TF (RESI)", "CASH"])
-            editor.setCurrentText(db_service.normalisasi_metode_pembayaran(teks_asal, default=""))
-            editor.activated.connect(lambda: self.eksekusi_simpan_baris_ke_db(tabel, row))
-        else:
-            editor = QLineEdit()
-            editor.is_numeric_col = col in self.KOLOM_NUMERIK
-            teks = teks_asal.strip()
-            editor.setText("" if editor.is_numeric_col and teks == "-" else (
-                teks.replace(".", "") if editor.is_numeric_col else teks
-            ))
-            editor.setStyleSheet(getattr(self, "inline_editor_style", ""))
-            atur_editor_sel(editor)
-            self._pasang_validator_editor_inline(editor, col)
-            editor.returnPressed.connect(lambda: self.eksekusi_simpan_baris_ke_db(tabel, row))
-
-        editor.installEventFilter(self)
-        return editor
-
-    def aktifkan_mode_edit_baris(self, tabel, row):
-        item_resi = tabel.item(row, self.KOL_RESI)
-        details = item_resi.data(self.ROLE_DETAIL_ROWS) if item_resi else []
-        if len(details or []) > 1:
-            self.buka_popup_edit_buku_gudang(tabel, row)
-            return
-        self.row_sedang_diedit = row
-        is_parent = True
-        pengirim_autocomplete, penerima_autocomplete = (
-            self._ambil_autocomplete_nama_buku_gudang()
-            if is_parent
-            else ([], [])
-        )
-        kolom_edit = (
-            range(self.KOL_PENGIRIM, self.KOL_KETERANGAN + 1)
-            if is_parent
-            else range(self.KOL_NAMA_BARANG, self.KOL_CBM + 1)
-        )
-        for col in kolom_edit:
-            item = tabel.item(row, col)
-            editor = self._buat_editor_inline(
-                tabel, row, col, item.text() if item else ""
-            )
-            if col == self.KOL_PENGIRIM:
-                self._pasang_autocomplete_nama(editor, pengirim_autocomplete)
-            elif col == self.KOL_PENERIMA:
-                self._pasang_autocomplete_nama(editor, penerima_autocomplete)
-            tabel.setCellWidget(row, col, editor)
-
-        kolom_fokus = self.KOL_PENGIRIM if is_parent else self.KOL_NAMA_BARANG
-        editor_awal = tabel.cellWidget(row, kolom_fokus)
-        if editor_awal:
-            editor_awal.setFocus()
 
     @staticmethod
     def _teks_status_penagihan(no_invoice, status):
@@ -2664,32 +2220,6 @@ class TabBukuGudang(QWidget):
             if not str(no_invoice or "").strip()
             else "BELUM LUNAS"
         )
-
-    @staticmethod
-    def _tooltip_qss(is_dark):
-        return get_buku_gudang_tooltip_style(is_dark)
-
-    def buka_invoice_dari_buku_gudang(self, no_invoice):
-        invoice = str(no_invoice or "").strip().upper()
-        if not invoice:
-            return False
-        tab_invoice = self._cari_tab_invoice()
-        if tab_invoice is None or not hasattr(tab_invoice, "load_invoice_by_no"):
-            QMessageBox.critical(
-                self,
-                "Tab Invoice Tidak Ditemukan",
-                "Tab Invoice tidak ditemukan atau tidak mendukung pembukaan invoice langsung.",
-            )
-            return False
-        if not tab_invoice.load_invoice_by_no(invoice):
-            return False
-        if not self._pindah_ke_tab_invoice(tab_invoice):
-            QMessageBox.information(
-                self,
-                "Invoice Dibuka",
-                f"Invoice {invoice} sudah dimuat, tetapi tab utama tidak dapat dipindahkan otomatis.",
-            )
-        return True
 
     def _format_cell_buku_gudang(self, data, col, wilayah):
         if col == self.KOL_KOTA_TUJUAN:
@@ -2776,20 +2306,28 @@ class TabBukuGudang(QWidget):
 
     def _isi_baris_tabel(self, tabel, wilayah, detail_rows, target_row=None):
         """Siapkan satu record model untuk satu resi, tanpa QTableWidgetItem per sel."""
+        if not detail_rows:
+            raise ValueError("Grup Resi tidak memiliki baris detail untuk ditampilkan.")
+        expected_columns = int(DBIndex.NAMA_KAPAL) + 1
+        if any(len(detail) < expected_columns for detail in detail_rows):
+            raise ValueError(
+                f"Struktur data Buku Gudang tidak lengkap; diperlukan {expected_columns} kolom."
+            )
+
         row = detail_rows[0]
         pos = tabel.rowCount() if target_row is None else target_row
         if target_row is None:
             tabel.insertRow(pos)
 
-        def val(idx, default=""):
-            return row[idx] if len(row) > idx and row[idx] is not None else default
+        def val(idx):
+            return row[idx]
 
-        no_resi = str(val(DBIndex.RESI)).strip()
-        detail_id = val(DBIndex.DETAIL_ID, None)
-        revision = int(val(DBIndex.REVISION, 0))
-        no_invoice = str(val(DBIndex.NO_INVOICE)).strip().upper()
-        status_invoice = str(val(DBIndex.STATUS_INVOICE)).strip().upper()
-        status_resi = str(val(DBIndex.STATUS_RESI)).strip().upper()
+        no_resi = str(val(DBIndex.RESI) or "").strip()
+        if not no_resi:
+            raise ValueError("Data Buku Gudang memiliki nomor Resi kosong.")
+        no_invoice = str(val(DBIndex.NO_INVOICE) or "").strip().upper()
+        status_invoice = str(val(DBIndex.STATUS_INVOICE) or "").strip().upper()
+        status_resi = str(val(DBIndex.STATUS_RESI) or "").strip().upper()
         status_penagihan = self._teks_status_penagihan(no_invoice, status_invoice)
 
         values = (
@@ -2804,7 +2342,6 @@ class TabBukuGudang(QWidget):
         )
 
         display_values = []
-        tooltips = {}
         kolom_detail = self.KOLOM_DETAIL_DB
         for col, data in enumerate(values):
             idx = kolom_detail.get(col)
@@ -2816,8 +2353,6 @@ class TabBukuGudang(QWidget):
                     for detail in detail_rows
                 ]
                 tampil = "\n".join(detail_values)
-                if len(detail_rows) > 1:
-                    tooltips[col] = " • ".join(detail_values)
             else:
                 tampil = self._format_cell_buku_gudang(data, col, wilayah)
                 if col == self.KOL_TRUK:
@@ -2831,17 +2366,12 @@ class TabBukuGudang(QWidget):
 
         roles = {
             self.ROLE_NO_RESI: no_resi,
-            self.ROLE_DETAIL_ID: detail_id,
-            self.ROLE_REVISION: revision,
-            self.ROLE_INVOICE_NO: no_invoice,
-            self.ROLE_INVOICE_STATUS: status_invoice,
             self.ROLE_STATUS_HIGHLIGHT: f"{status_invoice}|{status_resi}",
+            self.ROLE_DETAIL_COUNT: len(detail_rows),
             self.ROLE_SEARCH_TEXT: " ".join(display_values).replace("\n", " ").casefold(),
         }
-        if len(detail_rows) > 1:
-            roles[self.ROLE_DETAIL_ROWS] = detail_rows
 
-        tabel.setRowData(pos, display_values, roles, tooltips)
+        tabel.setRowData(pos, display_values, roles)
 
     @db_service.profile_performance("BukuGudang.save_table_state", threshold=0.025)
     def _simpan_state_tabel(self, tabel):
@@ -3168,7 +2698,6 @@ class TabBukuGudang(QWidget):
             invalidated_during_load
             and self.isVisible()
             and self.tabs_wilayah.currentWidget() is tab_widget
-            and getattr(self, "row_sedang_diedit", -1) == -1
         ):
             tab_widget_ref = ref(tab_widget)
             QTimer.singleShot(
@@ -3318,36 +2847,6 @@ class TabBukuGudang(QWidget):
                 target.setUpdatesEnabled(enabled)
                 target.viewport().update()
 
-    def _nilai_editor_baris(self, tabel, row, col):
-        widget = tabel.cellWidget(row, col)
-        if isinstance(widget, QComboBox):
-            return widget.currentText().strip().upper()
-        return widget.text().strip().upper() if widget else ""
-
-    def _normalisasi_update_baris(self, tabel, row, col, val):
-        if col in (*self.KOLOM_DESIMAL, self.KOL_ONGKIR) and val in {"", "-"}:
-            val = "0"
-        elif col == self.KOL_KOLI and val == "-":
-            val = ""
-
-        if col == self.KOL_ONGKIR:
-            return str(rupiah_to_int(val))
-        if col in self.KOLOM_DESIMAL:
-            return str(angka_indonesia_to_decimal(val))
-        if col == self.KOL_KOTA_TUJUAN:
-            tab_widget = self._ambil_tab_widget_dari_tabel(tabel)
-            wilayah = str(getattr(tab_widget, "wilayah", "")).strip().upper()
-            if wilayah and wilayah not in val:
-                return f"{wilayah} - {val}" if val else wilayah
-        return val
-
-    def _kumpulkan_update_baris(self, tabel, row):
-        return {
-            field: self._normalisasi_update_baris(
-                tabel, row, col, self._nilai_editor_baris(tabel, row, col)
-            )
-            for col, field in self.KOLOM_DB.items()
-        }
 
     @staticmethod
     def _pesan_proteksi_invoice(no_resi, teks_invoice, perubahan_finansial):
@@ -3402,95 +2901,6 @@ class TabBukuGudang(QWidget):
         )
         return jawaban == QMessageBox.StandardButton.Yes
 
-    def _updates_editor_baris(self, tabel, row, is_parent):
-        if is_parent:
-            return self._kumpulkan_update_baris(tabel, row)
-
-        return {
-            self.KOLOM_DB[col]: self._normalisasi_update_baris(
-                tabel, row, col, self._nilai_editor_baris(tabel, row, col)
-            )
-            for col in (
-                self.KOL_NAMA_BARANG,
-                self.KOL_KOLI,
-                self.KOL_BERAT,
-                self.KOL_CBM,
-            )
-        }
-
-    def _tampilkan_gagal_simpan_baris(self, no_resi, revision_awal):
-        revision_sekarang = None
-        try:
-            detail = db_service.ambil_detail_resi(no_resi)
-            if detail and len(detail) > 20:
-                revision_sekarang = int(detail[20] or 0)
-        except Exception:
-            pass
-        konflik = (
-            revision_awal is not None
-            and revision_sekarang is not None
-            and revision_sekarang != revision_awal
-        )
-        if konflik:
-            QMessageBox.warning(
-                self,
-                "Data Resi Berubah",
-                "Data Resi telah berubah dari modul lain. "
-                "Data akan dimuat ulang sebelum Anda mengedit kembali.",
-            )
-        else:
-            QMessageBox.critical(
-                self,
-                "Gagal Menyimpan",
-                f"Perubahan data Resi {no_resi} tidak tersimpan. "
-                "Data mungkin sudah tidak tersedia atau database menolak pembaruan.",
-            )
-        self.refresh_session_ui()
-
-    def eksekusi_simpan_baris_ke_db(self, tabel, row):
-        if self.row_sedang_diedit == -1:
-            return
-
-        no_resi = self._no_resi_dari_baris(tabel, row)
-        if not no_resi:
-            QMessageBox.warning(
-                self, "Peringatan", "Nomor resi pada baris yang diedit tidak tersedia."
-            )
-            self.refresh_session_ui()
-            return
-
-        item_resi = tabel.item(row, self.KOL_RESI)
-        is_parent = True
-        detail_id = self._detail_id_dari_baris(tabel, row)
-
-        try:
-            updates = self._updates_editor_baris(tabel, row, is_parent)
-            payload = {
-                key: updates[key]
-                for key in ("nama_barang", "koli", "berat", "cbm")
-                if key in updates
-            }
-            if not self._konfirmasi_edit_resi_terinvoice(no_resi, updates):
-                return
-
-            revision_awal = self._revision_dari_baris(tabel, row)
-            berhasil = db_service.update_baris_buku_gudang(
-                no_resi,
-                self._kode_cabang_aktif(),
-                updates,
-                payload,
-                detail_id=detail_id,
-                expected_revision=revision_awal,
-            )
-            if not berhasil:
-                self._tampilkan_gagal_simpan_baris(no_resi, revision_awal)
-                return
-
-            self.refresh_session_ui()
-            QMessageBox.information(self, "Sukses", f"Data Resi {no_resi} berhasil disimpan!")
-        except Exception as error:
-            QMessageBox.critical(self, "Error", f"Gagal: {error}")
-            self.refresh_session_ui()
 
     def _resi_terpilih_terlihat(self, tabel):
         return sorted({
@@ -3517,6 +2927,7 @@ class TabBukuGudang(QWidget):
             "Konfirmasi",
             f"Tandai {len(resi_list)} resi menjadi SELESAI?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if jawaban != QMessageBox.StandardButton.Yes:
             return
@@ -3544,7 +2955,6 @@ class TabBukuGudang(QWidget):
     @db_service.profile_performance("BukuGudang.refresh_session_ui", threshold=0.025)
     def refresh_session_ui(self):
         """Paksa refresh setelah aksi/perubahan sesi, bukan saat navigasi tab."""
-        self.row_sedang_diedit = -1
         for tab_widget in self.tabs_list:
             tab_widget._buku_gudang_cache_stale = True
             tab_widget._buku_gudang_loaded_signature = None
@@ -3645,11 +3055,9 @@ class BukuGudangEditDialog(QDialog):
         self.data = data or {}
         self._on_save = on_save
         self._hasil = None
-        self._kode_cabang = str(
-            self.data.get("kode_cabang")
-            or CURRENT_SESSION.get("kode_cabang", "PUSAT")
-            or "PUSAT"
-        ).strip().upper()
+        self._kode_cabang = str(self.data.get("kode_cabang") or "").strip().upper()
+        if not self._kode_cabang:
+            raise RuntimeError("Kode cabang tidak tersedia untuk editor Buku Gudang.")
         self._pengirim_contact_name = str(self.data.get("pengirim") or "").strip().upper()
         self._penerima_contact_name = str(self.data.get("penerima") or "").strip().upper()
         self._pengirim_name_dirty = False
@@ -3959,6 +3367,10 @@ class BukuGudangEditDialog(QDialog):
     def _terapkan_total_manual(self):
         if self._mode_total_ongkir != "manual":
             return
+        if not self.total_ongkir.text().strip():
+            self._mode_total_ongkir = "auto"
+            self._kalkulasi_ongkir_otomatis()
+            return
         self._set_total_ongkir_programatis(
             self._total_setelah_ppn(self._subtotal_manual_ongkir)
         )
@@ -3968,7 +3380,6 @@ class BukuGudangEditDialog(QDialog):
             self._terapkan_total_manual()
         elif self._mode_total_ongkir == "auto":
             self._kalkulasi_ongkir_otomatis()
-            return
         else:
             # Saat pengguna mengganti jenis pajak tanpa mengubah tarif, gunakan
             # subtotal tersimpan agar total tidak dihitung dari angka total lama.
@@ -4009,7 +3420,7 @@ class BukuGudangEditDialog(QDialog):
         self._kalkulasi_ongkir_otomatis()
 
     def _detail_diubah(self, item):
-        if item is not None and item.column() in (3, 4):
+        if item is None or item.column() in (3, 4):
             if rupiah_to_int(self.ongkir_per_kg.text()) or rupiah_to_int(self.ongkir_per_cbm.text()):
                 self._mode_total_ongkir = "auto"
                 self._kalkulasi_ongkir_otomatis()
@@ -4095,8 +3506,17 @@ class BukuGudangEditDialog(QDialog):
     def _isi_kontak_awal_dari_master(self):
         """Isi field kosong dari master tanpa menimpa nilai yang tersimpan pada resi."""
         nama_pengirim = self._normalisasi_nama_kontak(self.pengirim.text())
-        if nama_pengirim:
-            detail = db_service.ambil_detail_pengirim(nama_pengirim, self._kode_cabang)
+        if nama_pengirim and any(
+            not editor.text().strip()
+            for editor in (self.hp_pengirim, self.alamat_pengirim, self.kota_asal)
+        ):
+            try:
+                detail = db_service.ambil_detail_pengirim(
+                    nama_pengirim, self._kode_cabang
+                )
+            except Exception:
+                logger.exception("[BukuGudangEdit] Gagal membaca master pengirim awal.")
+                detail = None
             if detail:
                 nilai = (detail[0], detail[1], detail[2])
                 for editor, value in zip(
@@ -4106,8 +3526,19 @@ class BukuGudangEditDialog(QDialog):
                         editor.setText(str(value).strip().upper() if editor is not self.hp_pengirim else str(value).strip())
 
         nama_penerima = self._normalisasi_nama_kontak(self.penerima.text())
-        if nama_penerima:
-            detail = db_service.ambil_detail_penerima(nama_penerima, self._kode_cabang)
+        if nama_penerima and any(
+            not editor.text().strip()
+            for editor in (
+                self.hp_penerima, self.alamat_penerima, self.kota_tujuan
+            )
+        ):
+            try:
+                detail = db_service.ambil_detail_penerima(
+                    nama_penerima, self._kode_cabang
+                )
+            except Exception:
+                logger.exception("[BukuGudangEdit] Gagal membaca master penerima awal.")
+                detail = None
             if detail:
                 hp, alamat, kota, provinsi = detail
                 if not self.hp_penerima.text().strip() and hp:
@@ -4119,46 +3550,68 @@ class BukuGudangEditDialog(QDialog):
                 if not self._wilayah_tujuan and provinsi:
                     self._atur_wilayah_tujuan(provinsi)
 
-    def _pilih_pengirim_master(self, nama):
+    def _pilih_pengirim_master(self, nama, detail=None):
         nama = self._normalisasi_nama_kontak(nama)
+        if not nama:
+            return
+        if detail is None:
+            try:
+                detail = db_service.ambil_detail_pengirim(nama, self._kode_cabang)
+            except Exception:
+                logger.exception("[BukuGudangEdit] Gagal mengambil detail pengirim dari master.")
+                QMessageBox.warning(
+                    self, "Master Pengirim",
+                    "Detail pengirim belum dapat dimuat. Isian yang ada tidak diubah.",
+                )
+                return
+
         self.pengirim.setText(nama)
         if nama != self._pengirim_contact_name:
             self.hp_pengirim.clear()
             self.alamat_pengirim.clear()
             self.kota_asal.clear()
-        detail = db_service.ambil_detail_pengirim(nama, self._kode_cabang)
-        if not detail:
-            return
-        hp, alamat, kota = detail
-        if hp:
-            self.hp_pengirim.setText(str(hp).strip())
-        if alamat:
-            self.alamat_pengirim.setText(str(alamat).strip().upper())
-        if kota:
-            self.kota_asal.setText(str(kota).strip().upper())
+        if detail:
+            hp, alamat, kota = detail
+            if hp:
+                self.hp_pengirim.setText(str(hp).strip())
+            if alamat:
+                self.alamat_pengirim.setText(str(alamat).strip().upper())
+            if kota:
+                self.kota_asal.setText(str(kota).strip().upper())
         self._pengirim_contact_name = nama
         self._pengirim_name_dirty = False
 
-    def _pilih_penerima_master(self, nama):
+    def _pilih_penerima_master(self, nama, detail=None):
         nama = self._normalisasi_nama_kontak(nama)
+        if not nama:
+            return
+        if detail is None:
+            try:
+                detail = db_service.ambil_detail_penerima(nama, self._kode_cabang)
+            except Exception:
+                logger.exception("[BukuGudangEdit] Gagal mengambil detail penerima dari master.")
+                QMessageBox.warning(
+                    self, "Master Penerima",
+                    "Detail penerima belum dapat dimuat. Isian yang ada tidak diubah.",
+                )
+                return
+
         self.penerima.setText(nama)
         if nama != self._penerima_contact_name:
             self.hp_penerima.clear()
             self.alamat_penerima.clear()
             self.kota_tujuan.clear()
             self._atur_wilayah_tujuan("")
-        detail = db_service.ambil_detail_penerima(nama, self._kode_cabang)
-        if not detail:
-            return
-        hp, alamat, kota, provinsi = detail
-        if hp:
-            self.hp_penerima.setText(str(hp).strip())
-        if alamat:
-            self.alamat_penerima.setText(str(alamat).strip().upper())
-        if kota:
-            self.kota_tujuan.setText(str(kota).strip().upper())
-        if provinsi:
-            self._atur_wilayah_tujuan(provinsi)
+        if detail:
+            hp, alamat, kota, provinsi = detail
+            if hp:
+                self.hp_penerima.setText(str(hp).strip())
+            if alamat:
+                self.alamat_penerima.setText(str(alamat).strip().upper())
+            if kota:
+                self.kota_tujuan.setText(str(kota).strip().upper())
+            if provinsi:
+                self._atur_wilayah_tujuan(provinsi)
         self._penerima_contact_name = nama
         self._penerima_name_dirty = False
 
@@ -4176,9 +3629,18 @@ class BukuGudangEditDialog(QDialog):
         if nama == self._pengirim_contact_name:
             self._pengirim_name_dirty = False
             return
-        detail = db_service.ambil_detail_pengirim(nama, self._kode_cabang)
+        try:
+            detail = db_service.ambil_detail_pengirim(nama, self._kode_cabang)
+        except Exception:
+            logger.exception("[BukuGudangEdit] Lookup pengirim gagal saat editingFinished.")
+            self._pengirim_name_dirty = False
+            QMessageBox.warning(
+                self, "Master Pengirim",
+                "Master pengirim belum dapat diperiksa. Pastikan detail kontak sebelum menyimpan.",
+            )
+            return
         if detail:
-            self._pilih_pengirim_master(nama)
+            self._pilih_pengirim_master(nama, detail)
         else:
             self.hp_pengirim.clear()
             self.alamat_pengirim.clear()
@@ -4201,9 +3663,18 @@ class BukuGudangEditDialog(QDialog):
         if nama == self._penerima_contact_name:
             self._penerima_name_dirty = False
             return
-        detail = db_service.ambil_detail_penerima(nama, self._kode_cabang)
+        try:
+            detail = db_service.ambil_detail_penerima(nama, self._kode_cabang)
+        except Exception:
+            logger.exception("[BukuGudangEdit] Lookup penerima gagal saat editingFinished.")
+            self._penerima_name_dirty = False
+            QMessageBox.warning(
+                self, "Master Penerima",
+                "Master penerima belum dapat diperiksa. Pastikan detail kontak sebelum menyimpan.",
+            )
+            return
         if detail:
-            self._pilih_penerima_master(nama)
+            self._pilih_penerima_master(nama, detail)
         else:
             self.hp_penerima.clear()
             self.alamat_penerima.clear()
@@ -4246,7 +3717,7 @@ class BukuGudangEditDialog(QDialog):
         if row >= 0:
             self.table_detail.removeRow(row)
             self._perbarui_nomor_detail()
-            self._detail_diubah(self.table_detail.item(0, 3) if self.table_detail.rowCount() else None)
+            self._detail_diubah(None)
 
     def get_data(self):
         from math import isfinite
