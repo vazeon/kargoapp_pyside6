@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import CURRENT_SESSION, DATA_CLIENT
+from config import CURRENT_SESSION, DATA_CLIENT, BRANCH_ACCESS_VIEW
 
 from delegates.status_delegate import (
     StatusColorDelegate,
@@ -621,6 +621,7 @@ class TabManifest(QWidget):
 
     def __init__(self):
         super().__init__()
+        self._branch_access_mode = "FULL"
         self.is_edit_mode = False
         self.edit_manifest_id = ""
         self._tanggal_edit_manifest = ""
@@ -2583,6 +2584,17 @@ class TabManifest(QWidget):
             if keyword and parent_visible:
                 parent.setExpanded(True)
 
+    def set_branch_access_mode(self, mode):
+        """Atur akses edit Manifest mengikuti mode akses cabang aktif."""
+        self._branch_access_mode = str(mode or "FULL").strip().upper()
+        if self._branch_view_only() and self.is_edit_mode:
+            self.batal_edit()
+
+    def _branch_view_only(self):
+        return self._branch_access_mode in {
+            BRANCH_ACCESS_VIEW, "VIEW ONLY", "VIEW_ONLY",
+        }
+
     def buka_menu_klik_kanan_histori(self, pos):
         item = self.list_histori.itemAt(pos)
         if not item or not item.parent():
@@ -2599,7 +2611,11 @@ class TabManifest(QWidget):
         menu.setStyleSheet(styles["menu_histori"])
         act_print = menu.addAction("Preview")
         act_edit = menu.addAction("Edit")
+        if self._branch_view_only():
+            act_edit.setEnabled(False)
         action = menu.exec(self.list_histori.viewport().mapToGlobal(pos))
+        if action is None:
+            return
         data = self._data_dari_item_histori(item)
 
         if action == act_print:
@@ -2666,6 +2682,8 @@ class TabManifest(QWidget):
         note_manifest="",
         tanggal_manifest="",
     ):
+        if self._branch_view_only():
+            return
         m_id = str(m_id or "").strip().upper()
         if not m_id:
             QMessageBox.warning(self, "Peringatan", "Nomor manifest tidak valid.")

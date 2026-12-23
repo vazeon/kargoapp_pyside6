@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
-from config import CURRENT_SESSION, DATA_CLIENT
+from config import CURRENT_SESSION, DATA_CLIENT, BRANCH_ACCESS_VIEW
 
 import services.database_service as db_service
 from services.export.dialogs import BukuGudangExportDialog
@@ -998,6 +998,7 @@ class TabBukuGudang(QWidget):
     }
     def __init__(self):
         super().__init__()
+        self._branch_access_mode = "FULL"
         self.tabs_list = []
         self._show_event_pertama = True
         self._tabel_lebar_pending = None
@@ -2104,18 +2105,34 @@ class TabBukuGudang(QWidget):
                 resi.add(no_resi)
         return len(resi)
 
+    def set_branch_access_mode(self, mode):
+        """Atur tindakan tulis Buku Gudang sesuai mode akses cabang aktif."""
+        self._branch_access_mode = str(mode or "FULL").strip().upper()
+
+    def _branch_view_only(self):
+        return self._branch_access_mode in {
+            BRANCH_ACCESS_VIEW, "VIEW ONLY", "VIEW_ONLY",
+        }
+
     def _buat_action_context(self, menu, item, jumlah_resi):
+        view_only = self._branch_view_only()
         if jumlah_resi > 1:
-            return None, menu.addAction("✅ Tandai 'SELESAI' Massal")
+            action_massal = menu.addAction("✅ Tandai 'SELESAI' Massal")
+            action_massal.setEnabled(not view_only)
+            return None, action_massal
 
         action_edit = menu.addAction("✏️ Edit Baris Ini")
-        action_selesai = (
-            menu.addAction("✅ Tandai 'SELESAI'")
-            if item.column() == self.KOL_STATUS else None
-        )
+        action_edit.setEnabled(not view_only)
+
+        action_selesai = None
+        if item.column() == self.KOL_STATUS:
+            action_selesai = menu.addAction("✅ Tandai 'SELESAI'")
+            action_selesai.setEnabled(not view_only)
         return action_edit, action_selesai
 
     def buka_popup_edit_buku_gudang(self, tabel, row):
+        if self._branch_view_only():
+            return
         try:
             no_resi = self._no_resi_dari_baris(tabel, row)
             cabang = self._kode_cabang_aktif()
@@ -2912,6 +2929,8 @@ class TabBukuGudang(QWidget):
         })
 
     def tandai_selesai_massal(self, tabel):
+        if self._branch_view_only():
+            return
         resi_list = self._resi_terpilih_terlihat(tabel)
         if not resi_list:
             QMessageBox.warning(

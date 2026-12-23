@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import CURRENT_SESSION
+from config import CURRENT_SESSION, BRANCH_ACCESS_VIEW
 import services.database_service as db_service
 from services.export.dialogs import ExportDialogs, ResiExportDialog
 from services.export.manager import ExportManager
@@ -238,6 +238,7 @@ class TabResi(QWidget):
 
     def __init__(self):
         super().__init__()
+        self._branch_access_mode = "FULL"
         self.kode_cabang = self._kode_cabang_aktif()
         self.settings = QSettings(
             ORGANIZATION_NAME,
@@ -3015,6 +3016,15 @@ class TabResi(QWidget):
         else:
             QMessageBox.critical(self, "Error SQL", f"Gagal simpan: {error}")
 
+    def set_branch_access_mode(self, mode):
+        """Atur akses edit Resi mengikuti mode akses cabang aktif."""
+        self._branch_access_mode = str(mode or "FULL").strip().upper()
+
+    def _branch_view_only(self):
+        return self._branch_access_mode in {
+            BRANCH_ACCESS_VIEW, "VIEW ONLY", "VIEW_ONLY",
+        }
+
     def _tampilkan_context_menu_histori(self, pos):
         item = self.list_histori.itemAt(pos)
         if item is None or item.parent() is None:
@@ -3029,13 +3039,15 @@ class TabResi(QWidget):
         aksi_audit = None
         if not is_offline_draft:
             aksi_edit = menu.addAction("Edit")
+            if self._branch_view_only():
+                aksi_edit.setEnabled(False)
             menu.addSeparator()
             aksi_audit = menu.addAction("Riwayat Perubahan")
         aksi = menu.exec(self.list_histori.viewport().mapToGlobal(pos))
 
         if aksi is aksi_view:
             self.munculkan_preview(item)
-        elif aksi_edit is not None and aksi is aksi_edit:
+        elif aksi is aksi_edit and aksi_edit is not None:
             self.mulai_edit_resi(item)
         elif aksi_audit is not None and aksi is aksi_audit:
             self.tampilkan_riwayat_perubahan(item)
@@ -3425,6 +3437,8 @@ class TabResi(QWidget):
             self._subtotal_manual_ongkir = subtotal_db
 
     def mulai_edit_resi(self, item):
+        if self._branch_view_only():
+            return
         no_resi = self._ambil_no_resi_dari_item(item)
         if not no_resi:
             return

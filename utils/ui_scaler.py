@@ -6,6 +6,7 @@ import re
 from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QSize, QTimer
+from shiboken6 import getCppPointer as _shiboken_get_cpp_pointer
 from shiboken6 import isValid as _shiboken_is_valid
 
 from PySide6.QtWidgets import (
@@ -44,6 +45,7 @@ _EXPLICIT_GEOMETRY = "_ui_scaler_explicit_geometry"
 _SCREEN_CONNECTED = "_ui_scaler_screen_connected"
 _MIN_RENDER_W = "_ui_scaler_min_width"
 _MIN_RENDER_H = "_ui_scaler_min_height"
+_LAYOUT_CONTENT_SIGNATURE = "_ui_scaler_layout_content_signature"
 
 _GEOMETRY_QSS_PROPERTIES = {
     "padding",
@@ -232,6 +234,42 @@ def _layout_dalam_message_box(layout: QLayout) -> bool:
     return False
 
 
+def _qt_cpp_identity(obj: object) -> int:
+    """Identitas C++ stabil meski wrapper Python dibuat ulang oleh Shiboken."""
+    pointers = _shiboken_get_cpp_pointer(obj)
+    return int(pointers[0]) if pointers else 0
+
+
+def _layout_content_signature(layout: QLayout) -> str:
+    """Identitas item layout untuk mendeteksi perubahan struktur tanpa sweep ulang."""
+    count = layout.count()
+    parts = [str(count)]
+    for index in range(count):
+        item = layout.itemAt(index)
+        if item is None:
+            parts.append(f"empty:{index}")
+            continue
+
+        widget = item.widget()
+        if widget is not None:
+            parts.append(f"widget:{_qt_cpp_identity(widget)}")
+            continue
+
+        child_layout = item.layout()
+        if child_layout is not None:
+            parts.append(f"layout:{_qt_cpp_identity(child_layout)}")
+            continue
+
+        spacer = item.spacerItem()
+        if spacer is not None:
+            parts.append(f"spacer:{_qt_cpp_identity(spacer)}")
+            continue
+
+        parts.append(f"item:{index}")
+
+    return "|".join(parts)
+
+
 def _qt_object_alive(obj: QObject) -> bool:
     """Periksa validitas wrapper Qt melalui Shiboken."""
     return isinstance(obj, QObject) and bool(_shiboken_is_valid(obj))
@@ -307,6 +345,36 @@ class ResponsiveUIScaler(QObject):
     def _on_screen_changed(self, *_args) -> None:
         self.schedule_apply()
 
+    def _widget_has_unprocessed_layout_structure(self, widget: QObject) -> bool:
+        if not isinstance(widget, QWidget):
+            return False
+
+        layouts = []
+        seen = set()
+        try:
+            own_layout = widget.layout()
+            if own_layout is not None:
+                layouts.append(own_layout)
+            layouts.extend(widget.findChildren(QLayout))
+        except RuntimeError:
+            return False
+
+        for layout in layouts:
+            ident = id(layout)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            if _layout_dalam_message_box(layout):
+                continue
+            try:
+                current = _layout_content_signature(layout)
+            except RuntimeError:
+                continue
+            previous = _property_text(layout, _LAYOUT_CONTENT_SIGNATURE)
+            if current != previous:
+                return True
+        return False
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if not getattr(self, "_initialized", False):
             return False
@@ -323,6 +391,13 @@ class ResponsiveUIScaler(QObject):
         if event_type == QEvent.Type.Show:
             if watched is self._root:
                 self._ensure_screen_connection()
+            return False
+
+        if event_type == QEvent.Type.LayoutRequest:
+            # LayoutRequest juga muncul saat spacer ditambahkan tanpa QWidget
+            # baru. Jadwalkan sweep hanya bila struktur item layout memang berubah.
+            if self._widget_has_unprocessed_layout_structure(watched):
+                self.schedule_apply()
             return False
 
         if event_type in {
@@ -537,13 +612,19 @@ class ResponsiveUIScaler(QObject):
         return result
 
     def _scale_layout(self, layout: QLayout, scale: float) -> None:
-        # OPTIMASI: FAST EXIT! Jika sudah di-scale pada ukuran ini, lewati
-        last_scale = _property_text(layout, "_ui_scaler_last_scale")
-        if last_scale == str(scale):
-            return
-        _set_property(layout, "_ui_scaler_last_scale", str(scale))
-
         if _layout_dalam_message_box(layout):
+            return
+
+        try:
+            content_signature = _layout_content_signature(layout)
+        except RuntimeError:
+            return
+
+        last_scale = _property_text(layout, "_ui_scaler_last_scale")
+        last_signature = _property_text(layout, _LAYOUT_CONTENT_SIGNATURE)
+        # Layout yang sama pada scale yang sama boleh dilewati hanya jika
+        # komposisi item-nya juga sama. Item baru (termasuk spacer) tetap diproses.
+        if last_scale == str(scale) and last_signature == content_signature:
             return
 
         try:
@@ -577,6 +658,8 @@ class ResponsiveUIScaler(QObject):
             return
 
         self._scale_spacers(layout, scale)
+        _set_property(layout, "_ui_scaler_last_scale", str(scale))
+        _set_property(layout, _LAYOUT_CONTENT_SIGNATURE, content_signature)
         try:
             layout.invalidate()
         except RuntimeError:

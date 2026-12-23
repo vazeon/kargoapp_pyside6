@@ -2240,29 +2240,12 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
     def _upsert_detail_penagihan(self, no_resi, field, value):
         if field not in set(KOLOM_DATA_PENAGIHAN.values()):
             raise ValueError("Kolom rekap penagihan tidak dikenal.")
-        kode_cabang = self._kode_cabang_aktif()
-        conn = None
-        try:
-            conn = db_service.get_db_connection()
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                f"""
-                INSERT INTO manifest_penagihan_detail (
-                    kode_cabang, no_resi, {field}, updated_at
-                ) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(kode_cabang, no_resi) DO UPDATE SET
-                    {field} = excluded.{field}, updated_at = CURRENT_TIMESTAMP
-                """,
-                (kode_cabang, no_resi, value),
-            )
-            conn.commit()
-        except Exception:
-            if conn is not None and conn.in_transaction:
-                conn.rollback()
-            raise
-        finally:
-            if conn is not None:
-                conn.close()
+        return db_service.simpan_detail_penagihan_manifest(
+            no_resi,
+            self._kode_cabang_aktif(),
+            field,
+            value,
+        )
 
     def ekspor_excel(self):
         """Ekspor rekap tahun terpilih; tahun berjalan dibatasi sampai bulan ini."""

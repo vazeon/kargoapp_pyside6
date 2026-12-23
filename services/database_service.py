@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from functools import wraps
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from audit_context import install_sqlite_audit_functions
-from config import CURRENT_SESSION, DATA_CLIENT, CENTRAL_BRANCH_ROLES, BRANCH_ACCESS_VIEW, cabang_boleh_tulis, mode_akses_cabang, boleh_edit_pengaturan_session
+from config import CURRENT_SESSION, DATA_CLIENT, CENTRAL_BRANCH_ROLES, CENTRAL_FULL_ACCESS_HOME_BRANCHES, BRANCH_ACCESS_VIEW, cabang_boleh_tulis, mode_akses_cabang, boleh_edit_pengaturan_session
 from supabase_client import SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, supabase
 import services.numbering_service as numbering_service
 
@@ -156,6 +156,64 @@ def _pastikan_boleh_tulis_cabang(kode_cabang=None):
             f"Cabang {kode} sedang dalam mode VIEW ONLY. Data cabang ini tidak dapat diubah oleh akun ini."
         )
     return kode
+
+
+def boleh_kelola_master_kapal():
+    """True hanya untuk akun dengan home branch kantor pusat Surabaya (SBY)."""
+    home_branch = _upper(CURRENT_SESSION.get("home_kode_cabang"))
+    return home_branch in CENTRAL_FULL_ACCESS_HOME_BRANCHES
+
+
+def _pastikan_boleh_kelola_master_kapal():
+    """Lindungi mutasi master kapal pada lapisan database, bukan hanya UI."""
+    if not boleh_kelola_master_kapal():
+        raise PermissionError(
+            "Master Kapal hanya dapat dikelola oleh Admin Pusat Surabaya."
+        )
+
+
+def boleh_kelola_penagihan():
+    """True hanya untuk akun Admin dengan home branch kantor pusat Surabaya."""
+    if bool(CURRENT_SESSION.get("is_developer")):
+        return False
+    home_branch = _upper(CURRENT_SESSION.get("home_kode_cabang"))
+    return home_branch in CENTRAL_FULL_ACCESS_HOME_BRANCHES
+
+
+def _pastikan_boleh_kelola_penagihan():
+    """Pastikan penagihan dan Invoice hanya dapat dikelola dari home branch SBY."""
+    if not boleh_kelola_penagihan():
+        raise PermissionError(
+            "Penagihan dan pembuatan Invoice hanya dapat dilakukan oleh Admin Pusat Surabaya."
+        )
+
+
+def simpan_detail_penagihan_manifest(no_resi, kode_cabang, field, value):
+    """Simpan override detail Manifest Penagihan melalui service yang terproteksi."""
+    field = str(field or "").strip()
+    if field not in {"kg_m3_manual"}:
+        raise ValueError("Kolom rekap penagihan tidak dikenal.")
+
+    nomor = _upper(no_resi)
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if not nomor or not cabang:
+        raise ValueError("Nomor Resi atau kode cabang tidak valid.")
+
+    _pastikan_boleh_kelola_penagihan()
+    _pastikan_boleh_tulis_cabang(cabang)
+
+    with _db_transaction(immediate=True) as (_, cursor):
+        cursor.execute(
+            f"""
+            INSERT INTO manifest_penagihan_detail (
+                kode_cabang, no_resi, {field}, updated_at
+            ) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(kode_cabang, no_resi) DO UPDATE SET
+                {field} = excluded.{field}, updated_at = CURRENT_TIMESTAMP
+            """,
+            (cabang, nomor, value),
+        )
+    return True
 
 def _fetchall(query, params=(), *, db_name=None):
     """Eksekusi query baca dan selalu tutup koneksi setelah fetchall."""
@@ -1345,6 +1403,7 @@ def set_tanggal_pembayaran_tf_resi(
         if tanggal_terpilih > datetime.now().date():
             raise ValueError("Tanggal pembayaran tidak boleh lebih dari hari ini.")
     try:
+        _pastikan_boleh_kelola_penagihan()
         _pastikan_boleh_tulis_cabang(cabang)
     except PermissionError:
         return False
@@ -4028,6 +4087,11 @@ def update_baris_buku_gudang(
             return False
     if not safe_updates and not item_updates and detail_barang is None:
         return True
+    if str(audit_source or "").strip().upper() == "MANIFEST_PENAGIHAN":
+        try:
+            _pastikan_boleh_kelola_penagihan()
+        except PermissionError:
+            return False
     try:
         _pastikan_boleh_tulis_cabang(kode_cabang)
     except PermissionError:
@@ -4809,6 +4873,7 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
 
     cabang = _kode_cabang_aktif(kode_cabang)
     try:
+        _pastikan_boleh_kelola_penagihan()
         _pastikan_boleh_tulis_cabang(cabang)
     except PermissionError as exc:
         return False, str(exc)
@@ -6166,6 +6231,7 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
 
     invoice_branch = str(numbering_service.CENTRAL_INVOICE_BRANCH).strip().upper()
     try:
+        _pastikan_boleh_kelola_penagihan()
         _pastikan_boleh_tulis_cabang(invoice_branch)
     except PermissionError as exc:
         return False, str(exc)
@@ -6651,6 +6717,7 @@ def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", re
     if not invoice or (not lunasi_sisa and (amount is None or amount <= 0)):
         return False, "Nomor invoice dan nominal pembayaran harus valid."
     try:
+        _pastikan_boleh_kelola_penagihan()
         _pastikan_boleh_tulis_cabang(str(numbering_service.CENTRAL_INVOICE_BRANCH).strip().upper())
     except PermissionError as exc:
         return False, str(exc)
@@ -6891,6 +6958,7 @@ def simpan_atau_update_invoice(header, items, is_update=False):
     # Invoice terpusat di SBY; hak tulis diperiksa pada branch efektif.
     invoice_branch = str(numbering_service.CENTRAL_INVOICE_BRANCH).strip().upper()
     try:
+        _pastikan_boleh_kelola_penagihan()
         _pastikan_boleh_tulis_cabang(invoice_branch)
     except PermissionError as exc:
         return False, str(exc)
@@ -7236,12 +7304,14 @@ def tambah_master_pengirim(kode_cabang, nama, no_hp="", kota="", alamat=""):
             cursor.execute(
                 """
                 INSERT INTO master_pengirim (
-                    id_pengirim, kode_cabang, nama, no_hp, alamat, kota, is_synced
-                ) VALUES (?, ?, ?, ?, ?, ?, 0)
+                    id_pengirim, kode_cabang, nama, no_hp, alamat, kota,
+                    is_synced, sync_id
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     f"SHP-{uuid.uuid4().hex[:12].upper()}",
                     kode_cabang, nama, no_hp if no_hp else None, alamat, kota,
+                    str(uuid.uuid4()),
                 ),
             )
         return True, "Pengirim berhasil ditambahkan."
@@ -7257,12 +7327,12 @@ def update_master_pengirim_dari_tabel(
     if not nama:
         return False, "Nama pengirim tidak boleh kosong."
     try:
-        _pastikan_boleh_tulis_cabang(kode_cabang)
+        kode_cabang = _pastikan_boleh_tulis_cabang(kode_cabang)
     except PermissionError as exc:
         return False, str(exc)
 
     try:
-        with _db_transaction() as (_, cursor):
+        with _db_transaction() as (conn, cursor):
             cursor.execute(
                 """
                 UPDATE master_pengirim
@@ -7273,6 +7343,9 @@ def update_master_pengirim_dari_tabel(
                 (nama, no_hp if no_hp else None, kota, alamat,
                  id_pengirim, kode_cabang),
             )
+            if cursor.rowcount != 1:
+                conn.rollback()
+                return False, "Data pengirim tidak ditemukan atau sudah berubah. Muat ulang daftar lalu coba lagi."
         return True, ""
     except Exception as exc:
         return False, str(exc)
@@ -7378,13 +7451,14 @@ def tambah_master_penerima(
                 """
                 INSERT INTO master_penerima (
                     id_penerima, kode_cabang, nama, no_hp, alamat, kota,
-                    provinsi, total_transaksi, pembayaran, status_tagihan, is_synced
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'NORMAL', 0)
+                    provinsi, total_transaksi, pembayaran, status_tagihan,
+                    is_synced, sync_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'NORMAL', 0, ?)
                 """,
                 (
                     f"CNE-{uuid.uuid4().hex[:12].upper()}",
                     kode_cabang, nama, no_hp if no_hp else None, alamat, kota,
-                    provinsi if provinsi else None, pembayaran,
+                    provinsi if provinsi else None, pembayaran, str(uuid.uuid4()),
                 ),
             )
         return True, "Penerima berhasil ditambahkan."
@@ -7428,7 +7502,7 @@ def update_master_penerima_dari_tabel(
         return False, str(exc)
 
     try:
-        with _db_transaction() as (_, cursor):
+        with _db_transaction() as (conn, cursor):
             cursor.execute(
                 """
                 UPDATE master_penerima
@@ -7442,6 +7516,9 @@ def update_master_penerima_dari_tabel(
                     id_penerima, kode_cabang,
                 ),
             )
+            if cursor.rowcount != 1:
+                conn.rollback()
+                return False, "Data penerima tidak ditemukan atau sudah berubah. Muat ulang daftar lalu coba lagi."
         return True, ""
     except Exception as exc:
         return False, str(exc)
@@ -7493,10 +7570,11 @@ def simpan_atau_update_truk(
                 INSERT INTO truk (
                     kode_cabang, no_polisi, jenis_truk,
                     nama_sopir, hp_sopir, ket_truk,
-                    foto_truk, is_synced, updated_at
+                    foto_truk, sync_id, is_synced, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
                 ON CONFLICT(kode_cabang, no_polisi) DO UPDATE SET
+                    sync_id = COALESCE(NULLIF(truk.sync_id, ''), excluded.sync_id),
                     jenis_truk = CASE WHEN TRIM(excluded.jenis_truk) <> ''
                                       THEN excluded.jenis_truk ELSE truk.jenis_truk END,
                     nama_sopir = CASE WHEN TRIM(excluded.nama_sopir) <> ''
@@ -7510,7 +7588,7 @@ def simpan_atau_update_truk(
                     is_synced = 0,
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                (cabang, nopol, jenis, sopir, hp, ket, foto),
+                (cabang, nopol, jenis, sopir, hp, ket, foto, str(uuid.uuid4())),
             )
         return True, ""
     except sqlite3.Error as exc:
@@ -7570,6 +7648,7 @@ def simpan_atau_update_truk_full(
     except PermissionError as exc:
         return False, str(exc)
 
+    sync_id_baru = str(uuid.uuid4())
     try:
         with _db_transaction(immediate=True) as (conn, cursor):
             ada = cursor.execute(
@@ -7589,10 +7668,10 @@ def simpan_atau_update_truk_full(
                     INSERT INTO truk (
                         kode_cabang, no_polisi, jenis_truk,
                         nama_sopir, hp_sopir, ket_truk,
-                        foto_truk, is_synced, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+                        foto_truk, sync_id, is_synced, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
                     """,
-                    (cabang, nopol, jenis, sopir, hp, ket, foto),
+                    (cabang, nopol, jenis, sopir, hp, ket, foto, sync_id_baru),
                 )
             elif mode == "EDIT":
                 if not ada:
@@ -7604,11 +7683,12 @@ def simpan_atau_update_truk_full(
                     """
                     UPDATE truk
                     SET jenis_truk = ?, nama_sopir = ?, hp_sopir = ?,
-                        ket_truk = ?, foto_truk = ?, is_synced = 0,
-                        updated_at = CURRENT_TIMESTAMP
+                        ket_truk = ?, foto_truk = ?,
+                        sync_id = COALESCE(NULLIF(sync_id, ''), ?),
+                        is_synced = 0, updated_at = CURRENT_TIMESTAMP
                     WHERE kode_cabang = ? AND no_polisi = ?
                     """,
-                    (jenis, sopir, hp, ket, foto, cabang, nopol),
+                    (jenis, sopir, hp, ket, foto, sync_id_baru, cabang, nopol),
                 )
             else:
                 conn.rollback()
@@ -7637,7 +7717,12 @@ def ambil_semua_kapal_full():
         return []
 
 def simpan_atau_update_kapal_full(nama_kapal, tujuan, ket, foto, mode="TAMBAH"):
-    """Menyimpan atau memperbarui data kapal ke database SQLite."""
+    """Menyimpan atau memperbarui master kapal; khusus home branch Surabaya."""
+    try:
+        _pastikan_boleh_kelola_master_kapal()
+    except PermissionError as exc:
+        return False, str(exc)
+
     nama_kapal, tujuan, ket, foto = (
         _upper(nama_kapal), _upper(tujuan), _upper(ket), _text(foto)
     )
@@ -7645,6 +7730,7 @@ def simpan_atau_update_kapal_full(nama_kapal, tujuan, ket, foto, mode="TAMBAH"):
     if not nama_kapal:
         return False, "Nama Kapal wajib diisi."
 
+    sync_id_baru = str(uuid.uuid4())
     try:
         with _db_transaction(immediate=True) as (conn, cursor):
             ada = cursor.execute(
@@ -7661,10 +7747,10 @@ def simpan_atau_update_kapal_full(nama_kapal, tujuan, ket, foto, mode="TAMBAH"):
                     """
                     INSERT INTO kapal (
                         nama_kapal, tujuan, ket_kapal, foto_kapal,
-                        is_synced, updated_at
-                    ) VALUES (?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+                        sync_id, is_synced, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
                     """,
-                    (nama_kapal, tujuan, ket, foto),
+                    (nama_kapal, tujuan, ket, foto, sync_id_baru),
                 )
             elif mode == "EDIT":
                 if not ada:
@@ -7674,10 +7760,11 @@ def simpan_atau_update_kapal_full(nama_kapal, tujuan, ket, foto, mode="TAMBAH"):
                     """
                     UPDATE kapal
                     SET tujuan = ?, ket_kapal = ?, foto_kapal = ?,
+                        sync_id = COALESCE(NULLIF(sync_id, ''), ?),
                         is_synced = 0, updated_at = CURRENT_TIMESTAMP
                     WHERE nama_kapal = ?
                     """,
-                    (tujuan, ket, foto, nama_kapal),
+                    (tujuan, ket, foto, sync_id_baru, nama_kapal),
                 )
             else:
                 conn.rollback()

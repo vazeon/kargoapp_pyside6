@@ -249,6 +249,9 @@ class SubTabKapal(QWidget, ZoomTableMixin):
         self.refresh_tabel()
         self._data_loaded = True
 
+        if not db_service.boleh_kelola_master_kapal() and self.mode in {"TAMBAH", "EDIT"}:
+            self.atur_mode("PREVIEW" if self._identitas_terpilih else "IDLE")
+
         if self.mode == "PREVIEW" and self._identitas_terpilih:
             data = self._cari_master_kapal(self._identitas_terpilih)
             if data:
@@ -264,7 +267,18 @@ class SubTabKapal(QWidget, ZoomTableMixin):
     # --- MODE STATE & FORM ---
 
     def atur_mode(self, mode):
+        """Atur mode detail/editor; semua cabang tetap dapat melihat master kapal."""
+        boleh_kelola = db_service.boleh_kelola_master_kapal()
+        if mode in {"TAMBAH", "EDIT"} and not boleh_kelola:
+            # Pengguna non-pengelola tetap dapat melihat daftar dan preview detail,
+            # tetapi tidak boleh masuk ke mode tambah maupun edit.
+            mode = "PREVIEW" if self._identitas_terpilih else "IDLE"
+
         self.mode = mode
+        self.lbl_judul_kanan.setText(
+            "Detail / Editor Kapal" if boleh_kelola else "Detail Kapal"
+        )
+        self.btn_aksi.setVisible(boleh_kelola)
         if mode == 'IDLE':
             self.bersihkan_form()
             self.aktifkan_input(False)
@@ -307,6 +321,8 @@ class SubTabKapal(QWidget, ZoomTableMixin):
         self.lbl_preview_foto.setText("Tidak Ada Foto")
 
     def handle_tombol_aksi(self):
+        if not db_service.boleh_kelola_master_kapal():
+            return
         if self.mode == 'IDLE':
             self.atur_mode('TAMBAH')
         elif self.mode == 'TAMBAH':
@@ -319,6 +335,8 @@ class SubTabKapal(QWidget, ZoomTableMixin):
     # --- FOTO KAPAL ---
 
     def pilih_foto_kapal(self):
+        if not db_service.boleh_kelola_master_kapal():
+            return
         options = QFileDialog.Option(0)
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Pilih Foto Kapal", "",
@@ -607,6 +625,14 @@ class SubTabKapal(QWidget, ZoomTableMixin):
         )
 
     def simpan_atau_update_kapal(self):
+        if not db_service.boleh_kelola_master_kapal():
+            QMessageBox.warning(
+                self,
+                "Akses Master Kapal",
+                "Master Kapal hanya dapat dikelola oleh Admin Pusat Surabaya.",
+            )
+            return
+
         data = self._ambil_input_simpan_kapal()
         nama_kapal = data["nama"]
         if not nama_kapal:

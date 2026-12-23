@@ -67,6 +67,8 @@ db_aktif = _normalisasi_path_database(
 # - User home cabang lain: FULL ke home, VIEW ONLY ke semua cabang lainnya.
 CENTRAL_BRANCH_ROLES = {"SUPER_ADMIN"}
 CENTRAL_FULL_ACCESS_HOME_BRANCHES = {"SBY"}
+# Master kapal adalah data master global yang hanya dikelola dari kantor pusat Surabaya.
+MASTER_KAPAL_ADMIN_HOME_BRANCHES = {"SBY"}
 BRANCH_ACCESS_FULL = "FULL"
 BRANCH_ACCESS_VIEW = "VIEW"
 

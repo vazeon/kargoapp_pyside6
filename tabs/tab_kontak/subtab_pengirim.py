@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import CURRENT_SESSION
+from config import CURRENT_SESSION, BRANCH_ACCESS_VIEW
 import services.database_service as db_service
 from themes.modules.kontak_armada import get_kontak_riwayat_styles
 from utils.input_style_helper import (
@@ -81,6 +81,7 @@ class SubTabPengirim(QWidget, ZoomTableMixin):
 
     def __init__(self):
         super().__init__()
+        self._branch_access_mode = "FULL"
         self._sedang_menerapkan_zoom = False
         self._data_loaded = False
 
@@ -95,6 +96,18 @@ class SubTabPengirim(QWidget, ZoomTableMixin):
         self._history_search_timer.timeout.connect(self.filter_pencarian_histori)
 
         self.init_ui()
+
+    def set_branch_access_mode(self, mode):
+        """Atur akses tambah/edit Pengirim sesuai mode akses cabang."""
+        self._branch_access_mode = str(mode or "FULL").strip().upper()
+        view_only = self._branch_view_only()
+        if hasattr(self, "btn_tambah_pengirim"):
+            self.btn_tambah_pengirim.setEnabled(not view_only)
+
+    def _branch_view_only(self):
+        return self._branch_access_mode in {
+            BRANCH_ACCESS_VIEW, "VIEW ONLY", "VIEW_ONLY",
+        }
 
     def init_ui(self):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -333,6 +346,8 @@ class SubTabPengirim(QWidget, ZoomTableMixin):
         return dialog, fields, tombol
 
     def _simpan_pengirim_baru_dari_form(self, dialog, fields):
+        if self._branch_view_only():
+            return
         nama = fields["nama"].text().strip().upper()
         no_hp = fields["no_hp"].text().strip()
         alamat = fields["alamat"].text().strip().upper()
@@ -355,6 +370,8 @@ class SubTabPengirim(QWidget, ZoomTableMixin):
         self.refresh_session_ui()
 
     def tampilkan_dialog_tambah_pengirim(self):
+        if self._branch_view_only():
+            return
         dialog, fields, tombol = self._buat_form_tambah_pengirim()
 
         def simpan_pengirim_baru():
@@ -372,11 +389,15 @@ class SubTabPengirim(QWidget, ZoomTableMixin):
         self.tabel_pengirim.selectRow(item.row())
         menu = QMenu(self)
         action_edit = menu.addAction("Edit Pengirim...")
+        if self._branch_view_only():
+            action_edit.setEnabled(False)
         action = menu.exec(self.tabel_pengirim.viewport().mapToGlobal(pos))
         if action == action_edit:
             self.tampilkan_dialog_edit_pengirim(item.row())
 
     def tampilkan_dialog_edit_pengirim(self, row):
+        if self._branch_view_only():
+            return
         current = self.tabel_pengirim.model().rowValues(row)
         if not current:
             return
@@ -398,6 +419,8 @@ class SubTabPengirim(QWidget, ZoomTableMixin):
         dialog.exec()
 
     def _simpan_edit_pengirim_popup(self, row, dialog, fields):
+        if self._branch_view_only():
+            return
         current = self.tabel_pengirim.model().rowValues(row)
         if not current:
             return
