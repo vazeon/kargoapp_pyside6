@@ -99,7 +99,6 @@ BUKU_GUDANG_SEARCH_WIDTH = 340
 BUKU_GUDANG_HEADER_CONTROL_HEIGHT = 32
 BUKU_GUDANG_YEAR_BUTTON_SIZE = (90, 30)
 BUKU_GUDANG_MONTH_BUTTON_SIZE = (115, 30)
-BUKU_GUDANG_BILLING_STATUS_BUTTON_SIZE = (140, 30)
 BUKU_GUDANG_RESET_FILTER_BUTTON_SIZE = (82, 30)
 BUKU_GUDANG_MONTH_CHECKBOX_MIN_WIDTH = 170
 BUKU_GUDANG_MAIN_MARGINS = (0, 6, 0, 0)
@@ -110,7 +109,6 @@ BUKU_GUDANG_DEFAULT_COLUMN_WIDTHS = (
     95,   # MASUK
     95,   # KELUAR
     115,  # STATUS RESI
-    230,  # STATUS PENAGIHAN
     165,  # TRUK
     180,  # PENGIRIM
     130,  # KOTA ASAL
@@ -740,14 +738,6 @@ class BukuGudangFastPaintDelegate(QStyledItemDelegate):
             painter.restore()
 
 
-class StatusTagihan(str, Enum):
-    SEMUA = "SEMUA"
-    BELUM_INVOICE = "BELUM INVOICE"
-    BELUM_LUNAS = "BELUM LUNAS"
-    LUNAS = "LUNAS"
-    MACET = "MACET"
-
-
 class DBIndex(int, Enum):
     RESI = 0
     MASUK = 1
@@ -932,30 +922,28 @@ class TabBukuGudang(QWidget):
     KOL_KELUAR = 2
     KOL_STATUS = 3
     KOL_STATUS_RESI = KOL_STATUS
-    KOL_STATUS_PENAGIHAN = 4
-    KOL_TRUK = 5
-    KOL_PENGIRIM = 6
-    KOL_KOTA_ASAL = 7
-    KOL_PENERIMA = 8
-    KOL_KOTA_TUJUAN = 9
-    KOL_NAMA_BARANG = 10
-    KOL_KOLI = 11
-    KOL_BERAT = 12
-    KOL_CBM = 13
-    KOL_ONGKIR = 14
-    KOL_PAYMENT = 15
-    KOL_KETERANGAN = 16
+    KOL_TRUK = 4
+    KOL_PENGIRIM = 5
+    KOL_KOTA_ASAL = 6
+    KOL_PENERIMA = 7
+    KOL_KOTA_TUJUAN = 8
+    KOL_NAMA_BARANG = 9
+    KOL_KOLI = 10
+    KOL_BERAT = 11
+    KOL_CBM = 12
+    KOL_ONGKIR = 13
+    KOL_PAYMENT = 14
+    KOL_KETERANGAN = 15
 
     SETTINGS_ORGANIZATION = "EkspedisiApp"
     SETTINGS_APPLICATION = "BukuGudang"
-    SETTINGS_KEY_LEBAR = "lebar_kolom_gudang_v3"
+    SETTINGS_KEY_LEBAR = "lebar_kolom_gudang_v4"
 
     FILTER_KEY_BY_COLUMN = {
         KOL_RESI: db_service.BukuGudangFilter.NO_RESI,
         KOL_MASUK: db_service.BukuGudangFilter.TANGGAL_MASUK,
         KOL_KELUAR: db_service.BukuGudangFilter.TANGGAL_KELUAR,
         KOL_STATUS: db_service.BukuGudangFilter.STATUS_RESI,
-        KOL_STATUS_PENAGIHAN: db_service.BukuGudangFilter.STATUS_PENAGIHAN_KOLOM,
         KOL_TRUK: db_service.BukuGudangFilter.TRUK,
         KOL_PENGIRIM: db_service.BukuGudangFilter.PENGIRIM,
         KOL_KOTA_ASAL: db_service.BukuGudangFilter.KOTA_ASAL,
@@ -981,8 +969,8 @@ class TabBukuGudang(QWidget):
     DEFAULT_LEBAR_KOLOM = BUKU_GUDANG_DEFAULT_COLUMN_WIDTHS
 
     HEADERS = (
-        "RESI", "MASUK", "KELUAR", "STATUS RESI", "STATUS PENAGIHAN",
-        "TRUK", "PENGIRIM", "KOTA ASAL", "PENERIMA", "KOTA TUJUAN",
+        "RESI", "MASUK", "KELUAR", "STATUS RESI", "TRUK",
+        "PENGIRIM", "KOTA ASAL", "PENERIMA", "KOTA TUJUAN",
         "NAMA BARANG", "KOLI", "BERAT (kg)", "KUBIK (m3)", "ONGKIR (Rp)",
         "PAYMENT", "KETERANGAN",
     )
@@ -1004,7 +992,6 @@ class TabBukuGudang(QWidget):
         self._tabel_lebar_pending = None
         sekarang = datetime.now()
         self._bulan_terpilih = {sekarang.month}
-        self._status_penagihan_terpilih = "SEMUA"
         self._sinkronisasi_checkbox_bulan = False
         self._checkbox_bulan = {}
         self._checkbox_semua_bulan = None
@@ -1068,14 +1055,6 @@ class TabBukuGudang(QWidget):
         self.setup_menu_bulan()
         self.btn_bulan.setMenu(self.menu_bulan)
         baris_utama.addWidget(self.btn_bulan)
-
-        self.btn_status_penagihan = QPushButton()
-        self.btn_status_penagihan.setText("Semua Tagihan")
-        self.btn_status_penagihan.setFixedSize(*BUKU_GUDANG_BILLING_STATUS_BUTTON_SIZE)
-        self.menu_status_penagihan = QMenu(self)
-        self.setup_menu_status_penagihan()
-        self.btn_status_penagihan.setMenu(self.menu_status_penagihan)
-        baris_utama.addWidget(self.btn_status_penagihan)
 
         self.btn_reset_filter = QToolButton()
         self.btn_reset_filter.setText("Reset")
@@ -1399,13 +1378,6 @@ class TabBukuGudang(QWidget):
             else:
                 filters.pop(db_service.BukuGudangFilter.BULAN, None)
 
-        if self._status_penagihan_terpilih != "SEMUA":
-            filters[db_service.BukuGudangFilter.STATUS_PENAGIHAN] = (
-                self._status_penagihan_terpilih
-            )
-        else:
-            filters.pop(db_service.BukuGudangFilter.STATUS_PENAGIHAN, None)
-
         return (
             self._kode_cabang_aktif(),
             str(tab_widget.wilayah or ""),
@@ -1641,7 +1613,6 @@ class TabBukuGudang(QWidget):
         for tombol_filter in (
             self.btn_tahun,
             self.btn_bulan,
-            self.btn_status_penagihan,
         ):
             tombol_filter.setStyleSheet(styles_statis["btn_tahun"])
         self.btn_reset_filter.setStyleSheet(styles_statis["btn_reset_filter"])
@@ -1880,37 +1851,11 @@ class TabBukuGudang(QWidget):
         self._perbarui_label_bulan()
         self.refresh_session_ui()
 
-    def setup_menu_status_penagihan(self):
-        self.menu_status_penagihan.clear()
-        self.menu_status_penagihan.setStyleSheet(self._style_menu_filter_periode())
-        pilihan = (
-            ("Semua Tagihan", StatusTagihan.SEMUA),
-            ("Belum Invoice", StatusTagihan.BELUM_INVOICE),
-            ("Belum Lunas", StatusTagihan.BELUM_LUNAS),
-            ("Lunas", StatusTagihan.LUNAS),
-            ("Macet", StatusTagihan.MACET),
-        )
-        for label, nilai in pilihan:
-            action = self.menu_status_penagihan.addAction(label)
-            action.triggered.connect(
-                lambda _, l=label, n=nilai: self.ubah_status_penagihan(l, n)
-            )
-
-    def ubah_status_penagihan(self, label, nilai):
-        nilai_status = getattr(nilai, "value", nilai)
-        self._status_penagihan_terpilih = str(
-            nilai_status or StatusTagihan.SEMUA.value
-        ).strip().upper()
-        self.btn_status_penagihan.setText(str(label or "Semua Tagihan"))
-        self.refresh_session_ui()
-
     def reset_semua_filter(self):
         self._timer_pencarian.stop()
         sekarang = datetime.now()
         self.btn_tahun.setText(str(sekarang.year))
         self._bulan_terpilih = {sekarang.month}
-        self._status_penagihan_terpilih = "SEMUA"
-        self.btn_status_penagihan.setText("Semua Tagihan")
         self._sinkronkan_checkbox_bulan()
         self._perbarui_label_bulan()
 
@@ -1926,6 +1871,14 @@ class TabBukuGudang(QWidget):
                 self.txt_cari.blockSignals(status_signal)
 
         self.refresh_session_ui()
+
+    def get_unsaved_changes(self):
+        """Buku Gudang menyimpan perubahan melalui dialog Simpan secara langsung.
+
+        Editor data memakai QDialog.exec() (modal), sehingga jendela utama tidak
+        dapat menerima closeEvent sebelum dialog diselesaikan.
+        """
+        return []
 
     @staticmethod
     def _kode_cabang_aktif():
@@ -1947,8 +1900,6 @@ class TabBukuGudang(QWidget):
             return "date"
         if col_index == self.KOL_STATUS:
             return "status"
-        if col_index == self.KOL_STATUS_PENAGIHAN:
-            return "billing_status"
         if col_index == self.KOL_PAYMENT:
             return "payment"
         return "text"
@@ -1978,10 +1929,6 @@ class TabBukuGudang(QWidget):
         if editor_type == "status":
             editor = QComboBox()
             editor.addItems(["", "DI GUDANG", "PERJALANAN", "SELESAI"])
-            return editor
-        if editor_type == "billing_status":
-            editor = QComboBox()
-            editor.addItems(["", "BELUM INVOICE", "BELUM LUNAS", "LUNAS", "MACET"])
             return editor
         if editor_type == "payment":
             editor = QComboBox()
@@ -2225,19 +2172,6 @@ class TabBukuGudang(QWidget):
             self.tandai_selesai_massal(tabel)
 
 
-    @staticmethod
-    def _teks_status_penagihan(no_invoice, status):
-        """Tampilkan status tagihan saja, tanpa nomor invoice atau tanggal."""
-        status_norm = str(status or "").strip().upper()
-        if status_norm:
-            return status_norm
-
-        return (
-            "BELUM INVOICE"
-            if not str(no_invoice or "").strip()
-            else "BELUM LUNAS"
-        )
-
     def _format_cell_buku_gudang(self, data, col, wilayah):
         if col == self.KOL_KOTA_TUJUAN:
             display = str(data).upper() if data is not None else ""
@@ -2342,14 +2276,12 @@ class TabBukuGudang(QWidget):
         no_resi = str(val(DBIndex.RESI) or "").strip()
         if not no_resi:
             raise ValueError("Data Buku Gudang memiliki nomor Resi kosong.")
-        no_invoice = str(val(DBIndex.NO_INVOICE) or "").strip().upper()
         status_invoice = str(val(DBIndex.STATUS_INVOICE) or "").strip().upper()
         status_resi = str(val(DBIndex.STATUS_RESI) or "").strip().upper()
-        status_penagihan = self._teks_status_penagihan(no_invoice, status_invoice)
 
         values = (
             val(DBIndex.RESI), val(DBIndex.MASUK), val(DBIndex.KELUAR),
-            val(DBIndex.STATUS_RESI), status_penagihan, val(DBIndex.TRUK),
+            val(DBIndex.STATUS_RESI), val(DBIndex.TRUK),
             val(DBIndex.PENGIRIM), val(DBIndex.KOTA_ASAL), val(DBIndex.PENERIMA),
             val(DBIndex.KOTA_TUJUAN), val(DBIndex.NAMA_BARANG), val(DBIndex.KOLI),
             val(DBIndex.BERAT), val(DBIndex.CBM), val(DBIndex.ONGKIR),
@@ -2502,22 +2434,15 @@ class TabBukuGudang(QWidget):
         tab_widget._load_generation += 1
         tab_widget._loading = True
         bulan_query = filters.get(db_service.BukuGudangFilter.BULAN, "SEMUA")
-        status_query = filters.get(
-            db_service.BukuGudangFilter.STATUS_PENAGIHAN, "SEMUA"
-        )
         logger.info(
             "[BukuGudang] load_request gen=%s wilayah=%s tahun=%s bulan=%s "
-            "search_mode=%s status_tagihan=%s filter_keys=%s worker_active=%s",
+            "search_mode=%s filter_keys=%s worker_active=%s",
             tab_widget._load_generation,
             wilayah,
             tahun_query,
             bulan_query,
             search_all_year,
-            status_query,
-            tuple(sorted(str(key) for key in filters if key not in {
-                db_service.BukuGudangFilter.BULAN,
-                db_service.BukuGudangFilter.STATUS_PENAGIHAN,
-            })),
+            tuple(sorted(str(key) for key in filters if key != db_service.BukuGudangFilter.BULAN)),
             tab_widget._load_worker is not None,
         )
         self._perbarui_status_data(tab_widget, "loading")
@@ -3026,10 +2951,24 @@ class TabBukuGudang(QWidget):
         if cache is not None and cache[0] == jumlah_kolom:
             return list(cache[1])
 
+        settings = self._settings_kolom()
         saved_widths = self._normalisasi_daftar_lebar(
-            self._settings_kolom().value(self.SETTINGS_KEY_LEBAR),
+            settings.value(self.SETTINGS_KEY_LEBAR),
             jumlah_kolom,
         )
+
+        # Migrasikan preferensi v3 dengan melepas lebar kolom Status Penagihan
+        # (kolom lama indeks 4), sehingga lebar kolom lain tetap dipertahankan.
+        if saved_widths is None and jumlah_kolom == len(self.DEFAULT_LEBAR_KOLOM):
+            legacy_widths = self._normalisasi_daftar_lebar(
+                settings.value("lebar_kolom_gudang_v3"),
+                jumlah_kolom + 1,
+            )
+            if legacy_widths is not None:
+                saved_widths = legacy_widths[:4] + legacy_widths[5:]
+                settings.setValue(self.SETTINGS_KEY_LEBAR, saved_widths)
+                settings.sync()
+
         widths = saved_widths or list(self.DEFAULT_LEBAR_KOLOM[:jumlah_kolom])
 
         while len(widths) < jumlah_kolom:

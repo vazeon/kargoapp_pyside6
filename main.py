@@ -183,6 +183,7 @@ class MainWindow(QMainWindow):
         self._close_sync_wait_timer = None
         self._close_sync_deadline = None
         self._shutdown_worker_abandoned = False
+        self._close_unsaved_changes_confirmed = False
 
         self._tab_first_show_profile_enabled = (
             os.environ.get("KARGO_PERF_LOG", "").strip() == "1"
@@ -330,6 +331,7 @@ class MainWindow(QMainWindow):
 
         with db_service.performance_timer("MainWindow.init_ui.tabs", threshold=0.02):
             self._bangun_tab_utama()
+            self._perbarui_visibilitas_tab_per_home_branch()
         with db_service.performance_timer("MainWindow.init_ui.scrolling", threshold=0.02):
             self._konfigurasi_scrolling()
         self.tabs.currentChanged.connect(self.refresh_tab_utama_diklik)
@@ -536,6 +538,8 @@ class MainWindow(QMainWindow):
             (self.aksi_ekspor_invoice, self.tab_invoice, "_export_manager"),
         )
         for action, page, manager_name in daftar:
+            if page in (self.tab_manifest_penagihan, self.tab_invoice):
+                action.setVisible(self._admin_home_sby())
             widget = self._konten_tab(page, muat=False)
             manager = getattr(widget, manager_name, None) if widget is not None else None
             sedang_berjalan = bool(getattr(manager, "is_running", False))
@@ -730,6 +734,25 @@ class MainWindow(QMainWindow):
             self.tab_armada = _LazyTabPage(self._buat_tab_armada, self.tabs)
             self.tabs.addTab(self.tab_armada, "Armada")
 
+    def _admin_home_sby(self):
+        return str(CURRENT_SESSION.get("home_kode_cabang") or "").strip().upper() == "SBY"
+
+    def _perbarui_visibilitas_tab_per_home_branch(self):
+        """Invoice dan Manifest Penagihan hanya tersedia untuk home branch SBY."""
+        boleh_tagih = self._admin_home_sby()
+        for page_name in ("tab_manifest_penagihan", "tab_invoice"):
+            page = getattr(self, page_name, None)
+            if page is None:
+                continue
+            index = self.tabs.indexOf(page)
+            if index >= 0:
+                self.tabs.setTabVisible(index, boleh_tagih)
+
+        for action_name in ("aksi_ekspor_manifest_penagihan", "aksi_ekspor_invoice"):
+            action = getattr(self, action_name, None)
+            if action is not None:
+                action.setVisible(boleh_tagih)
+
     @staticmethod
     def _buat_tab_buku_gudang():
         from tabs.tab_buku_gudang import TabBukuGudang
@@ -737,8 +760,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _buat_tab_manifest():
-        from tabs.tab_manifest import TabManifest
-        return TabManifest()
+        from utils.manifest_router import ManifestRouter
+        return ManifestRouter()
 
     @staticmethod
     def _buat_tab_manifest_penagihan():
@@ -897,14 +920,15 @@ class MainWindow(QMainWindow):
             self._jadwalkan_pemanasan_tab_tunda(750)
             return
 
-        pages = (
+        pages = [
             self.tab_buku_gudang,
             self.tab_manifest,
-            self.tab_manifest_penagihan,
-            self.tab_invoice,
             self.tab_kontak,
             self.tab_armada,
-        )
+        ]
+        if self._admin_home_sby():
+            pages.extend((self.tab_manifest_penagihan, self.tab_invoice))
+        pages = tuple(pages)
 
         page = getattr(self, "_tab_prewarm_current_page", None)
         stage = getattr(self, "_tab_prewarm_stage", None)
@@ -1214,12 +1238,6 @@ class MainWindow(QMainWindow):
             if callable(invalidate):
                 invalidate(refresh_active=True)
 
-            for nama_halaman in ("tab_manifest", "tab_manifest_penagihan"):
-                halaman = getattr(self, nama_halaman, None)
-                widget = self._konten_tab(halaman, muat=False) if halaman is not None else None
-                if widget is not None and widget.isVisible():
-                    self._panggil_opsional(widget, "refresh_session_ui")
-
         relevant_keys = (
             "pushed",
             "pulled",
@@ -1245,6 +1263,16 @@ class MainWindow(QMainWindow):
         invalidate = getattr(widget, "invalidate_data_cache", None)
         if callable(invalidate):
             invalidate(refresh_active=True)
+
+        # Forwarding Manifest Jakarta dapat berubah dari perangkat/cabang lain.
+        # Segarkan router Manifest setelah PULL, meskipun tidak ada PUSH lokal.
+        manifest_page = getattr(self, "tab_manifest", None)
+        manifest_widget = (
+            self._konten_tab(manifest_page, muat=False)
+            if manifest_page is not None else None
+        )
+        if manifest_widget is not None and manifest_widget.isVisible():
+            self._panggil_opsional(manifest_widget, "refresh_session_ui")
 
     @db_service.profile_performance("UI.refresh_all_data", threshold=0.05)
     def refresh_semua_data(self):
@@ -1443,6 +1471,7 @@ class MainWindow(QMainWindow):
             "SessionUI.sync_branch_selector", threshold=0.02
         ):
             self._sinkronkan_pemilih_cabang()
+        self._perbarui_visibilitas_tab_per_home_branch()
 
         nama_perusahaan = DATA_CLIENT.get(
             'nama_perusahaan',
@@ -1688,6 +1717,22 @@ class MainWindow(QMainWindow):
             self.dialog_setting = None
         return False
 
+    def _hentikan_aktivitas_resi_sebelum_keluar(self):
+        """Hentikan timer/worker baca Resi sebelum sesi dilepas atau window ditutup."""
+        tab_resi = getattr(self, "tab_resi_widget", None)
+        if tab_resi is None:
+            return
+        persiapkan = getattr(tab_resi, "prepare_for_session_end", None)
+        if callable(persiapkan):
+            try:
+                persiapkan()
+            except Exception as exc:
+                print(
+                    "[SHUTDOWN] Gagal menghentikan aktivitas baca Resi: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+
     def logout_session(self):
         """Logout eksplisit dengan urutan cleanup yang aman dan non-blocking."""
         if getattr(self, "_logout_sedang_berjalan", False):
@@ -1754,6 +1799,7 @@ class MainWindow(QMainWindow):
 
         self._logout_sedang_berjalan = True
         self._hentikan_pemanasan_tab_tunda()
+        self._hentikan_aktivitas_resi_sebelum_keluar()
         self._logout_was_developer = bool(CURRENT_SESSION.get("is_developer"))
         self._logout_signout_thread = None
         self._logout_signout_error = None
@@ -1898,7 +1944,136 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._logout_signout_error = exc
 
+
+    def _ambil_pekerjaan_belum_disimpan(self):
+        """Kumpulkan ringkasan perubahan dari modul yang sudah dimuat saja."""
+        hasil = []
+        for tab_index in range(self.tabs.count()):
+            page = self.tabs.widget(tab_index)
+            widget_utama = self._konten_tab(page, muat=False)
+            if widget_utama is None:
+                continue
+
+            nama_tab = self.tabs.tabText(tab_index).strip() or "Modul"
+            try:
+                kandidat = [widget_utama, *widget_utama.findChildren(QWidget)]
+            except RuntimeError:
+                kandidat = [widget_utama]
+
+            objek_diperiksa = set()
+            detail_unik = set()
+            for widget in kandidat:
+                object_id = id(widget)
+                if object_id in objek_diperiksa:
+                    continue
+                objek_diperiksa.add(object_id)
+
+                pemeriksa = getattr(widget, "get_unsaved_changes", None)
+                if not callable(pemeriksa):
+                    continue
+
+                nama_kelas = type(widget).__name__
+                label = nama_tab
+                if "Jakarta" in nama_kelas and "Jakarta" not in nama_tab:
+                    label = f"{nama_tab} Jakarta"
+
+                try:
+                    perubahan = pemeriksa()
+                except Exception as exc:
+                    # Jangan diam-diam melewatkan modul yang gagal diperiksa.
+                    logger_text = (
+                        f"{label}: status pekerjaan belum tersimpan gagal diperiksa "
+                        f"({type(exc).__name__}: {exc})."
+                    )
+                    if logger_text not in detail_unik:
+                        hasil.append(logger_text)
+                        detail_unik.add(logger_text)
+                    continue
+
+                if perubahan is None:
+                    continue
+                if isinstance(perubahan, str):
+                    perubahan = [perubahan]
+                elif isinstance(perubahan, dict):
+                    perubahan = list(perubahan.values())
+
+                try:
+                    daftar_perubahan = list(perubahan)
+                except TypeError:
+                    daftar_perubahan = [str(perubahan)]
+
+                for detail in daftar_perubahan:
+                    teks = str(detail or "").strip()
+                    if not teks:
+                        continue
+                    item = f"{label}: {teks}"
+                    if item not in detail_unik:
+                        hasil.append(item)
+                        detail_unik.add(item)
+
+        return hasil
+
+    def _konfirmasi_tutup_dengan_pekerjaan_belum_disimpan(self, perubahan):
+        """Tanyakan sebelum keluar dan tampilkan semua modul yang masih dirty."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Pekerjaan Belum Disimpan")
+        box.setText("Ada pekerjaan yang belum disimpan.")
+        box.setInformativeText(
+            "Jika aplikasi ditutup sekarang, perubahan berikut dapat hilang:\n\n"
+            + "\n".join(f"• {item}" for item in perubahan)
+            + "\n\nApakah Anda tetap ingin keluar?"
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.NoButton)
+        tombol_kembali = box.addButton(
+            "Kembali bekerja",
+            QMessageBox.ButtonRole.RejectRole,
+        )
+        tombol_keluar = box.addButton(
+            "Tetap keluar",
+            QMessageBox.ButtonRole.DestructiveRole,
+        )
+        box.setDefaultButton(tombol_kembali)
+
+        if self.current_theme == self.THEME_DARK:
+            box.setStyleSheet("""
+                QMessageBox { background: #2b2b2b; }
+                QMessageBox QLabel { color: #f1f1f1; }
+                QMessageBox QPushButton {
+                    min-width: 104px; min-height: 30px; padding: 4px 12px;
+                    color: #f1f1f1; background: #3a3a3a;
+                    border: 1px solid #666666; border-radius: 4px;
+                }
+                QMessageBox QPushButton:hover { background: #4a4a4a; }
+            """)
+        else:
+            box.setStyleSheet("""
+                QMessageBox { background: #ffffff; }
+                QMessageBox QLabel { color: #1f2937; }
+                QMessageBox QPushButton {
+                    min-width: 104px; min-height: 30px; padding: 4px 12px;
+                    color: #1f2937; background: #ffffff;
+                    border: 1px solid #cbd5e1; border-radius: 4px;
+                }
+                QMessageBox QPushButton:hover { background: #f1f5f9; }
+            """)
+
+        box.exec()
+        return box.clickedButton() is tombol_keluar
+
     def closeEvent(self, event):
+        if (
+            not getattr(self, "_logout_sedang_berjalan", False)
+            and not self._close_unsaved_changes_confirmed
+        ):
+            perubahan = self._ambil_pekerjaan_belum_disimpan()
+            if perubahan:
+                if not self._konfirmasi_tutup_dengan_pekerjaan_belum_disimpan(perubahan):
+                    event.ignore()
+                    return
+                self._close_unsaved_changes_confirmed = True
+
+        self._hentikan_aktivitas_resi_sebelum_keluar()
         auto_sync = getattr(self, "_auto_sync", None)
         if (
             auto_sync is not None
@@ -1906,6 +2081,7 @@ class MainWindow(QMainWindow):
             and not self._shutdown_worker_abandoned
         ):
             event.ignore()
+            self.setEnabled(False)
             self._hentikan_pemanasan_tab_tunda()
             auto_sync.stop(wait=False)
 

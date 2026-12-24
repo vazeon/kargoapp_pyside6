@@ -30,6 +30,7 @@ from utils.input_style_helper import (
 from utils.typography import get_fixed_font_sizes_pt, get_font_weights, get_master_font
 import utils.zoom as zoom_helper
 from utils.mixins import ZoomTableMixin
+from utils.number_formatters import format_angka_indonesia
 from utils.table_helper import ModelTableView, terapkan_tema_tabel
 from utils.date_ind_format import format_tanggal_ke_ui
 
@@ -71,11 +72,13 @@ class SubTabPengirim(QWidget, ZoomTableMixin):
     KOL_KOTA = 5
 
     SETTINGS_ORGANIZATION = "EkspedisiApp"
+    # Lebar kolom harus memakai key zoom yang sama dengan TabKontak.
+    ZOOM_KEY = "TabKontak"
     SETTINGS_APPLICATION = "SubTabMasterPengirim"
 
     KOLOM_PENCARIAN = (KOL_NAMA_PENGIRIM, KOL_TELEPON, KOL_ALAMAT, KOL_KOTA)
     HEADER_PENGIRIM = ("NO.", "ID SHIPPER", "NAMA PENGIRIM", "NO. HP", "ALAMAT", "KOTA")
-    HEADER_HISTORI = ("TANGGAL", "NO. RESI", "PENERIMA", "KOLI", "BERAT", "CBM", "ONGKIR")
+    HEADER_HISTORI = ("TANGGAL", "NO. RESI", "PENERIMA", "KOLI", "BERAT (kg)", "KUBIK (m3)", "ONGKIR (Rp)")
     LEBAR_PENGIRIM = KONTAK_PENGIRIM_COLUMN_WIDTHS
     LEBAR_HISTORI = KONTAK_HISTORY_COLUMN_WIDTHS
 
@@ -494,9 +497,9 @@ class SubTabPengirim(QWidget, ZoomTableMixin):
             format_tanggal_ke_ui(h[0]),
             str(h[1]),
             str(h[2]),
-            str(h[3]) if h[3] else "-",
-            str(h[4]) if h[4] else "-",
-            str(h[5]) if h[5] else "-",
+            format_angka_indonesia(h[3], kosong_jika_nol=True, nilai_kosong="-"),
+            format_angka_indonesia(h[4], kosong_jika_nol=True, nilai_kosong="-"),
+            format_angka_indonesia(h[5], kosong_jika_nol=True, nilai_kosong="-"),
             ongkir,
         )
 
@@ -542,9 +545,14 @@ class SubTabPengirim(QWidget, ZoomTableMixin):
     def _simpan_lebar(self, tabel, key):
         if self._sedang_menerapkan_zoom:
             return
-        widths = self._lebar_dasar_tabel(tabel)
+        # Simpan lebar dasar menggunakan faktor responsive + zoom yang sama
+        # dengan yang dipakai zoom_helper.terapkan_zoom_tabel().
+        widths = self._lebar_dasar_tabel(tabel, zoom_key=self.ZOOM_KEY)
         self._perbarui_cache_lebar_zoom(tabel, widths)
-        self._settings_kolom().setValue(key, widths)
+
+        settings = self._settings_kolom()
+        settings.setValue(key, [int(width) for width in widths])
+        settings.sync()
 
     def _muat_lebar(self, tabel, key, defaults):
         widths = self._settings_kolom().value(key)

@@ -1121,14 +1121,8 @@ class BillingQueueDialog(QDialog):
         self.tabel.setColumnCount(12)
         self.tabel.setHorizontalHeaderLabels((
             "✓", "NO. RESI", "CABANG", "TANGGAL", "PENGIRIM", "PENERIMA",
-            "TUJUAN", "KOLI", "BERAT", "CBM", "SUBTOTAL", "STATUS",
+            "TUJUAN", "KOLI", "BERAT (kg)", "KUBIK (m3)", "SUBTOTAL", "STATUS",
         ))
-        header_item_subtotal = self.tabel.horizontalHeaderItem(self.COL_ONGKIR)
-        if header_item_subtotal is not None:
-            set_tooltip(header_item_subtotal,
-                "Dasar tagihan yang dimasukkan ke Invoice. PPN dihitung sekali "
-                "dari subtotal gabungan Invoice."
-            )
         self.tabel.verticalHeader().setVisible(False)
         self.tabel.setAlternatingRowColors(True)
         self.tabel.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -1593,8 +1587,8 @@ class TabInvoice(QWidget):
         self.tabel_item_invoice.setAlternatingRowColors(True)
         layout.addWidget(self.tabel_item_invoice, 1)
 
-        # Footer dibuat dua bagian: informasi invoice di kiri, ringkasan dan
-        # aksi utama di kanan. Spreadsheet tetap menjadi area yang paling luas.
+        # Footer memisahkan metadata invoice dan ringkasan tagihan agar
+        # informasi pembayaran serta aksi akhir berada dalam satu kelompok.
         footer = QWidget(self.panel_kanan)
         footer_layout = QHBoxLayout(footer)
         footer_layout.setContentsMargins(0, 4, 0, 0)
@@ -1606,15 +1600,15 @@ class TabInvoice(QWidget):
         info_layout.setSpacing(0)
         self._bangun_header_invoice(info_layout)
 
-        summary_container = QWidget(footer)
+        summary_container = QGroupBox("Ringkasan Tagihan", footer)
         summary_layout = QVBoxLayout(summary_container)
-        summary_layout.setContentsMargins(0, 0, 0, 0)
-        summary_layout.setSpacing(4)
+        summary_layout.setContentsMargins(9, 7, 9, 7)
+        summary_layout.setSpacing(5)
         self._bangun_total_invoice(summary_layout)
         self._bangun_aksi_invoice(summary_layout)
 
-        footer_layout.addWidget(info_container, 7)
-        footer_layout.addWidget(summary_container, 3)
+        footer_layout.addWidget(info_container, 6)
+        footer_layout.addWidget(summary_container, 4)
         layout.addWidget(footer)
 
     def _bangun_header_invoice(self, layout):
@@ -1674,24 +1668,20 @@ class TabInvoice(QWidget):
         layout.addWidget(group_header)
 
     def _bangun_toolbar_invoice(self, layout):
-        # Hanya aksi khusus Kargo yang berada di luar editor.
-        # Perubahan struktur sheet native Univer disinkronkan oleh InvoiceSheetContainer
-        # ke active_columns dan template_config; kolom subtotal tetap dilindungi.
-        # Baris/kolom, paste, clear, dan format memakai UI native Univer.
+        # Aksi memasukkan Resi ditempatkan tepat di atas worksheet yang
+        # menerima datanya. Toolbar dan fitur spreadsheet tetap milik Univer.
         toolbar = QHBoxLayout()
-        self.btn_ambil_resi = QPushButton("Ambil Resi")
-        # Satu pintu untuk melihat histori sekaligus mencatat pembayaran.
-        # Nama atribut lama dipertahankan agar titik kontrol status yang sudah
-        # tersebar di TabInvoice tidak memerlukan refactor yang lebih luas.
-        self.btn_catat_pembayaran = QPushButton("Pembayaran")
-        set_tooltip(self.btn_catat_pembayaran,
-            "Lihat riwayat pembayaran dan catat pembayaran untuk sheet Invoice aktif."
-        )
-        self.btn_catat_pembayaran.setEnabled(False)
-        toolbar.addWidget(self.btn_ambil_resi)
+        self.lbl_title_sheet = QLabel("DAFTAR RESI INVOICE")
+        self.btn_ambil_resi = QPushButton("＋ Ambil Resi")
+        toolbar.addWidget(self.lbl_title_sheet)
         toolbar.addStretch()
-        toolbar.addWidget(self.btn_catat_pembayaran)
+        toolbar.addWidget(self.btn_ambil_resi)
         layout.addLayout(toolbar)
+
+        # Tombol pembayaran dibuat di sini agar semua titik kontrol status
+        # lama tetap memakai atribut yang sama, tetapi ditampilkan di ringkasan.
+        self.btn_catat_pembayaran = QPushButton("Pembayaran")
+        self.btn_catat_pembayaran.setEnabled(False)
 
     def _bangun_total_invoice(self, layout):
         vbox = QVBoxLayout()
@@ -1709,6 +1699,12 @@ class TabInvoice(QWidget):
             label.setAlignment(alignment)
             vbox.addWidget(label)
         layout.addLayout(vbox)
+
+        payment_row = QHBoxLayout()
+        payment_row.setContentsMargins(0, 1, 0, 0)
+        payment_row.addStretch()
+        payment_row.addWidget(self.btn_catat_pembayaran)
+        layout.addLayout(payment_row)
 
     def _bangun_aksi_invoice(self, layout):
         """Aksi utama Invoice: simpan data atau buka satu alur Print Preview."""
@@ -2422,12 +2418,12 @@ class TabInvoice(QWidget):
         item.setTextAlignment(self._alignment_tipe_invoice(column.get("type", "text")))
         try:
             value = _normalisasi_nilai_invoice(item.text(), column)
-        except ValueError as exc:
-            set_tooltip(item, str(exc))
-        else:
-            if item.text() != value:
-                item.setText(value)
-            set_tooltip(item, "")
+        except ValueError:
+            # Nilai invalid tetap dipertahankan agar validasi saat Simpan dapat
+            # mengarahkan pengguna ke sel yang bermasalah melalui dialog.
+            return
+        if item.text() != value:
+            item.setText(value)
 
     def _normalisasi_format_item_tabel(self):
         for row in range(self.tabel_item_invoice.rowCount()):
@@ -2481,11 +2477,6 @@ class TabInvoice(QWidget):
             return
         cancelled = bool(getattr(self, "_invoice_dibatalkan", False))
         button.setEnabled(not cancelled)
-        set_tooltip(button,
-            "Invoice BATAL tidak dapat dicetak."
-            if cancelled
-            else "Buka Print Preview untuk memeriksa, mencetak, menyimpan PDF, atau membagikan Invoice."
-        )
 
     def _refresh_invoice_editor_title(self, dirty=None):
         """Render active-sheet identity; '*' is reserved for edits on this sheet."""
@@ -2535,6 +2526,51 @@ class TabInvoice(QWidget):
         if self._workbook_mode_active:
             self._simpan_meta_sheet_aktif_ke_univer()
         self._refresh_invoice_editor_title(dirty=True)
+
+
+    def get_unsaved_changes(self):
+        """Laporkan perubahan Invoice/Workbook yang belum berhasil disimpan."""
+        if self._sedang_menyimpan_invoice:
+            return ["Proses penyimpanan Invoice masih berlangsung."]
+        dirty_sheet_ids = set(getattr(self, "_dirty_workbook_sheet_ids", set()) or ())
+        workbook_dirty = bool(
+            getattr(self, "_workbook_dirty", False)
+            or dirty_sheet_ids
+            or getattr(self, "_pending_workbook_rename", False)
+            or getattr(self, "_pending_workbook_capture", False)
+        )
+        invoice_dirty = bool(getattr(self, "_dirty", False))
+
+        if not workbook_dirty and not invoice_dirty:
+            return []
+
+        if getattr(self, "_workbook_mode_active", False):
+            sheet_names = []
+            sheet_meta = getattr(self, "_workbook_sheet_meta", {}) or {}
+            for sheet_id in sorted(dirty_sheet_ids):
+                meta = sheet_meta.get(str(sheet_id)) or {}
+                name = str(meta.get("sheet_name") or "").strip()
+                if name:
+                    sheet_names.append(name)
+
+            if invoice_dirty and not sheet_names:
+                active_id = str(getattr(self, "_active_workbook_sheet_id", "") or "")
+                meta = sheet_meta.get(active_id) or {}
+                active_name = str(meta.get("sheet_name") or "").strip()
+                if active_name:
+                    sheet_names.append(active_name)
+
+            workbook_no = str(getattr(self, "no_workbook_aktif", "") or "").strip()
+            workbook_label = f"Workbook {workbook_no}" if workbook_no else "Workbook Invoice"
+            if sheet_names:
+                daftar_sheet = ", ".join(dict.fromkeys(sheet_names))
+                return [f"Perubahan {workbook_label} ({daftar_sheet}) belum disimpan."]
+            return [f"Perubahan {workbook_label} belum disimpan."]
+
+        nomor = str(getattr(self, "no_invoice_aktif", "") or "").strip()
+        if nomor:
+            return [f"Perubahan Invoice {nomor} belum disimpan."]
+        return ["Draft Invoice baru belum disimpan."]
 
     def _apply_formula_for_row(self, row, edited_column=None):
         formula = self.active_template.get("formula")
@@ -4034,10 +4070,6 @@ class TabInvoice(QWidget):
             return
         with QSignalBlocker(self.txt_no_invoice):
             self.txt_no_invoice.setText(nomor)
-        set_tooltip(self.txt_no_invoice,
-            "Nomor perkiraan dari counter penomoran. "
-            "Nomor final dikonfirmasi server saat Simpan."
-        )
 
     def _gagal_preview_no_invoice(self, generation, pesan):
         if (
@@ -4048,10 +4080,6 @@ class TabInvoice(QWidget):
             return
         with QSignalBlocker(self.txt_no_invoice):
             self.txt_no_invoice.setText("")
-        set_tooltip(self.txt_no_invoice,
-            "Preview nomor Invoice belum tersedia. "
-            f"Nomor final tetap diminta saat Simpan. Detail: {pesan}"
-        )
 
     def _prefix_no_invoice_otomatis(self):
         # Kompatibilitas modul lama; bukan sumber aturan nomor.
@@ -4179,7 +4207,6 @@ class TabInvoice(QWidget):
         self.no_invoice_aktif = no_invoice
         with QSignalBlocker(self.txt_no_invoice):
             self.txt_no_invoice.setText(str(no_invoice))
-        set_tooltip(self.txt_no_invoice, "Nomor Invoice resmi yang berhasil disimpan.")
         self._dirty = False
         if self._active_workbook_sheet_id:
             self._dirty_workbook_sheet_ids.discard(str(self._active_workbook_sheet_id))
@@ -4591,11 +4618,6 @@ class TabInvoice(QWidget):
             self.txt_client.setText(client)
             with QSignalBlocker(self.txt_no_invoice):
                 self.txt_no_invoice.setText(self.no_invoice_aktif or "")
-            set_tooltip(self.txt_no_invoice,
-                "Nomor Invoice resmi yang tersimpan."
-                if self.no_invoice_aktif
-                else "Nomor perkiraan — nomor final dikonfirmasi saat Simpan."
-            )
             self.txt_ship_to.setText(str(meta.get("ship_to") or "").strip().upper())
             self._payment_info_snapshot = str(meta.get("payment_info") or self._payment_info_otomatis(meta.get("jenis_pajak"))).strip().upper()
             self._set_current_template_option(template_name)
@@ -4930,14 +4952,11 @@ class TabInvoice(QWidget):
             if self.no_invoice_aktif:
                 self._batalkan_preview_no_invoice()
                 nomor_display = self.no_invoice_aktif
-                tooltip_nomor = "Nomor Invoice resmi yang berhasil disimpan."
             else:
                 self._jadwalkan_preview_no_invoice()
                 nomor_display = ""
-                tooltip_nomor = "Nomor perkiraan — nomor final dikonfirmasi saat Simpan."
             with QSignalBlocker(self.txt_no_invoice):
                 self.txt_no_invoice.setText(nomor_display)
-            set_tooltip(self.txt_no_invoice, tooltip_nomor)
             self._refresh_invoice_editor_title(dirty=self._dirty)
             self.btn_simpan_db.setEnabled(pending_changes)
             self.btn_catat_pembayaran.setEnabled(bool(self.no_invoice_aktif))
@@ -6096,10 +6115,6 @@ class TabInvoice(QWidget):
                 )
                 with QSignalBlocker(self.txt_no_invoice):
                     self.txt_no_invoice.setText(active_no_invoice)
-                set_tooltip(self.txt_no_invoice,
-                    "Nomor Invoice resmi yang tersimpan."
-                    if active_no_invoice else "Sheet draft belum memiliki nomor Invoice."
-                )
                 self.txt_ship_to.setText(str(active_meta.get("ship_to") or "").strip().upper())
                 self._payment_info_snapshot = str(active_meta.get("payment_info") or "").strip().upper()
                 self._refresh_invoice_editor_title(dirty=False)
@@ -6190,7 +6205,6 @@ class TabInvoice(QWidget):
         self.status_invoice_aktif = status or "DRAFT"
         with QSignalBlocker(self.txt_no_invoice):
             self.txt_no_invoice.setText(str(no_invoice or "").upper())
-        set_tooltip(self.txt_no_invoice, "Nomor Invoice resmi yang tersimpan.")
         self.txt_client.setText(str(client or "").upper())
         self.txt_ship_to.setText(str(metadata.get("ship_to", "") or "").upper())
         # Pertahankan snapshot rekening pada invoice lama. Jika metadata lama

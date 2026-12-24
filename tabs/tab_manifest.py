@@ -626,7 +626,7 @@ class TabManifest(QWidget):
         self.edit_manifest_id = ""
         self._tanggal_edit_manifest = ""
         self._show_event_pertama = True
-        self._refresh_session_ui_pending = False
+        self._show_sync_pending = False
         self._sedang_menerapkan_zoom = False
         self._zoom_tabel_manifest_sudah_diterapkan = False
         self._sedang_memuat_tabel = False
@@ -650,6 +650,8 @@ class TabManifest(QWidget):
 
         self._kapal_master_by_key = {}
         self._export_manager = ExportManager(self)
+        self._unsaved_manifest_baseline = None
+        self._manifest_unsaved_work_lost = False
 
         self._ALIGNMENT_RESI_MANIFEST = tuple(
             (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -705,6 +707,7 @@ class TabManifest(QWidget):
         self.load_histori()
         self.generate_no_manifest()
         self.setup_autocomplete_truk()
+        self._unsaved_manifest_baseline = self._snapshot_unsaved_manifest_state()
 
     def _buat_panel_kiri(self):
         self.panel_kiri = QWidget()
@@ -993,7 +996,31 @@ class TabManifest(QWidget):
         setattr(tabel, "_status_color_delegate", delegate)
 
     def _bangun_tabel_manifest(self, layout_kiri):
-        self.tabel_manifest = ManifestTableView(self)
+        # Wadah tabel menampung pencarian dan tabel tanpa mengubah susunan panel.
+        self.wadah_tabel_manifest = QWidget(self)
+        layout_tabel_manifest = QVBoxLayout(self.wadah_tabel_manifest)
+        layout_tabel_manifest.setContentsMargins(0, 0, 0, 0)
+        layout_tabel_manifest.setSpacing(6)
+
+        self.txt_cari_resi_manifest = QLineEdit(self.wadah_tabel_manifest)
+        self.txt_cari_resi_manifest.setObjectName("txtCariResiManifest")
+        self._konfigurasi_lineedit_kapital(
+            self.txt_cari_resi_manifest,
+            "Cari resi, pengirim, penerima, tujuan...",
+            160,
+        )
+        self._filter_resi_manifest_timer = QTimer(self)
+        self._filter_resi_manifest_timer.setSingleShot(True)
+        self._filter_resi_manifest_timer.setInterval(160)
+        self._filter_resi_manifest_timer.timeout.connect(
+            self._jalankan_filter_resi_manifest_tertunda
+        )
+        self.txt_cari_resi_manifest.textChanged.connect(
+            self._jadwalkan_filter_resi_manifest
+        )
+        layout_tabel_manifest.addWidget(self.txt_cari_resi_manifest, 0)
+
+        self.tabel_manifest = ManifestTableView(self.wadah_tabel_manifest)
         self.tabel_manifest.setColumnCount(MANIFEST_TABLE_COLUMN_COUNT)
         self.tabel_manifest.setHorizontalHeaderLabels([
             "✔", "NO.", "RESI", "TGL MASUK", "PENGIRIM", "PENERIMA",
@@ -1074,7 +1101,8 @@ class TabManifest(QWidget):
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Expanding,
         )
-        layout_kiri.addWidget(self.tabel_manifest, 1)
+        layout_tabel_manifest.addWidget(self.tabel_manifest, 1)
+        layout_kiri.addWidget(self.wadah_tabel_manifest, 1)
         layout_kiri.setStretch(0, 0)
         layout_kiri.setStretch(1, 0)
         layout_kiri.setStretch(2, 1)
@@ -1600,6 +1628,37 @@ class TabManifest(QWidget):
             status_tag="BELONG" if belong else "",
         )
 
+    def _jadwalkan_filter_resi_manifest(self, _text=None):
+        """Debounce pencarian agar pemindaian baris tidak berjalan tiap ketikan."""
+        timer = getattr(self, "_filter_resi_manifest_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _jalankan_filter_resi_manifest_tertunda(self):
+        self.filter_resi_manifest(self.txt_cari_resi_manifest.text())
+
+    def filter_resi_manifest(self, text):
+        """Sembunyikan baris yang tidak cocok tanpa mereset model atau checkbox."""
+        keyword = str(text or "").strip().casefold()
+        model = self.tabel_manifest.model()
+        rows = getattr(model, "_rows", ())
+
+        frozen_table = getattr(self.tabel_manifest, "frozen_table", None)
+        views = (self.tabel_manifest, frozen_table)
+
+        for row_number, row in enumerate(rows):
+            if keyword:
+                haystack = " ".join(
+                    str(value or "") for value in getattr(row, "values", ())
+                ).casefold()
+                visible = keyword in haystack
+            else:
+                visible = True
+
+            for view in views:
+                if view is not None:
+                    view.setRowHidden(row_number, not visible)
+
     @db_service.profile_performance("Manifest.load_available_resi", threshold=0.05)
     def load_data_resi_gudang(self):
         if self._sedang_memuat_tabel:
@@ -1638,9 +1697,15 @@ class TabManifest(QWidget):
                 f"Gagal memuat data resi manifest:\n{exc}",
             )
         finally:
+            # Filter diterapkan kembali sesudah setRows() agar hasil reload tetap
+            # sesuai kata kunci; baris hanya disembunyikan, bukan dihapus dari model.
+            if hasattr(self, "txt_cari_resi_manifest"):
+                self.filter_resi_manifest(self.txt_cari_resi_manifest.text())
             tabel.blockSignals(signals_were_blocked)
             tabel.setUpdatesEnabled(updates_were_enabled)
             tabel.viewport().update()
+            if getattr(tabel, "frozen_table", None) is not None:
+                tabel.frozen_table.viewport().update()
             self._sedang_memuat_tabel = False
 
     def _judul_grup_histori_manifest(self, tanggal_raw, tahun_terpilih):
@@ -1933,6 +1998,63 @@ class TabManifest(QWidget):
                 child_item.setFont(0, font_tanggal)
                 child_item.setForeground(0, QBrush(warna_abu))
 
+
+    def _snapshot_unsaved_manifest_state(self):
+        """Snapshot pilihan Resi, keterangan per baris, dan metadata draft Manifest."""
+        model = self.tabel_manifest.model()
+        rows = []
+        for row_number in range(model.rowCount()):
+            nomor = str(
+                model.data(model.index(row_number, self.KOL_RESI), Qt.ItemDataRole.DisplayRole)
+                or ""
+            ).strip().upper()
+            checked = (
+                _normalisasi_manifest_check_state(
+                    model.data(model.index(row_number, self.KOL_CHECK), Qt.ItemDataRole.CheckStateRole)
+                ) is True
+            )
+            keterangan = str(
+                model.data(model.index(row_number, self.KOL_KET), Qt.ItemDataRole.EditRole)
+                or ""
+            ).strip().upper()
+            if checked or keterangan:
+                rows.append((nomor, checked, keterangan))
+
+        jenis_truk = (
+            self.cb_jenis_truk.currentText().strip()
+            if self.cb_jenis_truk.currentIndex() > 0 else ""
+        )
+        return (
+            tuple(rows),
+            self.txt_nama_kapal.text().strip().upper(),
+            self.txt_note_manifest.text().strip().upper(),
+            jenis_truk.upper(),
+            self.txt_jenis_truk_lain.text().strip().upper(),
+            self.txt_no_pol.text().strip().upper(),
+            self.txt_sopir.text().strip().upper(),
+            self.txt_keterangan.text().strip().upper(),
+            bool(self.is_edit_mode),
+            str(self.edit_manifest_id or "").strip().upper(),
+        )
+
+    def get_unsaved_changes(self):
+        """Ringkasan draft Manifest yang belum dikirim melalui tombol Simpan."""
+        if self._manifest_unsaved_work_lost:
+            return ["Draft Manifest berubah sebelum daftar Resi dimuat ulang dan belum disimpan."]
+        if self._sedang_memproses_manifest:
+            return ["Proses penyimpanan Manifest masih berlangsung."]
+
+        baseline = getattr(self, "_unsaved_manifest_baseline", None)
+        if baseline is None:
+            return []
+        if self._snapshot_unsaved_manifest_state() == baseline:
+            return []
+
+        nomor = str(self.edit_manifest_id or "").strip().upper()
+        if self.is_edit_mode and nomor:
+            return [f"Perubahan Manifest {nomor} belum disimpan."]
+        return ["Draft Manifest (pilihan Resi atau data armada) belum disimpan."]
+
     def _ambil_resi_terpilih_manifest(self):
         resi = []
         tabel = self.tabel_manifest
@@ -2122,6 +2244,8 @@ class TabManifest(QWidget):
         self.load_data_resi_gudang()
         self.load_histori()
         self.generate_no_manifest()
+        self._manifest_unsaved_work_lost = False
+        self._unsaved_manifest_baseline = self._snapshot_unsaved_manifest_state()
 
     def update_truk_ke_manifest(self):
         if self._sedang_memproses_manifest:
@@ -2248,6 +2372,7 @@ class TabManifest(QWidget):
             data = db_service.ambil_resi_detail_untuk_cetak(
                 kode_cabang,
                 daftar_resi,
+                m_id,
             ) or []
             if not data:
                 QMessageBox.warning(
@@ -2270,16 +2395,16 @@ class TabManifest(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "Error", f"Gagal cetak: {exc}")
 
-    def _refresh_session_ui_setelah_show(self):
-        """Refresh setelah Qt menyelesaikan layout dan aktivasi halaman tab."""
-        self._refresh_session_ui_pending = False
+    def _sinkronkan_tampilan_setelah_show(self):
+        """Sinkronkan viewport setelah tab aktif tanpa memuat ulang draft/data."""
+        self._show_sync_pending = False
         if not self.isVisible():
             return
 
-        self.refresh_session_ui()
-
-        # Model reset dilakukan setelah halaman benar-benar aktif agar view utama,
-        # frozen columns, dan panel histori menggambar ulang pada viewport yang siap.
+        # Jangan panggil refresh_session_ui() di sini. Refresh itu mereset model
+        # tabel, sehingga centang manual dan posisi scroll pengguna akan hilang.
+        # Pemanggilan refresh_session_ui() tetap tersedia untuk refresh eksplisit
+        # setelah perubahan sesi/cabang yang memang membutuhkan data baru.
         tabel = getattr(self, "tabel_manifest", None)
         if tabel is not None:
             tabel.updateGeometry()
@@ -2301,11 +2426,11 @@ class TabManifest(QWidget):
         if self._show_event_pertama:
             self._show_event_pertama = False
             self.perbarui_tanggal_header()
-        elif not self._refresh_session_ui_pending:
-            # Jangan reset model di tengah showEvent: QTabWidget masih mengatur
-            # geometry/viewport halaman yang baru saja diaktifkan.
-            self._refresh_session_ui_pending = True
-            QTimer.singleShot(0, self._refresh_session_ui_setelah_show)
+        elif not self._show_sync_pending:
+            # Tunggu QTabWidget menyelesaikan geometry sebelum sinkronisasi view.
+            # Perpindahan tab tidak boleh memicu reload data atau reset model.
+            self._show_sync_pending = True
+            QTimer.singleShot(0, self._sinkronkan_tampilan_setelah_show)
 
         if not self._zoom_tabel_manifest_sudah_diterapkan:
             self._terapkan_zoom_tabel_manifest(
@@ -2339,7 +2464,7 @@ class TabManifest(QWidget):
                     self.cb_filter_wilayah, self.txt_nama_kapal, self.txt_note_manifest,
                     self.cb_jenis_truk, self.txt_jenis_truk_lain, self.txt_no_pol,
                     self.txt_sopir, self.txt_keterangan, self.cb_tahun_filter,
-                    self.txt_cari_histori,
+                    self.txt_cari_histori, self.txt_cari_resi_manifest,
                 ))
             self._tinggi_input_manifest_sudah_diterapkan = True
 
@@ -2553,6 +2678,10 @@ class TabManifest(QWidget):
             self.batal_edit()
             return
 
+        baseline = getattr(self, "_unsaved_manifest_baseline", None)
+        if baseline is not None and self._snapshot_unsaved_manifest_state() != baseline:
+            self._manifest_unsaved_work_lost = True
+
         self.generate_no_manifest()
         self.load_data_resi_gudang()
 
@@ -2673,6 +2802,8 @@ class TabManifest(QWidget):
         self.btn_batal_edit.show()
         self.sesuaikan_tema_lokal()
         self.load_data_resi_gudang()
+        # Centang dan metadata yang dimuat dari manifest lama adalah baseline edit.
+        self._unsaved_manifest_baseline = self._snapshot_unsaved_manifest_state()
 
     def aktifkan_mode_edit(
         self,
@@ -2734,3 +2865,5 @@ class TabManifest(QWidget):
         self.sesuaikan_tema_lokal()
         self.generate_no_manifest()
         self.load_data_resi_gudang()
+        self._manifest_unsaved_work_lost = False
+        self._unsaved_manifest_baseline = self._snapshot_unsaved_manifest_state()

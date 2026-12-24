@@ -10,7 +10,7 @@ from audit_context import install_sqlite_audit_functions
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_NAME = "database_cargo.db"
-DB_SCHEMA_VERSION = 28
+DB_SCHEMA_VERSION = 29
 
 _SCHEMA_STATEMENTS = (
     """
@@ -3456,6 +3456,134 @@ def _migration_v28(cursor) -> None:
     """)
 
 
+def _migration_v29(cursor) -> None:
+    """Forwarding Jakarta -> Surabaya dengan relasi Resi yang tersinkronisasi.
+
+    Satu Resi Jakarta memiliki satu relasi forwarding aktif. Relasi ini menyimpan
+    Manifest Jakarta asal sekaligus Manifest Surabaya tujuan sehingga
+    data_resi.no_manifest tetap khusus untuk Manifest lokal cabang asal.
+    """
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS manifest_jakarta_detail (
+            sync_id TEXT PRIMARY KEY,
+            manifest_jakarta_id TEXT NOT NULL,
+            no_resi TEXT NOT NULL UNIQUE,
+            kode_cabang_asal TEXT NOT NULL DEFAULT 'JKT',
+            manifest_surabaya_id TEXT,
+            truk_surabaya TEXT,
+            tanggal_keluar_surabaya TEXT,
+            ket_manifest_surabaya TEXT,
+            status_surabaya TEXT NOT NULL DEFAULT 'DI GUDANG',
+            revision INTEGER NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            deleted_at TEXT,
+            created_by_user_id TEXT,
+            created_by_username TEXT,
+            created_by_name TEXT,
+            updated_by_user_id TEXT,
+            updated_by_username TEXT,
+            updated_by_name TEXT,
+            is_synced INTEGER NOT NULL DEFAULT 0,
+            CHECK (UPPER(TRIM(kode_cabang_asal)) = 'JKT'),
+            FOREIGN KEY (manifest_jakarta_id)
+                REFERENCES manifest(id_manifest) ON UPDATE CASCADE ON DELETE RESTRICT,
+            FOREIGN KEY (manifest_surabaya_id)
+                REFERENCES manifest(id_manifest) ON UPDATE CASCADE ON DELETE SET NULL,
+            FOREIGN KEY (no_resi)
+                REFERENCES data_resi(no_resi) ON UPDATE CASCADE ON DELETE CASCADE
+        )
+        """
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_manifest_jakarta_detail_header "
+        "ON manifest_jakarta_detail(manifest_jakarta_id, deleted_at)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_manifest_jakarta_detail_sby "
+        "ON manifest_jakarta_detail(manifest_surabaya_id, deleted_at)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_manifest_jakarta_detail_resi "
+        "ON manifest_jakarta_detail(no_resi, deleted_at)"
+    )
+
+    fields = (
+        "sync_id", "manifest_jakarta_id", "no_resi", "kode_cabang_asal",
+        "manifest_surabaya_id", "truk_surabaya", "tanggal_keluar_surabaya",
+        "ket_manifest_surabaya", "status_surabaya", "revision", "created_at",
+        "updated_at", "deleted_at", "created_by_user_id", "created_by_username",
+        "created_by_name", "updated_by_user_id", "updated_by_username", "updated_by_name",
+    )
+    new_actor_expr = {
+        "created_by_user_id": "COALESCE(NEW.created_by_user_id, mkt_audit_user_id())",
+        "created_by_username": "COALESCE(NULLIF(NEW.created_by_username, ''), mkt_audit_username())",
+        "created_by_name": "COALESCE(NULLIF(NEW.created_by_name, ''), mkt_audit_name())",
+        "updated_by_user_id": "COALESCE(NEW.updated_by_user_id, mkt_audit_user_id())",
+        "updated_by_username": "COALESCE(NULLIF(NEW.updated_by_username, ''), mkt_audit_username())",
+        "updated_by_name": "COALESCE(NULLIF(NEW.updated_by_name, ''), mkt_audit_name())",
+    }
+    old_actor_expr = {
+        "created_by_user_id": "OLD.created_by_user_id",
+        "created_by_username": "OLD.created_by_username",
+        "created_by_name": "OLD.created_by_name",
+        "updated_by_user_id": "OLD.updated_by_user_id",
+        "updated_by_username": "OLD.updated_by_username",
+        "updated_by_name": "OLD.updated_by_name",
+    }
+    new_payload = "json_object(" + ", ".join(
+        f"'{field}', {new_actor_expr.get(field, f'NEW.{field}')}" for field in fields
+    ) + ")"
+    old_payload = "json_object(" + ", ".join(
+        f"'{field}', {old_actor_expr.get(field, f'OLD.{field}')}" for field in fields
+    ) + ")"
+    trigger_names = (
+        "trg_local_manifest_jakarta_detail_outbox_insert",
+        "trg_local_manifest_jakarta_detail_outbox_update",
+        "trg_local_manifest_jakarta_detail_outbox_delete",
+    )
+    for name in trigger_names:
+        cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+    cursor.execute(f"""
+        CREATE TRIGGER {trigger_names[0]}
+        AFTER INSERT ON manifest_jakarta_detail
+        WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id = 1), 0) = 0
+        BEGIN
+            INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
+            VALUES ('manifest_jakarta_detail', NEW.sync_id, 'INSERT', {new_payload});
+        END
+    """)
+    changed_columns = (
+        "manifest_jakarta_id", "no_resi", "kode_cabang_asal", "manifest_surabaya_id",
+        "truk_surabaya", "tanggal_keluar_surabaya", "ket_manifest_surabaya",
+        "status_surabaya", "revision", "updated_at", "deleted_at",
+    )
+    changed_expr = " OR ".join(
+        f"NEW.{column} IS NOT OLD.{column}" for column in changed_columns
+    )
+    cursor.execute(f"""
+        CREATE TRIGGER {trigger_names[1]}
+        AFTER UPDATE ON manifest_jakarta_detail
+        WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id = 1), 0) = 0
+         AND ({changed_expr})
+        BEGIN
+            INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
+            VALUES ('manifest_jakarta_detail', NEW.sync_id, 'UPDATE', {new_payload});
+        END
+    """)
+    cursor.execute(f"""
+        CREATE TRIGGER {trigger_names[2]}
+        AFTER DELETE ON manifest_jakarta_detail
+        WHEN COALESCE((SELECT suppress_outbox FROM sync_control WHERE id = 1), 0) = 0
+        BEGIN
+            INSERT INTO sync_outbox(table_name, record_key, operation, payload_json)
+            VALUES ('manifest_jakarta_detail', OLD.sync_id, 'DELETE', {old_payload});
+        END
+    """)
+
+
 _SCHEMA_MIGRATIONS = {
     1: _migration_v1,
     2: _migration_v2,
@@ -3485,6 +3613,7 @@ _SCHEMA_MIGRATIONS = {
     26: _migration_v26,
     27: _migration_v27,
     28: _migration_v28,
+    29: _migration_v29,
 }
 
 

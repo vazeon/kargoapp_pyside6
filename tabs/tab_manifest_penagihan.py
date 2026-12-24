@@ -373,6 +373,10 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
         self._bangun_ui()
         self.refresh_session_ui()
 
+    def get_unsaved_changes(self):
+        """Perubahan sel Rekap Penagihan langsung di-upsert ke database."""
+        return []
+
     @staticmethod
     def _kode_cabang_aktif() -> str:
         kode_cabang = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()

@@ -172,8 +172,9 @@ def _pastikan_boleh_kelola_master_kapal():
         )
 
 
+
 def boleh_kelola_penagihan():
-    """True hanya untuk akun Admin dengan home branch kantor pusat Surabaya."""
+    """True hanya untuk akun non-developer dengan home branch kantor pusat Surabaya."""
     if bool(CURRENT_SESSION.get("is_developer")):
         return False
     home_branch = _upper(CURRENT_SESSION.get("home_kode_cabang"))
@@ -2871,6 +2872,15 @@ def _update_transaksi_resi_cursor(
     detail_operations=None, audit_source="TAB_RESI",
 ):
     """Jalankan isi transaksi edit Resi memakai cursor aktif."""
+    if str(audit_source or "").strip().upper() == "MANIFEST_PENAGIHAN":
+        try:
+            _pastikan_boleh_kelola_penagihan()
+        except PermissionError:
+            return None, None, KesalahanTransaksiResi(
+                KODE_DB_ERROR,
+                "Penagihan hanya dapat dikelola oleh Admin Pusat Surabaya.",
+            )
+
     row_lama = cursor.execute(
         """
         SELECT penerima, revision, pembayaran, tanggal_pembayaran_resi
@@ -3319,8 +3329,6 @@ class BukuGudangFilter:
     TANGGAL_MASUK = "tanggal_masuk"
     TANGGAL_KELUAR = "tanggal_keluar"
     STATUS_RESI = "status_resi"
-    STATUS_PENAGIHAN = "status_penagihan"
-    STATUS_PENAGIHAN_KOLOM = "status_penagihan_kolom"
     TRUK = "truk"
     PENGIRIM = "pengirim"
     KOTA_ASAL = "kota_asal"
@@ -3370,30 +3378,6 @@ def _normalisasi_filter_bulan(value):
         if 1 <= nomor <= 12 and nomor not in hasil:
             hasil.append(nomor)
     return sorted(hasil)
-
-def _normalisasi_filter_status_penagihan(value):
-    return str(
-        getattr(value, "value", value) or ""
-    ).strip().upper().replace("_", " ")
-
-def _status_penagihan_cocok(info, filter_status):
-    pilihan = _normalisasi_filter_status_penagihan(filter_status)
-    if pilihan in {"", "SEMUA", "SEMUA TAGIHAN"}:
-        return True
-
-    ada_invoice = bool(info and str(info.get("no_invoice", "")).strip())
-    status = str((info or {}).get("status", "") or "").strip().upper()
-    if pilihan == "BELUM INVOICE":
-        return not ada_invoice
-    if pilihan in {"SUDAH INVOICE", "SUDAH DITAGIH"}:
-        return ada_invoice
-    if pilihan in {"BELUM LUNAS", "DRAFT"}:
-        return ada_invoice and status not in {"LUNAS", "MACET"}
-    if pilihan == "LUNAS":
-        return ada_invoice and status == "LUNAS"
-    if pilihan == "MACET":
-        return ada_invoice and status == "MACET"
-    return True
 
 def _ambil_peta_status_penagihan_batch(no_resi_list):
     """Baca status terbaru secara batch setiap reload, tanpa cache lintas edit."""
@@ -3584,26 +3568,14 @@ def ambil_fingerprint_data_buku_gudang(kode_cabang, wilayah, tahun_terpilih):
 
 
 def ambil_data_buku_gudang(kode_cabang, wilayah, tahun_terpilih, filters=None):
-    """Ambil data Buku Gudang grouped multi-row beserta status penagihan terbaru.
+    """Ambil data Buku Gudang grouped multi-row dan metadata status invoice.
 
-    ``filters`` hanya menerima key dari :class:`BukuGudangFilter`. Filter
-    bulan dan kedua sumber status penagihan diproses secara khusus. Filter
-    kolom lainnya memakai pemetaan SQL tetap dan parameter query.
+    Metadata invoice tetap disertakan untuk mempertahankan pewarnaan status
+    baris pada UI. Filter tampilan tidak lagi mencakup status penagihan.
     """
 
     incoming_filters = dict(filters or {})
     bulan_terpilih = incoming_filters.pop(BukuGudangFilter.BULAN, None)
-    status_penagihan = incoming_filters.pop(
-        BukuGudangFilter.STATUS_PENAGIHAN, None
-    )
-    status_penagihan_kolom = incoming_filters.pop(
-        BukuGudangFilter.STATUS_PENAGIHAN_KOLOM, None
-    )
-    filter_penagihan = [
-        value
-        for value in (status_penagihan, status_penagihan_kolom)
-        if str(value or "").strip()
-    ]
 
     unknown_filters = set(incoming_filters) - set(BUKU_GUDANG_SQL_FILTER_MAPPING)
     if unknown_filters:
@@ -3672,13 +3644,7 @@ def ambil_data_buku_gudang(kode_cabang, wilayah, tahun_terpilih, filters=None):
     hasil = []
     for row in rows:
         no_resi = str(row[0] or "").strip().upper()
-        info = peta_invoice.get(no_resi)
-        if not all(
-            _status_penagihan_cocok(info, pilihan)
-            for pilihan in filter_penagihan
-        ):
-            continue
-        info = info or {}
+        info = peta_invoice.get(no_resi) or {}
         hasil.append(tuple(row) + (
             str(info.get("no_invoice", "") or ""),
             str(info.get("status", "") or "").upper(),
@@ -4087,11 +4053,6 @@ def update_baris_buku_gudang(
             return False
     if not safe_updates and not item_updates and detail_barang is None:
         return True
-    if str(audit_source or "").strip().upper() == "MANIFEST_PENAGIHAN":
-        try:
-            _pastikan_boleh_kelola_penagihan()
-        except PermissionError:
-            return False
     try:
         _pastikan_boleh_tulis_cabang(kode_cabang)
     except PermissionError:
@@ -4256,6 +4217,63 @@ def ambil_detail_truk_by_sopir(sopir, kode_cabang=None):
         (_kode_cabang_aktif(kode_cabang), str(sopir or "").strip().upper()),
     )
 
+
+def ambil_detail_truk_jakarta_by_nopol(no_polisi, kode_cabang="JKT"):
+    """Lookup detail truk milik master cabang Jakarta berdasarkan nomor polisi."""
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if cabang != "JKT":
+        return None
+    return _fetchone(
+        """SELECT COALESCE(jenis_truk, ''), COALESCE(no_polisi, ''),
+                  COALESCE(nama_sopir, ''), COALESCE(ket_truk, '')
+           FROM truk
+           WHERE UPPER(kode_cabang)='JKT' AND UPPER(TRIM(no_polisi))=?
+           LIMIT 1""",
+        (str(no_polisi or "").strip().upper(),),
+    )
+
+
+def ambil_detail_truk_jakarta_by_sopir(nama_sopir, kode_cabang="JKT"):
+    """Lookup detail truk milik master cabang Jakarta berdasarkan nama sopir."""
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if cabang != "JKT":
+        return None
+    return _fetchone(
+        """SELECT COALESCE(jenis_truk, ''), COALESCE(no_polisi, ''),
+                  COALESCE(nama_sopir, ''), COALESCE(ket_truk, '')
+           FROM truk
+           WHERE UPPER(kode_cabang)='JKT' AND UPPER(TRIM(nama_sopir))=?
+           ORDER BY updated_at DESC
+           LIMIT 1""",
+        (str(nama_sopir or "").strip().upper(),),
+    )
+
+
+def ambil_detail_truk_manifest_jakarta(manifest_id, kode_cabang="JKT"):
+    """Ambil snapshot header armada Manifest Jakarta beserta master truk JKT."""
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if cabang != "JKT":
+        return None
+    return _fetchone(
+        """
+        SELECT COALESCE(m.no_polisi, ''),
+               COALESCE(m.nama_sopir, ''),
+               COALESCE(t.jenis_truk, ''),
+               COALESCE(t.ket_truk, '')
+        FROM manifest AS m
+        LEFT JOIN truk AS t
+               ON t.kode_cabang = m.kode_cabang
+              AND UPPER(TRIM(t.no_polisi)) = UPPER(TRIM(COALESCE(m.no_polisi, '')))
+        WHERE m.id_manifest = ?
+          AND UPPER(m.kode_cabang) = 'JKT'
+          AND UPPER(COALESCE(m.status_manifest, '')) = 'FORWARDING'
+          AND COALESCE(TRIM(m.deleted_at), '') = ''
+        LIMIT 1
+        """,
+        (str(manifest_id or "").strip().upper(),),
+    )
+
+
 def ambil_no_manifest_list_by_prefix(prefix, kode_cabang):
     return _fetchall(
         "SELECT no_manifest FROM data_resi WHERE no_manifest LIKE ? AND kode_cabang = ?",
@@ -4263,12 +4281,46 @@ def ambil_no_manifest_list_by_prefix(prefix, kode_cabang):
     )
 
 def ambil_daftar_tahun_manifest(kode_cabang):
+    """Tahun Manifest cabang aktif, termasuk Manifest SBY dari forwarding JKT."""
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if not cabang:
+        return []
+    if cabang != "SBY":
+        return _fetchall(
+            """SELECT DISTINCT substr(tanggal_keluar, 1, 4)
+               FROM data_resi
+               WHERE no_manifest IS NOT NULL AND tanggal_keluar IS NOT NULL
+                 AND kode_cabang = ?""",
+            (cabang,),
+        )
     return _fetchall(
-        "SELECT DISTINCT substr(tanggal_keluar, 1, 4) FROM data_resi WHERE no_manifest IS NOT NULL AND tanggal_keluar IS NOT NULL AND kode_cabang = ?",
-        (kode_cabang,),
+        """SELECT DISTINCT tahun FROM (
+               SELECT substr(r.tanggal_keluar, 1, 4) AS tahun
+               FROM data_resi AS r
+               WHERE r.no_manifest IS NOT NULL AND r.tanggal_keluar IS NOT NULL
+                 AND UPPER(r.kode_cabang) = 'SBY'
+               UNION
+               SELECT substr(m.tanggal, 1, 4) AS tahun
+               FROM manifest_jakarta_detail AS f
+               INNER JOIN manifest AS m
+                       ON m.id_manifest = f.manifest_surabaya_id
+                      AND UPPER(m.kode_cabang) = 'SBY'
+               WHERE COALESCE(TRIM(f.deleted_at), '') = ''
+                 AND COALESCE(TRIM(f.manifest_surabaya_id), '') <> ''
+                 AND COALESCE(TRIM(m.tanggal), '') <> ''
+           ) WHERE tahun GLOB '[0-9][0-9][0-9][0-9]'
+           ORDER BY tahun DESC"""
     )
 
 def ambil_resi_untuk_manifest(kode_cabang, wilayah, is_edit_mode, edit_manifest_id):
+    """Ambil Resi lokal SBY dan Resi JKT yang sudah diteruskan melalui Manifest Jakarta."""
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if not cabang:
+        return []
+    manifest_id = str(edit_manifest_id or '').strip().upper()
+    if is_edit_mode and not manifest_id:
+        return []
+
     if is_edit_mode:
         query = """SELECT no_resi, tanggal_masuk, pengirim, penerima, kota_tujuan,
                           nama_barang, koli, berat, cbm, no_manifest,
@@ -4277,7 +4329,7 @@ def ambil_resi_untuk_manifest(kode_cabang, wilayah, is_edit_mode, edit_manifest_
                    WHERE kode_cabang = ?
                      AND (no_manifest = ? OR (kota_tujuan LIKE ? AND (no_manifest IS NULL OR TRIM(no_manifest) = '')))
                    ORDER BY CASE WHEN no_manifest = ? THEN 0 ELSE 1 END, tanggal_masuk ASC"""
-        params = (kode_cabang, edit_manifest_id, f"%{wilayah}%", edit_manifest_id)
+        params = (cabang, manifest_id, f"%{wilayah}%", manifest_id)
     else:
         query = """SELECT no_resi, tanggal_masuk, pengirim, penerima, kota_tujuan,
                           nama_barang, koli, berat, cbm, NULL as no_manifest,
@@ -4287,17 +4339,49 @@ def ambil_resi_untuk_manifest(kode_cabang, wilayah, is_edit_mode, edit_manifest_
                      AND kota_tujuan LIKE ?
                      AND (no_manifest IS NULL OR TRIM(no_manifest) = '')
                    ORDER BY tanggal_masuk ASC"""
-        params = (kode_cabang, f"%{wilayah}%")
-    return _fetchall(query, params)
+        params = (cabang, f"%{wilayah}%")
+
+    hasil = list(_fetchall(query, params) or [])
+    if cabang != 'SBY':
+        return hasil
+
+    # Forwarding Jakarta menjadi sumber Resi tambahan di daftar SBY. Resi yang
+    # sudah masuk Manifest SBY lain tidak ditampilkan; saat edit, Resi yang
+    # sedang berada di Manifest ini tetap tampil agar dapat dipertahankan/dikeluarkan.
+    forwarded_query = """SELECT r.no_resi, r.tanggal_masuk, r.pengirim, r.penerima,
+                               r.kota_tujuan, r.nama_barang, r.koli, r.berat, r.cbm,
+                               f.manifest_surabaya_id, r.total_ongkir,
+                               COALESCE(f.ket_manifest_surabaya, '')
+                        FROM v_data_resi AS r
+                        INNER JOIN manifest_jakarta_detail AS f ON f.no_resi = r.no_resi
+                        WHERE UPPER(r.kode_cabang) = 'JKT'
+                          AND COALESCE(TRIM(r.deleted_at), '') = ''
+                          AND COALESCE(TRIM(f.deleted_at), '') = ''
+                          AND r.kota_tujuan LIKE ?
+                          AND (COALESCE(TRIM(f.manifest_surabaya_id), '') = '' OR f.manifest_surabaya_id = ?)
+                        ORDER BY CASE WHEN f.manifest_surabaya_id = ? THEN 0 ELSE 1 END,
+                                 r.tanggal_masuk ASC, r.no_resi ASC"""
+    forwarded = _fetchall(
+        forwarded_query,
+        (f"%{wilayah}%", manifest_id if is_edit_mode else "", manifest_id),
+    ) or []
+    hasil.extend(forwarded)
+    return hasil
 
 def ambil_histori_manifest(kode_cabang, tahun_terpilih):
+    """Riwayat Manifest cabang, termasuk jumlah Resi forwarding Jakarta untuk Manifest SBY."""
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
     query = """
         SELECT DISTINCT r1.tanggal_keluar, r1.no_manifest, r1.truk,
                         COALESCE(m.nama_kapal, ''),
                         (SELECT COUNT(*)
                          FROM data_resi r2
                          WHERE r2.no_manifest = r1.no_manifest
-                           AND r2.kode_cabang = r1.kode_cabang),
+                           AND r2.kode_cabang = r1.kode_cabang)
+                        + (SELECT COUNT(*)
+                           FROM manifest_jakarta_detail f2
+                           WHERE f2.manifest_surabaya_id = r1.no_manifest
+                             AND COALESCE(TRIM(f2.deleted_at), '') = ''),
                         COALESCE(m.note_manifest, '')
         FROM data_resi r1
         LEFT JOIN manifest m
@@ -4311,42 +4395,84 @@ def ambil_histori_manifest(kode_cabang, tahun_terpilih):
         query += " AND r1.tanggal_keluar LIKE ?"
         params.append(f"{tahun_terpilih}-%")
     query += " ORDER BY r1.tanggal_keluar ASC, r1.no_manifest ASC"
-    return _fetchall(query, params)
+    hasil = list(_fetchall(query, params) or [])
 
+    if kode_cabang == 'SBY':
+        forwarding_rows = _fetchall(
+            """SELECT m.tanggal, f.manifest_surabaya_id, f.truk_surabaya,
+                      COALESCE(m.nama_kapal, ''),
+                      (SELECT COUNT(*) FROM manifest_jakarta_detail f2
+                       WHERE f2.manifest_surabaya_id=f.manifest_surabaya_id
+                         AND COALESCE(TRIM(f2.deleted_at),'')=''),
+                      COALESCE(m.note_manifest, '')
+               FROM manifest_jakarta_detail f
+               INNER JOIN manifest m ON m.id_manifest=f.manifest_surabaya_id
+                                    AND UPPER(m.kode_cabang)='SBY'
+               WHERE COALESCE(TRIM(f.deleted_at),'')=''
+               GROUP BY f.manifest_surabaya_id
+               """
+        ) or []
+        for row in forwarding_rows:
+            tanggal = str(row[0] or '')
+            if tahun_terpilih and tahun_terpilih != 'Semua' and not tanggal.startswith(f"{tahun_terpilih}-"):
+                continue
+            if not any(str(item[1] or '').upper() == str(row[1] or '').upper() for item in hasil):
+                hasil.append(row)
+        hasil.sort(key=lambda row: (str(row[0] or ''), str(row[1] or '')))
+    return hasil
 
 def ambil_opsi_ekspor_manifest(kode_cabang):
-    """Daftar pasangan tahun/provinsi yang memiliki Manifest pada cabang aktif."""
+    """Daftar pasangan tahun/provinsi, termasuk forwarding JKT di Manifest SBY."""
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if not cabang:
+        return []
+    if cabang != "SBY":
+        return _fetchall(
+            """SELECT DISTINCT
+                   SUBSTR(COALESCE(NULLIF(r.tanggal_keluar, ''), NULLIF(m.tanggal, '')), 1, 4) AS tahun,
+                   CASE WHEN INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') > 0
+                        THEN SUBSTR(UPPER(TRIM(r.kota_tujuan)), 1,
+                                    INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') - 1)
+                        ELSE UPPER(TRIM(r.kota_tujuan)) END AS provinsi
+               FROM data_resi r
+               LEFT JOIN manifest m ON m.id_manifest = r.no_manifest AND m.kode_cabang = r.kode_cabang
+               WHERE r.kode_cabang = ? AND r.no_manifest IS NOT NULL
+                 AND TRIM(r.no_manifest) <> '' AND TRIM(COALESCE(r.kota_tujuan, '')) <> ''
+                 AND SUBSTR(COALESCE(NULLIF(r.tanggal_keluar, ''), NULLIF(m.tanggal, '')), 1, 4)
+                     GLOB '[0-9][0-9][0-9][0-9]'
+               ORDER BY tahun DESC, provinsi COLLATE NOCASE ASC""",
+            (cabang,),
+        )
     return _fetchall(
-        """
-        SELECT DISTINCT
-            SUBSTR(
-                COALESCE(NULLIF(r.tanggal_keluar, ''), NULLIF(m.tanggal, '')),
-                1, 4
-            ) AS tahun,
-            CASE
-                WHEN INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') > 0 THEN
-                    SUBSTR(
-                        UPPER(TRIM(r.kota_tujuan)),
-                        1,
-                        INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') - 1
-                    )
-                ELSE UPPER(TRIM(r.kota_tujuan))
-            END AS provinsi
-        FROM data_resi r
-        LEFT JOIN manifest m
-          ON m.id_manifest = r.no_manifest
-         AND m.kode_cabang = r.kode_cabang
-        WHERE r.kode_cabang = ?
-          AND r.no_manifest IS NOT NULL
-          AND TRIM(r.no_manifest) <> ''
-          AND TRIM(COALESCE(r.kota_tujuan, '')) <> ''
-          AND SUBSTR(
-                COALESCE(NULLIF(r.tanggal_keluar, ''), NULLIF(m.tanggal, '')),
-                1, 4
-              ) GLOB '[0-9][0-9][0-9][0-9]'
-        ORDER BY tahun DESC, provinsi COLLATE NOCASE ASC
-        """,
-        (_kode_cabang_aktif(kode_cabang),),
+        """SELECT DISTINCT tahun, provinsi FROM (
+               SELECT
+                   SUBSTR(COALESCE(NULLIF(r.tanggal_keluar, ''), NULLIF(m.tanggal, '')), 1, 4) AS tahun,
+                   CASE WHEN INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') > 0
+                        THEN SUBSTR(UPPER(TRIM(r.kota_tujuan)), 1,
+                                    INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') - 1)
+                        ELSE UPPER(TRIM(r.kota_tujuan)) END AS provinsi
+               FROM data_resi r
+               LEFT JOIN manifest m ON m.id_manifest = r.no_manifest AND m.kode_cabang = r.kode_cabang
+               WHERE UPPER(r.kode_cabang)='SBY' AND r.no_manifest IS NOT NULL
+                 AND TRIM(r.no_manifest)<>'' AND TRIM(COALESCE(r.kota_tujuan,''))<>''
+                 AND SUBSTR(COALESCE(NULLIF(r.tanggal_keluar,''),NULLIF(m.tanggal,'')),1,4)
+                     GLOB '[0-9][0-9][0-9][0-9]'
+               UNION
+               SELECT
+                   SUBSTR(COALESCE(NULLIF(f.tanggal_keluar_surabaya,''), NULLIF(m.tanggal,'')),1,4),
+                   CASE WHEN INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') > 0
+                        THEN SUBSTR(UPPER(TRIM(r.kota_tujuan)),1,
+                                    INSTR(UPPER(TRIM(r.kota_tujuan)), ' - ') - 1)
+                        ELSE UPPER(TRIM(r.kota_tujuan)) END
+               FROM manifest_jakarta_detail f
+               JOIN manifest m ON m.id_manifest=f.manifest_surabaya_id AND UPPER(m.kode_cabang)='SBY'
+               JOIN data_resi r ON r.no_resi=f.no_resi AND UPPER(r.kode_cabang)='JKT'
+               WHERE COALESCE(TRIM(f.deleted_at),'')=''
+                 AND COALESCE(TRIM(f.manifest_surabaya_id),'')<>''
+                 AND TRIM(COALESCE(r.kota_tujuan,''))<>''
+           ) WHERE tahun GLOB '[0-9][0-9][0-9][0-9]'
+             AND TRIM(COALESCE(provinsi,''))<>''
+           ORDER BY tahun DESC, provinsi COLLATE NOCASE ASC"""
     )
 
 
@@ -4363,7 +4489,7 @@ def ambil_data_manifest_untuk_ekspor(kode_cabang, tahun, provinsi):
     if not kode_cabang or not tahun or not provinsi:
         return []
 
-    return _fetchall(
+    hasil = list(_fetchall(
         """
         SELECT
             r.no_manifest,
@@ -4405,7 +4531,340 @@ def ambil_data_manifest_untuk_ekspor(kode_cabang, tahun, provinsi):
         ORDER BY r.no_manifest DESC, r.tanggal_masuk ASC, r.no_resi ASC
         """,
         (kode_cabang, tahun, provinsi, provinsi, provinsi),
+    ) or [])
+    if kode_cabang == "SBY":
+        forwarded = _fetchall(
+            """SELECT f.manifest_surabaya_id,
+                      COALESCE(NULLIF(f.tanggal_keluar_surabaya,''), m.tanggal, ''),
+                      COALESCE(f.truk_surabaya,''), COALESCE(m.no_polisi,''),
+                      COALESCE(m.nama_sopir,''), COALESCE(m.nama_kapal,''),
+                      COALESCE(m.note_manifest,''), r.no_resi,
+                      COALESCE(r.pengirim,''), COALESCE(r.penerima,''),
+                      COALESCE(r.kota_tujuan,''), COALESCE(r.nama_barang,''),
+                      COALESCE(r.koli,''), COALESCE(r.berat,0), COALESCE(r.cbm,0),
+                      COALESCE(r.total_ongkir,0), COALESCE(f.ket_manifest_surabaya,'')
+               FROM manifest_jakarta_detail f
+               INNER JOIN manifest m ON m.id_manifest=f.manifest_surabaya_id
+                                    AND UPPER(m.kode_cabang)='SBY'
+               INNER JOIN v_data_resi r ON r.no_resi=f.no_resi
+                                       AND UPPER(r.kode_cabang)='JKT'
+               WHERE COALESCE(TRIM(f.deleted_at),'')=''
+                 AND SUBSTR(COALESCE(NULLIF(f.tanggal_keluar_surabaya,''),m.tanggal,''),1,4)=?
+                 AND (UPPER(TRIM(r.kota_tujuan))=? OR SUBSTR(UPPER(TRIM(r.kota_tujuan)),1,LENGTH(?) + 3)=? || ' - ')
+               ORDER BY f.manifest_surabaya_id DESC, r.tanggal_masuk ASC, r.no_resi ASC""",
+            (tahun, provinsi, provinsi, provinsi),
+        ) or []
+        hasil.extend(forwarded)
+    return hasil
+
+def ambil_resi_untuk_manifest_jakarta(kode_cabang, is_edit_mode=False, edit_manifest_id=None):
+    """Ambil semua Resi JKT lintas wilayah untuk Manifest forwarding Jakarta."""
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if cabang != "JKT":
+        return []
+    manifest_id = str(edit_manifest_id or "").strip().upper()
+    if is_edit_mode and not manifest_id:
+        return []
+    return _fetchall(
+        """
+        SELECT
+            r.no_resi, r.tanggal_masuk, COALESCE(r.pengirim, ''),
+            COALESCE(r.penerima, ''), COALESCE(r.kota_tujuan, ''),
+            COALESCE(r.nama_barang, ''), COALESCE(r.koli, ''),
+            COALESCE(r.berat, 0), COALESCE(r.cbm, 0),
+            CASE WHEN f.manifest_jakarta_id = ? THEN 1 ELSE 0 END AS dipilih
+        FROM v_data_resi AS r
+        LEFT JOIN manifest_jakarta_detail AS f
+               ON f.no_resi = r.no_resi
+              AND COALESCE(TRIM(f.deleted_at), '') = ''
+        WHERE UPPER(r.kode_cabang) = 'JKT'
+          AND COALESCE(TRIM(r.deleted_at), '') = ''
+          AND (r.no_manifest IS NULL OR TRIM(r.no_manifest) = '')
+          AND (
+                f.sync_id IS NULL
+                OR f.manifest_jakarta_id = ?
+              )
+        ORDER BY r.tanggal_masuk ASC, r.no_resi ASC
+        """,
+        (manifest_id, manifest_id),
     )
+
+
+def ambil_histori_manifest_jakarta(kode_cabang):
+    """Daftar header Manifest forwarding Jakarta beserta jumlah Resi aktif."""
+    if _kode_cabang_aktif(kode_cabang) != "JKT":
+        return []
+    return _fetchall(
+        """
+        SELECT m.id_manifest, COALESCE(m.tanggal, ''),
+               COUNT(f.no_resi) AS jumlah_resi
+        FROM manifest AS m
+        LEFT JOIN manifest_jakarta_detail AS f
+               ON f.manifest_jakarta_id = m.id_manifest
+              AND COALESCE(TRIM(f.deleted_at), '') = ''
+        WHERE UPPER(m.kode_cabang) = 'JKT'
+          AND UPPER(COALESCE(m.status_manifest, '')) = 'FORWARDING'
+          AND COALESCE(TRIM(m.deleted_at), '') = ''
+        GROUP BY m.id_manifest, m.tanggal
+        ORDER BY m.tanggal DESC, m.created_at DESC, m.id_manifest DESC
+        """
+    )
+
+
+def ambil_resi_detail_by_manifest_jakarta(manifest_id, kode_cabang='JKT'):
+    """Ambil snapshot detail Resi untuk cetak/preview Manifest forwarding Jakarta."""
+    if _kode_cabang_aktif(kode_cabang) != "JKT":
+        return []
+    return _fetchall(
+        """SELECT r.no_resi, COALESCE(r.pengirim,''), COALESCE(r.penerima,''),
+                  COALESCE(r.kota_tujuan,''), COALESCE(r.nama_barang,''),
+                  COALESCE(r.koli,''), COALESCE(r.berat,0), COALESCE(r.cbm,0),
+                  COALESCE(r.total_ongkir,0), ''
+           FROM manifest_jakarta_detail f
+           INNER JOIN v_data_resi r ON r.no_resi=f.no_resi
+           WHERE f.manifest_jakarta_id=?
+             AND COALESCE(TRIM(f.deleted_at),'')=''
+             AND UPPER(r.kode_cabang)='JKT'
+           ORDER BY f.created_at ASC, r.no_resi ASC""",
+        (str(manifest_id or '').strip().upper(),),
+    )
+
+
+def ambil_resi_list_by_manifest_jakarta(manifest_id, kode_cabang='JKT'):
+    if _kode_cabang_aktif(kode_cabang) != "JKT":
+        return []
+    rows = _fetchall(
+        """
+        SELECT no_resi FROM manifest_jakarta_detail
+        WHERE manifest_jakarta_id = ?
+          AND COALESCE(TRIM(deleted_at), '') = ''
+        ORDER BY created_at ASC, no_resi ASC
+        """,
+        (str(manifest_id or '').strip().upper(),),
+    )
+    return [str(row[0] or '').strip().upper() for row in rows]
+
+
+def simpan_atau_update_manifest_jakarta(
+    manifest_id, kode_cabang, resi_list, is_edit_mode, tanggal,
+    *, konfirmasi_tarik_dari_surabaya=False, truk_payload=None,
+):
+    """Simpan forwarding Jakarta dan tarik relasi Surabaya secara atomik saat Resi dikeluarkan."""
+    cabang = _kode_cabang_aktif(kode_cabang)
+    if cabang != "JKT":
+        return False, "Manifest Jakarta hanya dapat dikelola saat cabang aktif JKT."
+    try:
+        _pastikan_boleh_tulis_cabang(cabang)
+    except PermissionError as exc:
+        return False, str(exc)
+
+    pilihan = []
+    seen = set()
+    for item in resi_list or []:
+        nomor = str(item[0] if isinstance(item, (tuple, list)) and item else item or '').strip().upper()
+        if nomor and nomor not in seen:
+            seen.add(nomor)
+            pilihan.append(nomor)
+    if not pilihan:
+        return False, "Pilih minimal satu Resi untuk Manifest Jakarta."
+
+    payload_truk = dict(truk_payload or {})
+    no_polisi = str(payload_truk.get("no_polisi") or "").strip().upper()
+    nama_sopir = str(payload_truk.get("nama_sopir") or "").strip().upper()
+    jenis_truk = str(payload_truk.get("jenis_truk") or "").strip().upper()
+    ket_truk = str(payload_truk.get("ket_truk") or "").strip().upper()
+    ada_detail_truk = any((no_polisi, nama_sopir, jenis_truk, ket_truk))
+    if ada_detail_truk and not no_polisi:
+        return False, "Nomor polisi wajib diisi agar armada Jakarta dapat disimpan ke master Truk."
+    if ada_detail_truk and not jenis_truk:
+        return False, "Pilih jenis truk untuk menyimpan detail armada Jakarta."
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        manifest_id = str(manifest_id or '').strip().upper()
+        is_edit = bool(is_edit_mode)
+
+        if is_edit:
+            if not manifest_id:
+                conn.rollback()
+                return False, "Nomor Manifest Jakarta tidak tersedia."
+            header = cursor.execute(
+                """SELECT sync_id FROM manifest
+                   WHERE id_manifest=? AND UPPER(kode_cabang)='JKT'
+                     AND UPPER(COALESCE(status_manifest,''))='FORWARDING'
+                     AND COALESCE(TRIM(deleted_at),'')=''
+                   LIMIT 1""",
+                (manifest_id,),
+            ).fetchone()
+            if not header:
+                conn.rollback()
+                return False, "Manifest Jakarta tidak ditemukan atau sudah tidak aktif."
+        else:
+            allocated = numbering_service.allocate_number_cursor(
+                cursor, "MANIFEST", cabang, tanggal=tanggal
+            )
+            manifest_id = str(allocated.nomor or '').strip().upper()
+            if not manifest_id:
+                raise ValueError("Nomor Manifest Jakarta gagal dialokasikan.")
+
+        placeholders = ','.join('?' for _ in pilihan)
+        valid = {
+            str(row[0] or '').strip().upper()
+            for row in cursor.execute(
+                f"""SELECT no_resi FROM data_resi
+                    WHERE UPPER(kode_cabang)='JKT'
+                      AND COALESCE(TRIM(deleted_at),'')=''
+                      AND UPPER(no_resi) IN ({placeholders})""",
+                tuple(pilihan),
+            ).fetchall()
+        }
+        missing = [nomor for nomor in pilihan if nomor not in valid]
+        if missing:
+            conn.rollback()
+            return False, "Resi berikut tidak ditemukan/aktif di Jakarta: " + ', '.join(missing[:10])
+
+        existing_rows = cursor.execute(
+            """SELECT no_resi FROM manifest_jakarta_detail
+               WHERE manifest_jakarta_id=? AND COALESCE(TRIM(deleted_at),'')=''
+            """,
+            (manifest_id,),
+        ).fetchall() if is_edit else []
+        existing = {str(row[0] or '').strip().upper() for row in existing_rows}
+        removed = sorted(existing - set(pilihan))
+
+        assigned_to_sby = []
+        if removed:
+            placeholders_removed = ','.join('?' for _ in removed)
+            assigned_to_sby = [
+                (str(row[0] or '').strip().upper(), str(row[1] or '').strip().upper())
+                for row in cursor.execute(
+                    f"""SELECT no_resi, manifest_surabaya_id
+                        FROM manifest_jakarta_detail
+                        WHERE no_resi IN ({placeholders_removed})
+                          AND manifest_jakarta_id=?
+                          AND COALESCE(TRIM(deleted_at),'')=''
+                          AND COALESCE(TRIM(manifest_surabaya_id),'')<>''""",
+                    (*removed, manifest_id),
+                ).fetchall()
+            ]
+        if assigned_to_sby and not konfirmasi_tarik_dari_surabaya:
+            conn.rollback()
+            return False, {
+                "requires_confirmation": [
+                    {"no_resi": nomor, "manifest_surabaya_id": manifest_sby}
+                    for nomor, manifest_sby in assigned_to_sby
+                ]
+            }
+
+        actor_id, actor_username, actor_name = _audit_actor_values()
+        now = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+        if is_edit:
+            cursor.execute(
+                """UPDATE manifest SET tanggal=?, no_polisi=?, nama_sopir=?,
+                       status_manifest='FORWARDING',
+                       note_manifest='FORWARDING JAKARTA KE SURABAYA',
+                       updated_at=?, updated_by_user_id=?, updated_by_username=?, updated_by_name=?,
+                       is_synced=0, deleted_at=NULL
+                   WHERE id_manifest=? AND UPPER(kode_cabang)='JKT'""",
+                (tanggal, no_polisi or None, nama_sopir or None,
+                 now, actor_id, actor_username, actor_name, manifest_id),
+            )
+            if cursor.rowcount != 1:
+                conn.rollback()
+                return False, "Manifest Jakarta berubah atau tidak ditemukan. Muat ulang lalu coba lagi."
+        else:
+            cursor.execute(
+                """INSERT INTO manifest (
+                       id_manifest, kode_cabang, tanggal, no_polisi, nama_sopir,
+                       nama_kapal, note_manifest, status_manifest, sync_id,
+                       created_at, updated_at, deleted_at, created_by_user_id,
+                       created_by_username, created_by_name, updated_by_user_id,
+                       updated_by_username, updated_by_name, is_synced
+                   ) VALUES (?, 'JKT', ?, ?, ?, NULL,
+                       'FORWARDING JAKARTA KE SURABAYA', 'FORWARDING', ?, ?, ?, NULL,
+                       ?, ?, ?, ?, ?, ?, 0)""",
+                (
+                    manifest_id, tanggal, no_polisi or None, nama_sopir or None,
+                    str(uuid.uuid4()), now, now,
+                    actor_id, actor_username, actor_name,
+                    actor_id, actor_username, actor_name,
+                ),
+            )
+
+        # Master armada dibatasi ke data cabang Jakarta. Header Manifest juga
+        # menyimpan nomor polisi dan sopir sebagai snapshot dokumen forwarding.
+        if no_polisi:
+            _upsert_truk_manifest(
+                cursor, "JKT", no_polisi, nama_sopir, jenis_truk, ket_truk
+            )
+
+        # Resi yang di-uncheck ditarik dari forwarding; assignment SBY ikut
+        # dihapus otomatis dalam transaksi yang sama. data_resi tidak disentuh.
+        if removed:
+            placeholders_removed = ','.join('?' for _ in removed)
+            cursor.execute(
+                f"""UPDATE manifest_jakarta_detail
+                    SET deleted_at=?, manifest_surabaya_id=NULL,
+                        truk_surabaya=NULL, tanggal_keluar_surabaya=NULL,
+                        ket_manifest_surabaya=NULL, status_surabaya='DI GUDANG',
+                        revision=COALESCE(revision,0)+1, updated_at=?,
+                        updated_by_user_id=?, updated_by_username=?, updated_by_name=?
+                    WHERE no_resi IN ({placeholders_removed})
+                      AND manifest_jakarta_id=?
+                      AND COALESCE(TRIM(deleted_at),'')=''""",
+                (now, now, actor_id, actor_username, actor_name, *removed, manifest_id),
+            )
+
+        for nomor in pilihan:
+            if nomor in existing:
+                continue
+            current = cursor.execute(
+                "SELECT sync_id, manifest_jakarta_id, deleted_at FROM manifest_jakarta_detail WHERE no_resi=? LIMIT 1",
+                (nomor,),
+            ).fetchone()
+            if current:
+                sync_id_lama, manifest_lama, deleted_lama = current
+                if not deleted_lama and str(manifest_lama or '').strip().upper() != manifest_id:
+                    conn.rollback()
+                    return False, f"Resi {nomor} sudah terdaftar pada Manifest Jakarta {manifest_lama}."
+                cursor.execute(
+                    """UPDATE manifest_jakarta_detail
+                       SET manifest_jakarta_id=?, kode_cabang_asal='JKT',
+                           manifest_surabaya_id=NULL, truk_surabaya=NULL,
+                           tanggal_keluar_surabaya=NULL, ket_manifest_surabaya=NULL,
+                           status_surabaya='DI GUDANG', revision=COALESCE(revision,0)+1,
+                           deleted_at=NULL, updated_at=?, updated_by_user_id=?,
+                           updated_by_username=?, updated_by_name=?, is_synced=0
+                       WHERE sync_id=?""",
+                    (manifest_id, now, actor_id, actor_username, actor_name, sync_id_lama),
+                )
+            else:
+                cursor.execute(
+                    """INSERT INTO manifest_jakarta_detail (
+                           sync_id, manifest_jakarta_id, no_resi, kode_cabang_asal,
+                           status_surabaya, revision, created_at, updated_at,
+                           created_by_user_id, created_by_username, created_by_name,
+                           updated_by_user_id, updated_by_username, updated_by_name, is_synced
+                       ) VALUES (?, ?, ?, 'JKT', 'DI GUDANG', 0, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                    (
+                        str(uuid.uuid4()), manifest_id, nomor, now, now,
+                        actor_id, actor_username, actor_name,
+                        actor_id, actor_username, actor_name,
+                    ),
+                )
+
+        conn.commit()
+        return True, manifest_id
+    except Exception as exc:
+        _rollback(conn)
+        logger.exception("[Manifest Jakarta] Gagal menyimpan forwarding.")
+        return False, str(exc)
+    finally:
+        _close(conn)
+
 
 def _normalisasi_payload_manifest(truk_payload):
     nopol = str(truk_payload.get("no_polisi", "")).strip().upper()
@@ -4477,6 +4936,20 @@ def _reset_manifest_lama(cursor, manifest_id, kode_cabang, resi_list=None):
         params.extend(selected_resi)
     cursor.execute(sql, tuple(params))
 
+    # Resi forwarding dari Jakarta memakai relasi terpisah, bukan data_resi.no_manifest.
+    sql_forward = """UPDATE manifest_jakarta_detail
+                     SET manifest_surabaya_id=NULL, truk_surabaya=NULL,
+                         tanggal_keluar_surabaya=NULL, ket_manifest_surabaya=NULL,
+                         status_surabaya='DI GUDANG', revision=COALESCE(revision,0)+1,
+                         is_synced=0, updated_at=CURRENT_TIMESTAMP
+                     WHERE manifest_surabaya_id=? AND COALESCE(TRIM(deleted_at),'')=''"""
+    params_forward = [manifest_id]
+    if selected_resi:
+        placeholders = ",".join("?" for _ in selected_resi)
+        sql_forward += f" AND no_resi NOT IN ({placeholders})"
+        params_forward.extend(selected_resi)
+    cursor.execute(sql_forward, tuple(params_forward))
+
 def _upsert_header_manifest(cursor, manifest_id, kode_cabang, tgl_k,
                             nopol, sopir, nama_kapal, note_manifest):
     cursor.execute(
@@ -4505,26 +4978,64 @@ def _upsert_header_manifest(cursor, manifest_id, kode_cabang, tgl_k,
 def _pasang_resi_ke_manifest(cursor, resi_list, nama_truk, tgl_k,
                              manifest_id, kode_cabang):
     for resi_data in resi_list:
-        no_resi = str(resi_data[0] if resi_data else "").strip()
+        no_resi = str(resi_data[0] if resi_data else "").strip().upper()
         ket_manifest = (
             str(resi_data[1]).strip()
             if len(resi_data) > 1 and resi_data[1] is not None
             else ""
         )
+        if not no_resi:
+            continue
+
+        forwarded = None
+        if str(kode_cabang or '').strip().upper() == 'SBY':
+            forwarded = cursor.execute(
+                """SELECT sync_id, manifest_surabaya_id
+                   FROM manifest_jakarta_detail
+                   WHERE UPPER(no_resi)=? AND COALESCE(TRIM(deleted_at),'')=''
+                   LIMIT 1""",
+                (no_resi,),
+            ).fetchone()
+        if forwarded:
+            sync_id_forward, manifest_sby_lama = forwarded
+            manifest_sby_lama = str(manifest_sby_lama or '').strip().upper()
+            manifest_sby_target = str(manifest_id or '').strip().upper()
+            if manifest_sby_lama and manifest_sby_lama != manifest_sby_target:
+                raise ValueError(
+                    f"Resi forwarding {no_resi} sudah berada pada Manifest Surabaya "
+                    f"{manifest_sby_lama}. Muat ulang daftar Resi sebelum menyimpan."
+                )
+            cursor.execute(
+                """UPDATE manifest_jakarta_detail
+                   SET manifest_surabaya_id=?, truk_surabaya=?, tanggal_keluar_surabaya=?,
+                       ket_manifest_surabaya=?, status_surabaya='PERJALANAN',
+                       revision=COALESCE(revision,0)+1, updated_at=CURRENT_TIMESTAMP,
+                       is_synced=0
+                   WHERE sync_id=? AND COALESCE(TRIM(deleted_at),'')=''
+                     AND (manifest_surabaya_id IS NULL
+                          OR TRIM(manifest_surabaya_id)=''
+                          OR UPPER(TRIM(manifest_surabaya_id))=?)""",
+                (manifest_id, nama_truk, tgl_k, ket_manifest, sync_id_forward, manifest_sby_target),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(
+                    f"Resi forwarding {no_resi} sudah berubah pada perangkat lain. "
+                    "Muat ulang daftar Resi sebelum menyimpan Manifest Surabaya."
+                )
+            continue
+
         cursor.execute(
-            """
-            UPDATE data_resi
-            SET truk = ?, status_resi = 'PERJALANAN', tanggal_keluar = ?,
-                no_manifest = ?, ket_manifest = ?,
-                revision = COALESCE(revision, 0) + 1,
-                is_synced = 0,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE no_resi = ? AND kode_cabang = ?
-            """,
+            """UPDATE data_resi
+               SET truk = ?, status_resi = 'PERJALANAN', tanggal_keluar = ?,
+                   no_manifest = ?, ket_manifest = ?,
+                   revision = COALESCE(revision, 0) + 1,
+                   is_synced = 0,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE no_resi = ? AND kode_cabang = ?""",
             (nama_truk, tgl_k, manifest_id, ket_manifest, no_resi, kode_cabang),
         )
         if cursor.rowcount == 0:
-            raise ValueError(f"Resi {no_resi} tidak ditemukan pada cabang {kode_cabang}.")
+            raise ValueError(f"Resi {no_resi} tidak ditemukan pada cabang {kode_cabang} atau bukan forwarding aktif.")
 
 def simpan_atau_update_manifest_data(
     manifest_id,
@@ -4620,33 +5131,52 @@ def ambil_nama_kapal_manifest(manifest_id, kode_cabang):
         "[Manifest] Gagal mengambil nama kapal: %s",
     )
 
-def ambil_resi_detail_untuk_cetak(kode_cabang, resi_list):
-    daftar_resi = [str(no_resi).strip() for no_resi in (resi_list or []) if str(no_resi).strip()]
+def ambil_resi_detail_untuk_cetak(kode_cabang, resi_list, manifest_id=None):
+    daftar_resi = [str(no_resi).strip().upper() for no_resi in (resi_list or []) if str(no_resi).strip()]
     if not daftar_resi:
         return []
     placeholders = ",".join("?" for _ in daftar_resi)
-    params = [kode_cabang] + daftar_resi
-    try:
-        return _fetchall(
-            f"""
-            SELECT no_resi, pengirim, penerima, kota_tujuan,
-                   nama_barang, koli, berat, cbm,
-                   total_ongkir, ket_manifest
-            FROM v_data_resi
-            WHERE kode_cabang = ? AND no_resi IN ({placeholders})
-            """,
-            params,
-        )
-    except sqlite3.Error as exc:
-        logger.error("[Manifest] Gagal mengambil detail cetak: %s", exc)
-        return []
+    params = [str(kode_cabang or '').strip().upper(), *daftar_resi]
+    return _fetchall(
+        f"""SELECT r.no_resi, r.pengirim, r.penerima, r.kota_tujuan,
+                   r.nama_barang, r.koli, r.berat, r.cbm,
+                   r.total_ongkir,
+                   CASE WHEN r.kode_cabang=? THEN COALESCE(r.ket_manifest,'')
+                        ELSE COALESCE(f.ket_manifest_surabaya,'') END AS ket_manifest
+            FROM v_data_resi AS r
+            LEFT JOIN manifest_jakarta_detail AS f
+                   ON f.no_resi=r.no_resi
+                  AND COALESCE(TRIM(f.deleted_at),'')=''
+                  AND f.manifest_surabaya_id=?
+            WHERE r.no_resi IN ({placeholders})
+              AND (
+                    r.kode_cabang=?
+                    OR (UPPER(r.kode_cabang)='JKT' AND f.manifest_surabaya_id=?)
+                  )""",
+        (str(kode_cabang or '').strip().upper(), str(manifest_id or '').strip().upper(), *daftar_resi,
+         str(kode_cabang or '').strip().upper(), str(manifest_id or '').strip().upper()),
+    )
+
 
 def ambil_resi_list_by_manifest(manifest_id, kode_cabang):
-    rows = _fetchall(
+    cabang = _kode_cabang_aktif(kode_cabang)
+    normal = _fetchall(
         "SELECT no_resi FROM data_resi WHERE no_manifest = ? AND kode_cabang = ?",
-        (manifest_id, kode_cabang),
+        (manifest_id, cabang),
     )
-    return [row[0] for row in rows]
+    hasil = [str(row[0] or '').strip().upper() for row in (normal or [])]
+    if cabang == 'SBY':
+        forwarded = _fetchall(
+            """SELECT no_resi FROM manifest_jakarta_detail
+               WHERE manifest_surabaya_id=? AND COALESCE(TRIM(deleted_at),'')=''
+               ORDER BY no_resi""",
+            (str(manifest_id or '').strip().upper(),),
+        )
+        hasil.extend(
+            nomor for (nomor,) in forwarded
+            if str(nomor or '').strip().upper() not in set(hasil)
+        )
+    return hasil
 
 def _varian_nomor_resi_pajak(no_resi):
     """Nomor yang dianggap identitas Resi sama untuk pencarian snapshot Invoice.
@@ -6231,7 +6761,6 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
 
     invoice_branch = str(numbering_service.CENTRAL_INVOICE_BRANCH).strip().upper()
     try:
-        _pastikan_boleh_kelola_penagihan()
         _pastikan_boleh_tulis_cabang(invoice_branch)
     except PermissionError as exc:
         return False, str(exc)
@@ -7247,7 +7776,11 @@ def ambil_semua_master_pengirim(kode_cabang):
         return []
 
 def ambil_histori_transaksi_by_pengirim(nama_pengirim, kode_cabang):
-    """Melacak histori resi berdasarkan nama pengirim."""
+    """Melacak histori pengiriman dari view ringkasan Resi.
+
+    Koli, berat, dan CBM berasal dari data_resi_detail dan hanya tersedia
+    sebagai kolom turunan pada v_data_resi, bukan pada tabel data_resi.
+    """
     nama_pengirim = str(nama_pengirim or "").strip()
     kode_cabang = _kode_cabang_aktif(kode_cabang)
     if not nama_pengirim or not kode_cabang:
@@ -7262,15 +7795,15 @@ def ambil_histori_transaksi_by_pengirim(nama_pengirim, kode_cabang):
                    COALESCE(berat, 0) AS berat,
                    COALESCE(cbm, 0) AS cbm,
                    COALESCE(total_ongkir, 0) AS total_ongkir
-            FROM data_resi
+            FROM v_data_resi
             WHERE TRIM(UPPER(COALESCE(pengirim, ''))) = TRIM(UPPER(?))
               AND TRIM(UPPER(COALESCE(kode_cabang, ''))) = TRIM(UPPER(?))
             ORDER BY tanggal_masuk DESC, rowid DESC
             """,
             (nama_pengirim, kode_cabang),
         )
-    except Exception as e:
-        print(f"[Histori Pengirim] Gagal mengambil data: {e}")
+    except sqlite3.Error as exc:
+        logger.exception("[Histori Pengirim] Gagal mengambil data: %s", exc)
         return []
 
 def tambah_master_pengirim(kode_cabang, nama, no_hp="", kota="", alamat=""):
@@ -7367,16 +7900,32 @@ def ambil_semua_master_penerima(kode_cabang):
     )
 
 def ambil_histori_transaksi_by_penerima(nama_penerima, kode_cabang):
-    """(Opsional) Melacak seluruh histori resi kargo yang pernah diterima oleh penerima ini"""
-    return _fetchall(
-        """
-        SELECT tanggal_masuk, no_resi, pengirim, koli, berat, cbm, kota_asal, total_ongkir
-        FROM data_resi
-        WHERE penerima = ? AND kode_cabang = ?
-        ORDER BY tanggal_masuk DESC, rowid DESC
-        """,
-        (nama_penerima, kode_cabang),
-    )
+    """Melacak histori penerimaan dari view ringkasan Resi."""
+    nama_penerima = str(nama_penerima or "").strip()
+    kode_cabang = _kode_cabang_aktif(kode_cabang)
+    if not nama_penerima or not kode_cabang:
+        return []
+    try:
+        return _fetchall(
+            """
+            SELECT COALESCE(tanggal_masuk, '') AS tanggal_masuk,
+                   COALESCE(no_resi, '') AS no_resi,
+                   COALESCE(pengirim, '') AS pengirim,
+                   COALESCE(koli, 0) AS koli,
+                   COALESCE(berat, 0) AS berat,
+                   COALESCE(cbm, 0) AS cbm,
+                   COALESCE(kota_asal, '') AS kota_asal,
+                   COALESCE(total_ongkir, 0) AS total_ongkir
+            FROM v_data_resi
+            WHERE TRIM(UPPER(COALESCE(penerima, ''))) = TRIM(UPPER(?))
+              AND TRIM(UPPER(COALESCE(kode_cabang, ''))) = TRIM(UPPER(?))
+            ORDER BY tanggal_masuk DESC, rowid DESC
+            """,
+            (nama_penerima, kode_cabang),
+        )
+    except sqlite3.Error as exc:
+        logger.exception("[Histori Penerima] Gagal mengambil data: %s", exc)
+        return []
 
 def ambil_semua_master_penerima_full(kode_cabang):
     """Mengambil data lengkap master penerima ter-optimasi dengan GROUP BY."""

@@ -18,8 +18,8 @@ from supabase_client import supabase
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 50
-TABLES = {"data_resi", "data_resi_detail", "cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "manifest", "invoice_workbook", "invoice_header", "invoice_detail", "invoice_payment", "invoice_resi"}
-MASTER_TABLES = {"cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "manifest"}
+TABLES = {"data_resi", "data_resi_detail", "cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "manifest", "manifest_jakarta_detail", "invoice_workbook", "invoice_header", "invoice_detail", "invoice_payment", "invoice_resi"}
+MASTER_TABLES = {"cabang_wilayah", "numbering_settings", "numbering_counters", "master_penerima", "master_pengirim", "truk", "kapal", "manifest", "manifest_jakarta_detail"}
 
 
 class SyncConflictError(RuntimeError):
@@ -112,6 +112,13 @@ SYNC_COLUMNS = {
         "created_by_user_id", "created_by_username", "created_by_name",
         "updated_by_user_id", "updated_by_username", "updated_by_name",
     },
+    "manifest_jakarta_detail": {
+        "sync_id", "manifest_jakarta_id", "no_resi", "kode_cabang_asal",
+        "manifest_surabaya_id", "truk_surabaya", "tanggal_keluar_surabaya",
+        "ket_manifest_surabaya", "status_surabaya", "revision", "created_at",
+        "updated_at", "deleted_at", "created_by_user_id", "created_by_username",
+        "created_by_name", "updated_by_user_id", "updated_by_username", "updated_by_name",
+    },
     "invoice_workbook": {
         "workbook_id", "no_workbook", "client", "tanggal", "snapshot_json",
         "sheet_order_json", "metadata_json", "created_at", "updated_at",
@@ -154,6 +161,7 @@ SYNC_REQUIRED = {
     "truk": {"kode_cabang", "no_polisi", "sync_id"},
     "kapal": {"nama_kapal", "sync_id"},
     "manifest": {"id_manifest", "kode_cabang", "sync_id"},
+    "manifest_jakarta_detail": {"sync_id", "manifest_jakarta_id", "no_resi", "kode_cabang_asal"},
     "invoice_workbook": {"workbook_id", "no_workbook"},
     "invoice_header": {"no_invoice"},
     "invoice_detail": {"no_invoice", "nomor_urut"},
@@ -420,6 +428,16 @@ def _json_payload(table_name: str, value: Any) -> Dict[str, Any]:
         for key in ("tanggal_masuk", "tanggal_keluar", "tanggal_pembayaran_resi"):
             if key in payload:
                 payload[key] = _to_date_or_none(payload.get(key))
+
+    elif table == "manifest_jakarta_detail":
+        payload["revision"] = _to_int(payload.get("revision"), 0)
+        payload["kode_cabang_asal"] = str(payload.get("kode_cabang_asal") or "JKT").strip().upper()
+        payload["manifest_jakarta_id"] = str(payload.get("manifest_jakarta_id") or "").strip().upper()
+        payload["manifest_surabaya_id"] = str(payload.get("manifest_surabaya_id") or "").strip().upper() or None
+        payload["no_resi"] = str(payload.get("no_resi") or "").strip().upper()
+        payload["tanggal_keluar_surabaya"] = _to_date_or_none(payload.get("tanggal_keluar_surabaya"))
+        if payload["kode_cabang_asal"] != "JKT":
+            raise ValueError("manifest_jakarta_detail hanya menerima Resi asal JKT.")
 
     elif table == "data_resi_detail":
         if "urutan" in payload:
@@ -1008,6 +1026,30 @@ def _server_upsert(table_name: str, operation: str, payload: Dict[str, Any]) -> 
         if not getattr(response, "data", None):
             raise RuntimeError(
                 f"Push Manifest {manifest_id} tidak dikonfirmasi oleh server; periksa RLS dan row target."
+            )
+    elif table_name == "manifest_jakarta_detail":
+        clean.pop("is_synced", None)
+        if operation == "DELETE":
+            clean["deleted_at"] = clean.get("deleted_at") or _utc_now()
+            clean["updated_at"] = _utc_now()
+
+        table_client = supabase.table("manifest_jakarta_detail")
+        if operation == "INSERT":
+            # Hanya Admin Jakarta yang boleh membuat relasi forwarding.
+            response = table_client.insert(clean).execute()
+        else:
+            # Jangan gunakan UPSERT untuk UPDATE: Supabase/PostgREST mengevaluasi
+            # INSERT policy pada ON CONFLICT, padahal update assignment berasal
+            # dari Admin Surabaya. UPDATE biasa mengikuti policy cabang yang tepat.
+            response = (
+                table_client.update(clean)
+                .eq("sync_id", clean["sync_id"])
+                .select("sync_id")
+                .execute()
+            )
+        if not getattr(response, "data", None):
+            raise RuntimeError(
+                f"Push relasi Manifest Jakarta {clean.get('no_resi')} tidak dikonfirmasi server."
             )
     elif table_name == "invoice_workbook":
         if operation == "DELETE":
@@ -1826,6 +1868,11 @@ def _mark_success(conn, outbox_id: int, table_name: str, record_key: str) -> Non
             "UPDATE data_resi SET is_synced = 1 WHERE no_resi = ?",
             (record_key,),
         )
+    elif table_name == "manifest_jakarta_detail":
+        conn.execute(
+            "UPDATE manifest_jakarta_detail SET is_synced = 1 WHERE sync_id = ?",
+            (record_key,),
+        )
     elif table_name in {"master_penerima", "master_pengirim", "truk", "kapal", "manifest"}:
         # Migration v16 memasang trigger outbox master sebagai AFTER UPDATE ON
         # tanpa filter kolom. Karena itu UPDATE housekeeping is_synced=1 akan
@@ -2350,7 +2397,7 @@ def push_pending(limit: int = BATCH_SIZE, *, include_draft_stats: bool = False):
                   'cabang_wilayah',
                   'numbering_settings', 'numbering_counters',
                   'master_penerima', 'master_pengirim', 'truk', 'kapal',
-                  'manifest',
+                  'manifest', 'manifest_jakarta_detail',
                   'data_resi', 'data_resi_detail',
                   'invoice_workbook', 'invoice_header', 'invoice_detail',
                   'invoice_payment', 'invoice_resi'
@@ -2382,6 +2429,7 @@ def push_pending(limit: int = BATCH_SIZE, *, include_draft_stats: bool = False):
                     WHEN table_name = 'manifest' THEN 13
                     WHEN table_name = 'data_resi' THEN 14
                     WHEN table_name = 'data_resi_detail' THEN 15
+                    WHEN table_name = 'manifest_jakarta_detail' THEN 16
                     WHEN table_name = 'invoice_workbook' THEN 17
                     WHEN table_name = 'invoice_header' THEN 18
                     WHEN table_name = 'invoice_detail' THEN 19
@@ -3406,6 +3454,61 @@ def _apply_remote_manifest(conn, payload: Dict[str, Any], *, force: bool = False
     return True
 
 
+def _apply_remote_manifest_jakarta_detail(
+    conn, payload: Dict[str, Any], *, force: bool = False
+) -> bool:
+    """Terapkan relasi forwarding Resi Jakarta beserta assignment Surabaya."""
+    sid = str(payload.get("sync_id") or "").strip()
+    manifest_jkt = str(payload.get("manifest_jakarta_id") or "").strip().upper()
+    no_resi = str(payload.get("no_resi") or "").strip().upper()
+    branch = str(payload.get("kode_cabang_asal") or "JKT").strip().upper()
+    if not sid or not manifest_jkt or not no_resi or branch != "JKT":
+        return False
+    if not conn.execute(
+        "SELECT 1 FROM manifest WHERE id_manifest=? AND UPPER(kode_cabang)='JKT' LIMIT 1",
+        (manifest_jkt,),
+    ).fetchone():
+        return False
+    if not conn.execute(
+        "SELECT 1 FROM data_resi WHERE UPPER(no_resi)=? AND UPPER(kode_cabang)='JKT' LIMIT 1",
+        (no_resi,),
+    ).fetchone():
+        return False
+
+    local = conn.execute(
+        "SELECT updated_at FROM manifest_jakarta_detail WHERE sync_id=? LIMIT 1",
+        (sid,),
+    ).fetchone()
+    if local and not _master_remote_is_newer(local[0], payload.get("updated_at"), force):
+        return False
+
+    columns = (
+        "sync_id", "manifest_jakarta_id", "no_resi", "kode_cabang_asal",
+        "manifest_surabaya_id", "truk_surabaya", "tanggal_keluar_surabaya",
+        "ket_manifest_surabaya", "status_surabaya", "revision", "created_at",
+        "updated_at", "deleted_at", "created_by_user_id", "created_by_username",
+        "created_by_name", "updated_by_user_id", "updated_by_username", "updated_by_name",
+        "is_synced",
+    )
+    values = (
+        sid, manifest_jkt, no_resi, branch,
+        str(payload.get("manifest_surabaya_id") or "").strip().upper() or None,
+        payload.get("truk_surabaya"), payload.get("tanggal_keluar_surabaya"),
+        payload.get("ket_manifest_surabaya"),
+        str(payload.get("status_surabaya") or "DI GUDANG").strip().upper(),
+        _to_int(payload.get("revision"), 0), payload.get("created_at"),
+        payload.get("updated_at"), payload.get("deleted_at"),
+        payload.get("created_by_user_id"), payload.get("created_by_username"),
+        payload.get("created_by_name"), payload.get("updated_by_user_id"),
+        payload.get("updated_by_username"), payload.get("updated_by_name"), 1,
+    )
+    _sqlite_master_upsert(
+        conn, "manifest_jakarta_detail", columns, values,
+        ["sync_id"], [column for column in columns if column != "sync_id"],
+    )
+    return True
+
+
 def _delete_local_manifest(conn, payload: Dict[str, Any], record_key: str = "") -> None:
     sid = str(payload.get("sync_id") or record_key or "").strip()
     manifest_id = str(payload.get("id_manifest") or "").strip().upper()
@@ -3476,9 +3579,14 @@ def sync_generic_masters() -> Dict[str, int]:
         columns="id_manifest,kode_cabang,tanggal,no_polisi,nama_sopir,nama_kapal,note_manifest,status_manifest,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name",
         page_size=500,
     )
+    manifest_jakarta_detail_rows = _fetch_all(
+        "manifest_jakarta_detail",
+        columns="sync_id,manifest_jakarta_id,no_resi,kode_cabang_asal,manifest_surabaya_id,truk_surabaya,tanggal_keluar_surabaya,ket_manifest_surabaya,status_surabaya,revision,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name",
+        page_size=500,
+    )
 
     conn = _connect()
-    counts = {"numbering": 0, "numbering_counters": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "manifest": 0}
+    counts = {"numbering": 0, "numbering_counters": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "manifest": 0, "manifest_jakarta_detail": 0}
     try:
         _set_suppress(conn, True)
         repaired = _repair_unqueued_local_sync_rows(conn, {
@@ -3487,6 +3595,7 @@ def sync_generic_masters() -> Dict[str, int]:
             "truk": truk,
             "kapal": kapal,
             "manifest": manifest_rows,
+            "manifest_jakarta_detail": manifest_jakarta_detail_rows,
         })
         if repaired["queued"] or repaired["conflicts"]:
             logger.warning(
@@ -3526,6 +3635,12 @@ def sync_generic_masters() -> Dict[str, int]:
             ):
                 continue
             if _apply_remote_manifest(conn, row, force=False): counts["manifest"] += 1
+        for row in manifest_jakarta_detail_rows:
+            key = str(row.get("sync_id") or "").strip()
+            if key and _local_has_pending_or_conflict(conn, "manifest_jakarta_detail", key):
+                continue
+            if _apply_remote_manifest_jakarta_detail(conn, row, force=False):
+                counts["manifest_jakarta_detail"] += 1
 
         # Supabase authoritative: row master/config yang sudah hilang di server
         # ikut dihapus dari cache lokal, kecuali perubahan offline masih pending
@@ -3538,6 +3653,7 @@ def sync_generic_masters() -> Dict[str, int]:
             ("truk", truk),
             ("kapal", kapal),
             ("manifest", manifest_rows),
+            ("manifest_jakarta_detail", manifest_jakarta_detail_rows),
         ):
             _reconcile_authoritative_table(conn, table_name, rows)
 
@@ -3783,7 +3899,7 @@ def pull_server_changes(limit: int = BATCH_SIZE) -> int:
             .in_("table_name", [
                 "data_resi", "data_resi_detail", "numbering_settings", "numbering_counters",
                 "cabang_wilayah", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
-                "invoice_workbook", "invoice_header", "invoice_detail", "invoice_payment", "invoice_resi"
+                "manifest_jakarta_detail", "invoice_workbook", "invoice_header", "invoice_detail", "invoice_payment", "invoice_resi"
             ])
             .order("id", desc=False)
             .limit(int(limit))
@@ -3911,6 +4027,28 @@ def pull_server_changes(limit: int = BATCH_SIZE) -> int:
                                 record_key, cursor,
                             )
                             break
+                elif table_name == "manifest_jakarta_detail":
+                    if operation == "DELETE":
+                        # Penghapusan administratif/service-role dapat memicu
+                        # event DELETE dari Supabase. Terapkan sebagai penghapusan
+                        # cache lokal; cascade Resi/Manifest tetap mengikuti FK.
+                        conn.execute(
+                            "DELETE FROM manifest_jakarta_detail WHERE sync_id=?",
+                            (record_key,),
+                        )
+                        applied_forwarding = True
+                    else:
+                        applied_forwarding = _apply_remote_manifest_jakarta_detail(
+                            conn, payload, force=True
+                        )
+                    if not applied_forwarding:
+                        _set_suppress(conn, False)
+                        conn.rollback()
+                        logger.warning(
+                            "[SYNC] manifest_jakarta_detail/%s ditahan; parent Resi/Manifest belum tersedia. Cursor tetap di %s.",
+                            record_key, cursor,
+                        )
+                        break
                 elif table_name in {"master_penerima", "master_pengirim", "truk", "kapal"}:
                     handlers = {
                         "master_penerima": _apply_remote_master_penerima,
@@ -4502,6 +4640,7 @@ def _repair_unqueued_local_sync_rows(
     stats = {"queued": 0, "marked_synced": 0, "conflicts": 0}
     eligible = (
         "data_resi", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
+        "manifest_jakarta_detail",
     )
 
     for table_name in eligible:
@@ -4758,6 +4897,7 @@ def _delete_local_by_server_absence(conn, table_name: str, record_key: str) -> N
         "truk": "sync_id",
         "kapal": "sync_id",
         "manifest": "sync_id",
+        "manifest_jakarta_detail": "sync_id",
     }.get(table_name)
     if key_col:
         conn.execute(f"DELETE FROM {table_name} WHERE {key_col}=?", (record_key,))
@@ -4778,6 +4918,8 @@ def _row_in_authoritative_scope(conn, table_name: str, row: tuple, columns: list
         return bool(parent and str(parent[0] or "").strip().upper() in allowed_branches)
     if table_name == "kapal":
         return True
+    if table_name == "manifest_jakarta_detail":
+        return bool({"JKT", "SBY"} & allowed_branches)
     branch = str(data.get("kode_cabang") or "").strip().upper()
     return branch in allowed_branches
 
@@ -5024,6 +5166,34 @@ def _reconcile_existing_db_snapshot(conn) -> Dict[str, int]:
     baseline_id = _snapshot_change_id()
     generic = sync_generic_masters()
     operational = _authoritative_reconcile_operational_snapshot(conn)
+
+    # Relation forwarding memiliki FK ke parent Manifest Jakarta dan data_resi.
+    # Snapshot generic dijalankan lebih dahulu, sedangkan Resi operasional dipulihkan
+    # sesudahnya. Terapkan ulang relasi setelah parent tersedia agar bootstrap DB
+    # lama tidak menunggu full reconcile berikutnya untuk menampilkan Resi forwarding.
+    forwarding_rows = _fetch_all(
+        "manifest_jakarta_detail",
+        columns=(
+            "sync_id,manifest_jakarta_id,no_resi,kode_cabang_asal,"
+            "manifest_surabaya_id,truk_surabaya,tanggal_keluar_surabaya,"
+            "ket_manifest_surabaya,status_surabaya,revision,created_at,updated_at,"
+            "deleted_at,created_by_user_id,created_by_username,created_by_name,"
+            "updated_by_user_id,updated_by_username,updated_by_name"
+        ),
+        page_size=500,
+    )
+    forwarding_applied = 0
+    for payload in forwarding_rows:
+        key = str(payload.get("sync_id") or "").strip()
+        if not key or _local_has_pending_or_conflict(
+            conn, "manifest_jakarta_detail", key
+        ):
+            continue
+        if _apply_remote_manifest_jakarta_detail(conn, payload, force=True):
+            forwarding_applied += 1
+    if isinstance(generic, dict):
+        generic["manifest_jakarta_detail_after_resi"] = forwarding_applied
+
     return {
         "resi": int(operational.get("resi", 0)),
         "details": int(operational.get("details", 0)),
@@ -5039,12 +5209,12 @@ def _reconcile_existing_db_snapshot(conn) -> Dict[str, int]:
 def initial_sync() -> Dict[str, int]:
     """Isi SQLite baru dari snapshot Supabase sebelum incremental sync dimulai."""
     if not _session_ready():
-        return {"branches": 0, "wilayah": 0, "cabang_wilayah": 0, "numbering": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "manifest": 0, "resi": 0, "details": 0}
+        return {"branches": 0, "wilayah": 0, "cabang_wilayah": 0, "numbering": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "manifest": 0, "manifest_jakarta_detail": 0, "resi": 0, "details": 0}
 
     conn = _connect()
     try:
         if _bootstrap_state(conn) == "1":
-            return {"branches": 0, "wilayah": 0, "cabang_wilayah": 0, "numbering": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "manifest": 0, "resi": 0, "details": 0}
+            return {"branches": 0, "wilayah": 0, "cabang_wilayah": 0, "numbering": 0, "master_penerima": 0, "master_pengirim": 0, "truk": 0, "kapal": 0, "manifest": 0, "manifest_jakarta_detail": 0, "resi": 0, "details": 0}
 
         if not _local_is_safe_for_initial_sync(conn):
             # DB lama/non-kosong kini disamakan dengan snapshot server terkini.
@@ -5111,6 +5281,11 @@ def initial_sync() -> Dict[str, int]:
     truk_rows = _fetch_all("truk", columns="kode_cabang,jenis_truk,no_polisi,nama_sopir,hp_sopir,ket_truk,foto_truk,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name", page_size=500)
     kapal_rows = _fetch_all("kapal", columns="nama_kapal,tujuan,ket_kapal,foto_kapal,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name", page_size=500)
     manifest_rows = _fetch_all("manifest", columns="id_manifest,kode_cabang,tanggal,no_polisi,nama_sopir,nama_kapal,note_manifest,status_manifest,sync_id,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name", page_size=500)
+    manifest_jakarta_detail_rows = _fetch_all(
+        "manifest_jakarta_detail",
+        columns="sync_id,manifest_jakarta_id,no_resi,kode_cabang_asal,manifest_surabaya_id,truk_surabaya,tanggal_keluar_surabaya,ket_manifest_surabaya,status_surabaya,revision,created_at,updated_at,deleted_at,created_by_user_id,created_by_username,created_by_name,updated_by_user_id,updated_by_username,updated_by_name",
+        page_size=500,
+    )
     resi_rows = _fetch_all("data_resi", page_size=500)
     detail_rows = _fetch_all("data_resi_detail", page_size=500)
 
@@ -5168,6 +5343,9 @@ def initial_sync() -> Dict[str, int]:
             _apply_remote_detail(conn, payload, "UPSERT")
             applied_details += 1
 
+        for payload in manifest_jakarta_detail_rows:
+            _apply_remote_manifest_jakarta_detail(conn, payload, force=True)
+
         _set_suppress(conn, False)
         _set_state(conn, "last_server_change_id", snapshot_id)
         _set_state(conn, "initial_sync_done", "1")
@@ -5182,6 +5360,7 @@ def initial_sync() -> Dict[str, int]:
             "truk": applied_truk,
             "kapal": applied_kapal,
             "manifest": applied_manifest,
+            "manifest_jakarta_detail": len(manifest_jakarta_detail_rows),
             "resi": applied_resi,
             "details": applied_details,
         }
@@ -5194,7 +5373,8 @@ def initial_sync() -> Dict[str, int]:
 
 def _preflight_repair_legacy_outbox() -> Dict[str, int]:
     eligible = (
-        "data_resi", "master_penerima", "master_pengirim", "truk", "kapal", "manifest",
+        "data_resi", "master_penerima", "master_pengirim", "truk", "kapal",
+        "manifest", "manifest_jakarta_detail",
     )
     candidate_tables = []
     conn = _connect()

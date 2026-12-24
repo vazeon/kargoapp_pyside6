@@ -263,6 +263,9 @@ class TabResi(QWidget):
         self._read_workers = {"history": None, "autocomplete": None, "number_preview": None}
         self._read_worker_generations = {"history": None, "autocomplete": None, "number_preview": None}
         self._read_pending = {"history": None, "autocomplete": None, "number_preview": None}
+        # Ditandai saat logout/penutupan agar timer dan callback async lama
+        # tidak lagi membaca CURRENT_SESSION yang sudah di-reset.
+        self._session_ending = False
         self._history_render_state = None
         self._history_display_key = None
         self._history_loading = False
@@ -297,6 +300,8 @@ class TabResi(QWidget):
         ):
             self.init_ui()
 
+        # Snapshot awal agar form kosong tidak dianggap sebagai pekerjaan tertunda.
+        self._unsaved_form_baseline = self._snapshot_unsaved_form_state()
         self._pulihkan_ukuran_tabel_resi()
         self._timer_autocomplete_sync.start()
 
@@ -2031,13 +2036,23 @@ class TabResi(QWidget):
         return tanggal.toString("dd/MM/yyyy")
 
     def _request_read(self, kind, operation, args):
+        if kind not in self._read_generation or self._session_ending:
+            return False
+
         self._read_generation[kind] += 1
-        kode_cabang = str(self._kode_cabang_aktif() or "").strip().upper()
+        kode_cabang = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()
+        if not kode_cabang:
+            # Permintaan async tidak boleh melempar exception ketika sesi sedang
+            # berakhir atau belum aktif; batalkan juga hasil lama untuk jenis ini.
+            self._read_pending[kind] = None
+            return False
+
         self._read_pending[kind] = (
             self._read_generation[kind], operation, args, kode_cabang
         )
         if self._read_workers[kind] is None:
             self._start_read(kind)
+        return True
 
     def _start_read(self, kind):
         request = self._read_pending[kind]
@@ -2060,13 +2075,22 @@ class TabResi(QWidget):
         worker.start()
 
     def _read_masih_aktif(self, kind, generation, kode_cabang):
-        if kind not in self._read_generation:
+        if kind not in self._read_generation or self._session_ending:
             return False
-        kode_cabang_aktif = self._kode_cabang_aktif()
+
+        # Worker dapat selesai setelah logout mereset CURRENT_SESSION. Dalam
+        # callback hasil baca, sesi kosong berarti hasil sudah kedaluwarsa,
+        # bukan kondisi yang perlu dinaikkan menjadi RuntimeError.
+        kode_cabang_aktif = str(
+            CURRENT_SESSION.get("kode_cabang") or ""
+        ).strip().upper()
+        kode_cabang_request = str(kode_cabang or "").strip().upper()
+        if not kode_cabang_aktif or not kode_cabang_request:
+            return False
+
         return (
             generation == self._read_generation[kind]
-            and str(kode_cabang or "").strip().upper()
-            == str(kode_cabang_aktif or "").strip().upper()
+            and kode_cabang_request == kode_cabang_aktif
         )
 
     @Slot(str, int, str, object)
@@ -2685,11 +2709,17 @@ class TabResi(QWidget):
             self._timer_preview_nomor_resi.start()
 
     def _request_preview_nomor_resi(self):
-        if self._mode_edit or self._sedang_simpan:
+        if self._mode_edit or self._sedang_simpan or self._session_ending:
             return
+
+        # Timer preview bisa terpicu tepat ketika proses logout sedang berjalan.
+        # Jangan meminta nomor baru bila konteks cabang sudah tidak tersedia.
+        kode_cabang = str(CURRENT_SESSION.get("kode_cabang") or "").strip().upper()
+        if not kode_cabang:
+            return
+
         try:
             konteks = self._buat_konteks_atomic_resi()
-            kode_cabang = self._kode_cabang_aktif()
             self._request_read(
                 "number_preview",
                 "dapatkan_preview_nomor_resi",
@@ -3460,6 +3490,8 @@ class TabResi(QWidget):
             self._isi_ongkir_edit_dari_row(row, is_pajak)
 
             self.txt_resi_display.setText(no_resi)
+            # Data awal dari database menjadi baseline edit, bukan perubahan baru.
+            self._unsaved_form_baseline = self._snapshot_unsaved_form_state()
             self.scroll_kiri.verticalScrollBar().setValue(0)
             QTimer.singleShot(0, self.txt_pengirim.setFocus)
         except Exception as exc:
@@ -3730,7 +3762,37 @@ class TabResi(QWidget):
         except Exception:
             logger.exception("Gagal refresh data Resi")
 
+    def prepare_for_session_end(self):
+        """Hentikan timer dan invalidasi worker baca sebelum logout/close."""
+        if self._session_ending:
+            return
+        self._session_ending = True
+
+        for nama_timer in (
+            "_timer_preview_nomor_resi",
+            "_timer_autocomplete_sync",
+            "_timer_histori",
+            "_timer_render_histori",
+        ):
+            timer = getattr(self, nama_timer, None)
+            if timer is not None:
+                timer.stop()
+
+        # Naikkan generation agar hasil worker yang sudah berjalan tetap stale
+        # walaupun request database tidak dapat dibatalkan di tengah proses.
+        for kind in tuple(self._read_generation):
+            self._read_generation[kind] += 1
+            self._read_pending[kind] = None
+            worker = self._read_workers.get(kind)
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        worker.requestInterruption()
+                except RuntimeError:
+                    pass
+
     def refresh_session_ui(self):
+        self._session_ending = False
         self.kode_cabang = self._kode_cabang_aktif()
         self.clear_form()
         self.setup_autocomplete()
@@ -3738,7 +3800,7 @@ class TabResi(QWidget):
 
     def _refresh_autocomplete_sync(self):
         """Muat ulang model completer saat master lokal berubah akibat sync."""
-        if not self.isVisible():
+        if self._session_ending or not self.isVisible():
             return
         try:
             self._perbarui_autocomplete_kota_tujuan()
@@ -3764,6 +3826,84 @@ class TabResi(QWidget):
                 self.otomatisasi_nomor_resi()
         except Exception:
             logger.exception("Gagal auto-refresh histori dari tab utama")
+
+
+    def _snapshot_unsaved_form_state(self):
+        """Ambil snapshot hanya dari area input Resi, bukan filter/pencarian histori."""
+        snapshot = []
+
+        for nama_root in ("group_pengirim", "group_penerima", "group_finance"):
+            root = getattr(self, nama_root, None)
+            if root is None:
+                continue
+            for jenis_widget in (QLineEdit, QComboBox):
+                for index, widget in enumerate(root.findChildren(jenis_widget)):
+                    if isinstance(widget, QLineEdit):
+                        value = widget.text()
+                    elif isinstance(widget, QComboBox):
+                        value = (widget.currentIndex(), widget.currentText())
+                    else:
+                        value = (widget.currentIndex(), widget.currentText())
+                    snapshot.append((
+                        nama_root,
+                        jenis_widget.__name__,
+                        index,
+                        widget.objectName(),
+                        value,
+                    ))
+
+        # Provinsi dapat berada di luar group input pada layout tertentu.
+        combo_provinsi = getattr(self, "cb_provinsi", None)
+        if isinstance(combo_provinsi, QComboBox):
+            snapshot.append((
+                "provinsi_tujuan",
+                combo_provinsi.currentIndex(),
+                combo_provinsi.currentText(),
+            ))
+
+        # Abaikan baris barang yang benar-benar kosong; menambah baris kosong
+        # saja bukan pekerjaan yang perlu diperingatkan.
+        detail_barang = []
+        tabel_barang = getattr(self, "table_items", None)
+        if tabel_barang is not None:
+            for row in range(tabel_barang.rowCount()):
+                nilai_baris = []
+                for column in self.KOLOM_INPUT_BARANG:
+                    widget = tabel_barang.cellWidget(row, column)
+                    if widget is not None and callable(getattr(widget, "text", None)):
+                        value = str(widget.text() or "").strip()
+                    else:
+                        item = tabel_barang.item(row, column)
+                        value = str(item.text() or "").strip() if item else ""
+                    nilai_baris.append(value)
+                if any(nilai_baris):
+                    detail_barang.append(tuple(nilai_baris))
+        snapshot.append(("detail_barang", tuple(detail_barang)))
+        return tuple(snapshot)
+
+    def get_unsaved_changes(self):
+        """Kembalikan ringkasan pekerjaan Resi yang berbeda dari baseline terakhir."""
+        perubahan = []
+        if self._sedang_simpan:
+            perubahan.append("Penyimpanan Resi masih berlangsung.")
+        import_manager = getattr(self, "_resi_import_manager", None)
+        if import_manager is not None and bool(getattr(import_manager, "is_running", False)):
+            perubahan.append("Proses impor Data Resi masih berlangsung.")
+        if getattr(self, "_resi_import_preview_pending", None) is not None:
+            perubahan.append("Pratinjau impor Data Resi belum disimpan.")
+
+        baseline = getattr(self, "_unsaved_form_baseline", None)
+        current = self._snapshot_unsaved_form_state()
+        if baseline is not None and current != baseline:
+            nomor = str(getattr(self, "_resi_sedang_diedit", "") or "").strip()
+            if getattr(self, "_mode_edit", False) and nomor:
+                perubahan.append(f"Perubahan Resi {nomor} belum disimpan.")
+            else:
+                perubahan.append("Form Resi baru belum disimpan.")
+        elif baseline is None and getattr(self, "_mode_edit", False):
+            perubahan.append("Form edit Resi belum memiliki baseline penyimpanan.")
+
+        return perubahan
 
     def clear_form(self):
         self._keluar_mode_edit()
@@ -3796,3 +3936,4 @@ class TabResi(QWidget):
         self.tambah_baris_barang()
 
         self.otomatisasi_nomor_resi()
+        self._unsaved_form_baseline = self._snapshot_unsaved_form_state()

@@ -27,7 +27,7 @@ from themes.modules.kontak_armada import (
     get_kontak_riwayat_styles,
     get_penerima_blacklist_colors,
 )
-from utils.number_formatters import format_ke_rupiah
+from utils.number_formatters import format_angka_indonesia, format_ke_rupiah
 from utils.input_style_helper import (
     atur_tinggi_input,
     paksa_kapital_lineedit as helper_paksa_kapital_lineedit,
@@ -81,6 +81,8 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
     KOL_STATUS_TAGIHAN = 9
 
     SETTINGS_ORGANIZATION = "EkspedisiApp"
+    # Lebar kolom harus memakai key zoom yang sama dengan TabKontak.
+    ZOOM_KEY = "TabKontak"
     SETTINGS_APPLICATION = "SubTabMasterPenerima"
 
     KOLOM_PENCARIAN = (
@@ -105,7 +107,7 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
         "PEMBAYARAN",
         "STATUS TAGIHAN",
     )
-    HEADER_HISTORI = ("TANGGAL", "NO. RESI", "PENGIRIM", "KOLI", "BERAT", "CBM", "ONGKIR")
+    HEADER_HISTORI = ("TANGGAL", "NO. RESI", "PENGIRIM", "KOLI", "BERAT (kg)", "KUBIK (m3)", "ONGKIR (Rp)")
     LEBAR_PENERIMA = KONTAK_PENERIMA_COLUMN_WIDTHS
     LEBAR_HISTORI = KONTAK_HISTORY_COLUMN_WIDTHS
 
@@ -662,13 +664,15 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
             tabel.setUpdatesEnabled(True)
 
     def _isi_baris_histori(self, baris, h):
+        # Gunakan formatter angka global agar desimal mengikuti format Indonesia
+        # (koma), nol desimal di belakang dihilangkan, dan nilai kosong tampil "-".
         return (
             format_tanggal_ke_ui(h[0]),
             str(h[1]),
             str(h[2]).upper(),
-            str(h[3]),
-            str(h[4]),
-            str(h[5]),
+            format_angka_indonesia(h[3], kosong_jika_nol=True, nilai_kosong="-"),
+            format_angka_indonesia(h[4], kosong_jika_nol=True, nilai_kosong="-"),
+            format_angka_indonesia(h[5], kosong_jika_nol=True, nilai_kosong="-"),
             format_ke_rupiah(h[7]) if h[7] else "0",
         )
 
@@ -717,9 +721,14 @@ class SubTabPenerima(QWidget, ZoomTableMixin):
     def _simpan_lebar(self, tabel, key):
         if self._sedang_menerapkan_zoom:
             return
-        widths = self._lebar_dasar_tabel(tabel)
+        # Simpan lebar dasar menggunakan faktor responsive + zoom yang sama
+        # dengan yang dipakai zoom_helper.terapkan_zoom_tabel().
+        widths = self._lebar_dasar_tabel(tabel, zoom_key=self.ZOOM_KEY)
         self._perbarui_cache_lebar_zoom(tabel, widths)
-        self._settings_kolom().setValue(key, widths)
+
+        settings = self._settings_kolom()
+        settings.setValue(key, [int(width) for width in widths])
+        settings.sync()
 
     def _muat_lebar(self, tabel, key, defaults):
         widths = self._settings_kolom().value(key)

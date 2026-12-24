@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections import Counter
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -87,13 +86,6 @@ class BukuGudangExporter:
                 )
             )
         self.column_widths_px = tuple(widths)
-
-    @staticmethod
-    def _status_penagihan(no_invoice, status_invoice):
-        status = str(status_invoice or "").strip().upper()
-        if status:
-            return status
-        return "BELUM INVOICE" if not str(no_invoice or "").strip() else "BELUM LUNAS"
 
     @staticmethod
     def _tanggal_excel(value):
@@ -214,12 +206,6 @@ class BukuGudangExporter:
 
         tujuan = self._kota_tujuan_dari_tujuan(raw(self.db_index.KOTA_TUJUAN))
 
-        no_invoice = str(raw(self.db_index.NO_INVOICE) or "").strip().upper()
-        status_invoice = str(raw(self.db_index.STATUS_INVOICE) or "").strip().upper()
-        status_penagihan = self._status_penagihan(
-            no_invoice, status_invoice
-        )
-
         detail_values = []
         for detail in group:
             def detail_raw(index, default=""):
@@ -249,7 +235,6 @@ class BukuGudangExporter:
             self._tanggal_excel(raw(self.db_index.MASUK)),
             self._tanggal_excel(raw(self.db_index.KELUAR)),
             str(raw(self.db_index.STATUS_RESI) or "").strip().upper(),
-            status_penagihan,
             truk,
             str(raw(self.db_index.PENGIRIM) or "").strip().upper(),
             str(raw(self.db_index.KOTA_ASAL) or "").strip().upper(),
@@ -369,7 +354,6 @@ class BukuGudangExporter:
             total_tahunan = Decimal(0)
             resi_tahunan = 0
             detail_tahunan = 0
-            stats_status = Counter()
             row_count = 2
             zebra_index = 0
 
@@ -401,10 +385,6 @@ class BukuGudangExporter:
                         )
 
                     row = group[0]
-                    status = self._status_penagihan(
-                        row[self.db_index.NO_INVOICE], row[self.db_index.STATUS_INVOICE]
-                    )
-                    stats_status[status] += 1
                     nilai_excel = self._angka_excel(row[self.db_index.ONGKIR])
                     if nilai_excel is not None:
                         try:
@@ -440,7 +420,7 @@ class BukuGudangExporter:
                         cell.border = border
                         if col_index in (2, 3) and hasattr(cell.value, "year"):
                             cell.number_format = "dd/mm/yyyy"
-                        elif col_index == 15 and cell.value is not None:
+                        elif col_index == 14 and cell.value is not None:
                             cell.number_format = '\"Rp\" #,##0'
                     row_count += 1
                     zebra_index += 1
@@ -473,16 +453,10 @@ class BukuGudangExporter:
                 )
                 row_count += 1
 
-            status_summary = " · ".join(
-                f"{label}: {stats_status.get(label, 0)}"
-                for label in ("BELUM INVOICE", "BELUM LUNAS", "LUNAS", "MACET")
-            )
             total_row = [None] * len(headers)
             total_row[0] = f"TOTAL TAHUNAN · {resi_tahunan:,} RESI"
-            total_row[14] = float(total_tahunan) if total_tahunan else 0
-            total_row[16] = (
-                f"{detail_tahunan:,} detail barang | {status_summary}"
-            )
+            total_row[13] = float(total_tahunan) if total_tahunan else 0
+            total_row[15] = f"{detail_tahunan:,} detail barang"
             self._append_styled(
                 sheet, total_row, fill_total, font_total, align_total, border,
             )
