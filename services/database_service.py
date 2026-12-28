@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from functools import wraps
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from audit_context import install_sqlite_audit_functions
-from config import CURRENT_SESSION, DATA_CLIENT, CENTRAL_BRANCH_ROLES, CENTRAL_FULL_ACCESS_HOME_BRANCHES, BRANCH_ACCESS_VIEW, cabang_boleh_tulis, mode_akses_cabang, boleh_edit_pengaturan_session
+from config import CURRENT_SESSION, DATA_CLIENT, CENTRAL_BRANCH_ROLES, CENTRAL_FULL_ACCESS_HOME_BRANCHES, BRANCH_ACCESS_VIEW, cabang_boleh_tulis, mode_akses_cabang, boleh_edit_pengaturan_session, hash_password_lokal
 from supabase_client import SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, supabase
 import services.numbering_service as numbering_service
 
@@ -62,8 +62,14 @@ def get_db_connection(db_name=None):
     return conn
 
 @contextmanager
-def _db_transaction(db_name=None, *, immediate=False):
-    """Kelola transaksi SQLite dan cegah mutation saat cabang aktif VIEW ONLY."""
+def _db_transaction(db_name=None, *, immediate=False, write=False):
+    """Kelola transaksi SQLite dan cegah mutation saat cabang aktif VIEW ONLY.
+
+    ``write=True`` menyatakan transaksi ini mengubah data: ia mengambil
+    BEGIN IMMEDIATE dan tunduk pada blokir VIEW ONLY, sama seperti
+    ``immediate=True``. Transaksi baca murni memakai keduanya False.
+    """
+    immediate = immediate or write
     if immediate and str(CURRENT_SESSION.get("active_access_mode") or "FULL").strip().upper() == BRANCH_ACCESS_VIEW:
         raise PermissionError(
             "Cabang aktif sedang dalam mode VIEW ONLY. Operasi perubahan data tidak diizinkan."
@@ -1079,7 +1085,7 @@ def ambil_data_autocomplete(kode_cabang):
             pengirim = [str(r[0]).strip().upper() for r in cursor.fetchall() if r[0]]
         except sqlite3.OperationalError as e:
             load_ok = False
-            print(f"[Autocomplete Service] Gagal memuat pengirim: {e}")
+            logger.warning("[Autocomplete Service] Gagal memuat pengirim: %s", e)
 
         try:
             cursor.execute("""
@@ -1092,7 +1098,7 @@ def ambil_data_autocomplete(kode_cabang):
             penerima = [str(r[0]).strip().upper() for r in cursor.fetchall() if r[0]]
         except sqlite3.OperationalError as e:
             load_ok = False
-            print(f"[Autocomplete Service] Gagal memuat penerima: {e}")
+            logger.warning("[Autocomplete Service] Gagal memuat penerima: %s", e)
 
         hasil = (pengirim, penerima)
         if load_ok:
@@ -1104,7 +1110,7 @@ def ambil_data_autocomplete(kode_cabang):
         return hasil
 
     except Exception as e:
-        print(f"[Autocomplete Service] Critical Error: {e}")
+        logger.exception("[Autocomplete Service] Critical Error")
         return [], []
     finally:
         _close(conn)
@@ -5386,6 +5392,110 @@ def _nomor_resi_snapshot_invoice_cursor(cursor, no_invoice):
             hasil.update(_kumpulkan_nomor_resi_snapshot(parsed, izinkan_fallback=False))
     return hasil
 
+def _relasi_resi_invoice_cursor(cursor, no_invoice):
+    """Relasi operasional Invoice-Resi sebagai pasangan (no_resi, kode_cabang).
+
+    Mengembalikan None bila tidak ada baris relasi, supaya pemanggil dapat
+    memakai fallback snapshot legacy yang memang tidak membawa cabang.
+    """
+    try:
+        rows = cursor.execute(
+            "SELECT no_resi, kode_cabang FROM invoice_resi "
+            "WHERE no_invoice = ? ORDER BY id ASC",
+            (no_invoice,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        try:
+            rows = [
+                (row[0], None)
+                for row in cursor.execute(
+                    "SELECT no_resi FROM invoice_resi "
+                    "WHERE no_invoice = ? ORDER BY id ASC",
+                    (no_invoice,),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            return None
+    hasil = []
+    seen = set()
+    for row in rows or []:
+        nomor = str(row[0] or "").strip().upper() if row else ""
+        cabang = str(row[1] or "").strip().upper() if row and len(row) > 1 else ""
+        if not nomor or (nomor, cabang) in seen:
+            continue
+        seen.add((nomor, cabang))
+        hasil.append((nomor, cabang or None))
+    return hasil or None
+
+def _selesaikan_resi_invoice_cursor(cursor, no_invoice):
+    """Tandai Resi terkait Invoice sebagai SELESAI, tepat pada cabangnya.
+
+    Nomor Resi yang sama dapat ada di cabang berbeda, jadi target tidak
+    boleh dicari hanya dari nomor. Bila cabang tidak diketahui (relasi
+    lama/snapshot legacy) dan nomor ditemukan di lebih dari satu cabang,
+    Resi itu dilewati dan dicatat di log daripada menyentuh cabang yang
+    salah. Resi yang sudah SELESAI tidak ditulis ulang agar revision dan
+    antrean sync tidak churn.
+
+    Return (True, "") atau (False, pesan) bila update target gagal.
+    """
+    relasi = _relasi_resi_invoice_cursor(cursor, no_invoice)
+    if relasi is None:
+        relasi = [
+            (nomor, None)
+            for nomor in sorted(_nomor_resi_snapshot_invoice_cursor(cursor, no_invoice))
+        ]
+
+    for nomor, cabang in relasi:
+        if cabang:
+            targets = cursor.execute(
+                """
+                SELECT no_resi, kode_cabang, status_resi FROM data_resi
+                WHERE UPPER(no_resi) = UPPER(?) AND UPPER(kode_cabang) = UPPER(?)
+                """,
+                (nomor, cabang),
+            ).fetchall()
+        else:
+            targets = cursor.execute(
+                """
+                SELECT no_resi, kode_cabang, status_resi FROM data_resi
+                WHERE UPPER(no_resi) = UPPER(?)
+                """,
+                (nomor,),
+            ).fetchall()
+            if not targets:
+                # Snapshot legacy dapat menyimpan varian PAJAK/NONPAJAK.
+                kandidat = sorted(_varian_nomor_resi_pajak(nomor))
+                if kandidat:
+                    placeholders = ",".join("?" for _ in kandidat)
+                    targets = cursor.execute(
+                        f"""
+                        SELECT no_resi, kode_cabang, status_resi FROM data_resi
+                        WHERE UPPER(no_resi) IN ({placeholders})
+                        """,
+                        kandidat,
+                    ).fetchall()
+            cabang_target = {
+                str(row[1] or "").strip().upper() for row in targets if row
+            }
+            if len(cabang_target) > 1:
+                logger.warning(
+                    "[Invoice] Resi %s pada Invoice %s ditemukan di cabang %s "
+                    "tanpa cabang relasi yang jelas; penandaan SELESAI dilewati "
+                    "agar cabang lain tidak ikut berubah.",
+                    nomor, no_invoice, ", ".join(sorted(cabang_target)),
+                )
+                continue
+        for nomor_aktif, cabang_aktif, status_aktif in targets:
+            if str(status_aktif or "").strip().upper() == "SELESAI":
+                continue
+            if not _update_buku_gudang_cursor(
+                cursor, nomor_aktif, cabang_aktif,
+                {"status_resi": "SELESAI"}, {}, None, None,
+            ):
+                return False, f"Status Resi {nomor_aktif} gagal diperbarui."
+    return True, ""
+
 def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
     """Ubah status Invoice secara atomic.
 
@@ -5413,7 +5523,8 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
         existing = cursor.execute(
-            "SELECT status, workbook_id FROM invoice_header WHERE no_invoice = ? LIMIT 1",
+            "SELECT status, workbook_id, total_akhir FROM invoice_header "
+            "WHERE no_invoice = ? LIMIT 1",
             (invoice,),
         ).fetchone()
         if not existing:
@@ -5422,6 +5533,7 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
 
         status_lama = str(existing[0] or "").strip().upper()
         workbook_id = str(existing[1] or "").strip()
+        total_tagihan = max(0, int(existing[2] or 0))
         if status_lama == status:
             conn.rollback()
             return True, f"Invoice {invoice} sudah berstatus {status}."
@@ -5436,18 +5548,44 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
             return False, (
                 f"Invoice {invoice} sudah BATAL dan statusnya tidak dapat diaktifkan kembali."
             )
-        if status == "BATAL":
-            pembayaran = cursor.execute(
-                "SELECT COALESCE(SUM(nominal), 0) FROM invoice_payment WHERE no_invoice = ?",
-                (invoice,),
-            ).fetchone()
-            total_pembayaran = int(pembayaran[0] or 0) if pembayaran else 0
-            if total_pembayaran > 0:
-                conn.rollback()
-                return False, (
-                    f"Invoice {invoice} sudah menerima pembayaran Rp {total_pembayaran:,}. "
-                    "Catat pengembalian dana terlebih dahulu sebelum membatalkan invoice."
-                )
+        pembayaran = cursor.execute(
+            "SELECT COALESCE(SUM(nominal), 0) FROM invoice_payment WHERE no_invoice = ?",
+            (invoice,),
+        ).fetchone()
+        total_pembayaran = int(pembayaran[0] or 0) if pembayaran else 0
+        if status == "LUNAS" and not (
+            total_tagihan > 0 and total_pembayaran >= total_tagihan
+        ):
+            # LUNAS harus berasal dari pembayaran nyata, sama seperti
+            # _status_invoice_berdasarkan_pembayaran. Tanpa cek ini invoice
+            # dapat ditutup dan Resi diselesaikan tanpa uang masuk.
+            conn.rollback()
+            return False, (
+                f"Invoice {invoice} belum dapat ditandai LUNAS: pembayaran "
+                f"tercatat Rp {total_pembayaran:,} dari total "
+                f"Rp {total_tagihan:,}. Catat pembayaran pelunasannya "
+                "terlebih dahulu."
+            )
+        if status == "BELUM LUNAS" and total_pembayaran > 0:
+            conn.rollback()
+            return False, (
+                f"Invoice {invoice} sudah menerima pembayaran "
+                f"Rp {total_pembayaran:,}, sehingga statusnya mengikuti "
+                "pembayaran tersebut dan tidak dapat dikembalikan ke "
+                "BELUM LUNAS secara manual."
+            )
+        if status == "MACET" and total_tagihan > 0 and total_pembayaran >= total_tagihan:
+            conn.rollback()
+            return False, (
+                f"Invoice {invoice} sudah terbayar penuh "
+                f"Rp {total_pembayaran:,}; statusnya LUNAS, bukan MACET."
+            )
+        if status == "BATAL" and total_pembayaran > 0:
+            conn.rollback()
+            return False, (
+                f"Invoice {invoice} sudah menerima pembayaran Rp {total_pembayaran:,}. "
+                "Catat pengembalian dana terlebih dahulu sebelum membatalkan invoice."
+            )
 
         cursor.execute(
             """
@@ -5474,40 +5612,10 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
             )
 
         if status == "LUNAS":
-            snapshot_resi = _nomor_resi_snapshot_invoice_cursor(cursor, invoice)
-            for nomor_snapshot in snapshot_resi:
-                nomor = str(nomor_snapshot or "").strip().upper()
-                if not nomor:
-                    continue
-                # invoice_resi menyimpan nomor aktif lintas cabang. Bila berasal dari
-                # snapshot legacy, fallback varian PAJAK/NONPAJAK tetap dipertahankan.
-                cursor.execute(
-                    """
-                    SELECT no_resi, kode_cabang FROM data_resi
-                    WHERE UPPER(no_resi) = UPPER(?)
-                    """,
-                    (nomor,),
-                )
-                targets = cursor.fetchall()
-                if not targets:
-                    kandidat = sorted(_varian_nomor_resi_pajak(nomor))
-                    if kandidat:
-                        placeholders = ",".join("?" for _ in kandidat)
-                        cursor.execute(
-                            f"""
-                            SELECT no_resi, kode_cabang FROM data_resi
-                            WHERE UPPER(no_resi) IN ({placeholders})
-                            """,
-                            kandidat,
-                        )
-                        targets = cursor.fetchall()
-                for nomor_aktif, cabang_aktif in targets:
-                    if not _update_buku_gudang_cursor(
-                        cursor, nomor_aktif, cabang_aktif,
-                        {"status_resi": "SELESAI"}, {}, None, None,
-                    ):
-                        conn.rollback()
-                        return False, f"Status Resi {nomor_aktif} gagal diperbarui."
+            selesai, pesan_selesai = _selesaikan_resi_invoice_cursor(cursor, invoice)
+            if not selesai:
+                conn.rollback()
+                return False, pesan_selesai
 
         conn.commit()
         return True, f"Invoice {invoice} berhasil ditandai {status}."
@@ -6761,6 +6869,10 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
 
     invoice_branch = str(numbering_service.CENTRAL_INVOICE_BRANCH).strip().upper()
     try:
+        # Samakan dengan simpan_atau_update_invoice/catat_pembayaran:
+        # penagihan hanya Admin Pusat Surabaya, bukan sekadar akses
+        # tulis cabang SBY.
+        _pastikan_boleh_kelola_penagihan()
         _pastikan_boleh_tulis_cabang(invoice_branch)
     except PermissionError as exc:
         return False, str(exc)
@@ -6989,6 +7101,10 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                     )
                 header["status"] = terminal_status
                 header["paid_total"] = persisted_paid
+                # Variabel lokal ini juga dipakai sebagai default saat
+                # menyusun hasil_sheet; cabang terminal harus mengisinya
+                # agar sheet terminal pertama tidak memicu NameError.
+                paid_total = persisted_paid
                 actor_id, actor_username, actor_name = _audit_actor_values()
                 current_position = cursor.execute(
                     "SELECT sheet_name, sheet_order FROM invoice_header WHERE no_invoice = ? LIMIT 1",
@@ -7240,11 +7356,35 @@ def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", re
         amount = None
     else:
         try:
-            amount = int(nominal)
-        except (TypeError, ValueError):
-            return False, "Nominal pembayaran tidak valid."
+            if isinstance(nominal, bool):
+                raise ValueError("Nilai boolean bukan nominal pembayaran.")
+            nominal_decimal = Decimal(str(nominal).strip())
+            if (
+                not nominal_decimal.is_finite()
+                or nominal_decimal != nominal_decimal.to_integral_value()
+            ):
+                raise ValueError("Nominal pembayaran harus berupa angka bulat.")
+            amount = int(nominal_decimal)
+        except (InvalidOperation, TypeError, ValueError):
+            return False, "Nominal pembayaran tidak valid. Gunakan angka bulat Rupiah."
     if not invoice or (not lunasi_sisa and (amount is None or amount <= 0)):
         return False, "Nomor invoice dan nominal pembayaran harus valid."
+
+    metode = str(metode or "").strip().upper()
+    if not metode:
+        return False, "Metode pembayaran wajib dipilih."
+
+    tanggal = str(tanggal or "").strip()
+    if tanggal:
+        try:
+            tanggal = datetime.strptime(tanggal, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            return False, "Tanggal pembayaran harus menggunakan format YYYY-MM-DD."
+    else:
+        tanggal = datetime.now().strftime("%Y-%m-%d")
+    if tanggal > datetime.now().strftime("%Y-%m-%d"):
+        return False, "Tanggal pembayaran tidak boleh lebih dari hari ini."
+
     try:
         _pastikan_boleh_kelola_penagihan()
         _pastikan_boleh_tulis_cabang(str(numbering_service.CENTRAL_INVOICE_BRANCH).strip().upper())
@@ -7253,7 +7393,6 @@ def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", re
 
     conn = None
     try:
-        from datetime import datetime
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
@@ -7319,8 +7458,8 @@ def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", re
                 created_by_user_id, created_by_username, created_by_name
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (payment_id, invoice, str(tanggal or datetime.now().strftime("%Y-%m-%d")),
-             amount, str(metode or "").strip().upper(),
+            (payment_id, invoice, tanggal,
+             amount, metode,
              str(referensi or "").strip(), str(catatan or "").strip(),
              actor_id, actor_username, actor_name),
         )
@@ -7376,32 +7515,10 @@ def catat_pembayaran_invoice(no_invoice, nominal, tanggal, metode="TRANSFER", re
                 )
 
         if status_new == "LUNAS":
-            snapshot_resi = _nomor_resi_snapshot_invoice_cursor(cursor, invoice)
-            for nomor_snapshot in snapshot_resi:
-                nomor = str(nomor_snapshot or "").strip().upper()
-                if not nomor:
-                    continue
-                cursor.execute(
-                    "SELECT no_resi, kode_cabang FROM data_resi WHERE UPPER(no_resi) = UPPER(?)",
-                    (nomor,),
-                )
-                targets = cursor.fetchall()
-                if not targets:
-                    kandidat = sorted(_varian_nomor_resi_pajak(nomor))
-                    if kandidat:
-                        placeholders = ",".join("?" for _ in kandidat)
-                        cursor.execute(
-                            f"SELECT no_resi, kode_cabang FROM data_resi WHERE UPPER(no_resi) IN ({placeholders})",
-                            kandidat,
-                        )
-                        targets = cursor.fetchall()
-                for nomor_aktif, cabang_aktif in targets:
-                    if not _update_buku_gudang_cursor(
-                        cursor, nomor_aktif, cabang_aktif,
-                        {"status_resi": "SELESAI"}, {}, None, None,
-                    ):
-                        conn.rollback()
-                        return False, f"Status Resi {nomor_aktif} gagal diperbarui."
+            selesai, pesan_selesai = _selesaikan_resi_invoice_cursor(cursor, invoice)
+            if not selesai:
+                conn.rollback()
+                return False, pesan_selesai
 
         conn.commit()
         return True, {
@@ -7472,6 +7589,72 @@ def ambil_pembayaran_invoice(no_invoice):
         """,
         (invoice,),
     )
+
+def ambil_data_dialog_pembayaran_invoice(no_invoice):
+    """Ambil ringkasan dan riwayat pembayaran dalam satu snapshot SQLite.
+
+    Satu transaksi baca mencegah ringkasan saldo dan daftar transaksi berasal
+    dari waktu yang berbeda ketika admin lain mencatat pembayaran bersamaan.
+    Fungsi ini hanya membaca; tidak mengubah header, pembayaran, atau sync state.
+    """
+    invoice = str(no_invoice or "").strip().upper()
+    if not invoice:
+        return None
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("BEGIN")
+        summary_row = cursor.execute(
+            """
+            SELECT
+                COALESCE(h.total_akhir, 0) AS total_tagihan,
+                UPPER(COALESCE(h.status, '')) AS status,
+                COALESCE(SUM(p.nominal), 0) AS total_dibayar
+            FROM invoice_header AS h
+            LEFT JOIN invoice_payment AS p ON p.no_invoice = h.no_invoice
+            WHERE UPPER(h.no_invoice) = ?
+            GROUP BY h.no_invoice, h.total_akhir, h.status
+            LIMIT 1
+            """,
+            (invoice,),
+        ).fetchone()
+        if not summary_row:
+            conn.rollback()
+            return None
+
+        payment_rows = cursor.execute(
+            """
+            SELECT payment_id, tanggal, nominal, metode, referensi, catatan, created_at,
+                   created_by_username, created_by_name
+            FROM invoice_payment
+            WHERE no_invoice = ?
+            ORDER BY tanggal ASC, rowid ASC
+            """,
+            (invoice,),
+        ).fetchall()
+
+        total_tagihan = max(0, int(summary_row[0] or 0))
+        total_dibayar = max(0, int(summary_row[2] or 0))
+        status = _status_invoice_berdasarkan_pembayaran(
+            total_tagihan, total_dibayar, summary_row[1]
+        )
+        summary = {
+            "no_invoice": invoice,
+            "total_tagihan": total_tagihan,
+            "total_dibayar": total_dibayar,
+            "sisa_tagihan": max(0, total_tagihan - total_dibayar),
+            "status": status,
+        }
+        conn.commit()
+        return {"summary": summary, "payments": list(payment_rows or ())}
+    except Exception:
+        _rollback(conn)
+        raise
+    finally:
+        _close(conn)
+
 
 def simpan_atau_update_invoice(header, items, is_update=False):
     """Menyimpan atau memperbarui invoice beserta detailnya secara atomic."""
@@ -7600,7 +7783,8 @@ def ambil_histori_invoice(limit=300, keyword=""):
                        THEN COALESCE(h.total_akhir, 0)
                    ELSE COALESCE(p.total_bayar, 0)
                END), 0) AS total_dibayar,
-               w.sheet_order_json
+               w.sheet_order_json,
+               COALESCE(w.updated_at, w.created_at, w.tanggal, '') AS terakhir_diubah
         FROM invoice_workbook w
         LEFT JOIN invoice_header h ON h.workbook_id = w.workbook_id
         LEFT JOIN (
@@ -7627,7 +7811,10 @@ def ambil_histori_invoice(limit=300, keyword=""):
     rows = _fetchall(query, tuple(params)) or []
     hasil = []
     for row in rows:
-        workbook_id, no_workbook, tanggal, client, jumlah, total, paid, order_json = row
+        (
+            workbook_id, no_workbook, tanggal, client, jumlah, total, paid,
+            order_json, terakhir_diubah,
+        ) = row
         try:
             ordered_sheet_ids = json.loads(order_json or "[]")
             jumlah_sheet = (
@@ -7649,6 +7836,7 @@ def ambil_histori_invoice(limit=300, keyword=""):
             total_tagihan,
             total_dibayar,
             max(0, total_tagihan - total_dibayar),
+            str(terakhir_diubah or ""),
         ))
     return hasil
 
@@ -7772,7 +7960,7 @@ def ambil_semua_master_pengirim(kode_cabang):
             (kode_cabang,),
         )
     except Exception as e:
-        print(f"[Master Pengirim] Gagal mengambil data: {e}")
+        logger.error("[Master Pengirim] Gagal mengambil data: %s", e)
         return []
 
 def ambil_histori_transaksi_by_pengirim(nama_pengirim, kode_cabang):
@@ -7865,12 +8053,12 @@ def update_master_pengirim_dari_tabel(
         return False, str(exc)
 
     try:
-        with _db_transaction() as (conn, cursor):
+        with _db_transaction(write=True) as (conn, cursor):
             cursor.execute(
                 """
                 UPDATE master_pengirim
                 SET nama = ?, no_hp = ?, kota = ?, alamat = ?,
-                    updated_at = CURRENT_TIMESTAMP
+                    is_synced = 0, updated_at = CURRENT_TIMESTAMP
                 WHERE id_pengirim = ? AND kode_cabang = ?
                 """,
                 (nama, no_hp if no_hp else None, kota, alamat,
@@ -8018,7 +8206,7 @@ def ubah_status_tagihan_penerima(id_penerima, status_baru, kode_cabang):
     """Mengubah status tagihan penerima."""
     try:
         _pastikan_boleh_tulis_cabang(kode_cabang)
-        with _db_transaction() as (_, cursor):
+        with _db_transaction(write=True) as (_, cursor):
             cursor.execute(
                 """
                 UPDATE master_penerima
@@ -8030,6 +8218,10 @@ def ubah_status_tagihan_penerima(id_penerima, status_baru, kode_cabang):
             )
             berubah = cursor.rowcount > 0
         return berubah
+    except PermissionError as exc:
+        # Kontrak fungsi ini bool; penolakan izin bukan exception ke UI.
+        logger.warning("[Master Penerima] Ubah status ditolak: %s", exc)
+        return False
     except sqlite3.Error as exc:
         logger.error("[Master Penerima] Gagal mengubah status: %s", exc)
         return False
@@ -8051,12 +8243,13 @@ def update_master_penerima_dari_tabel(
         return False, str(exc)
 
     try:
-        with _db_transaction() as (conn, cursor):
+        with _db_transaction(write=True) as (conn, cursor):
             cursor.execute(
                 """
                 UPDATE master_penerima
                 SET nama = ?, no_hp = ?, alamat = ?, kota = ?, provinsi = ?,
-                    pembayaran = ?, updated_at = CURRENT_TIMESTAMP
+                    pembayaran = ?, is_synced = 0,
+                    updated_at = CURRENT_TIMESTAMP
                 WHERE id_penerima = ? AND kode_cabang = ?
                 """,
                 (
@@ -8942,7 +9135,7 @@ def _buat_user_baru_local(data_user):
                     kode_cabang, status_user
                 ) VALUES (?, ?, ?, ?, ?, ?, 'AKTIF')
                 """,
-                (id_user, username, password, role, nama, home),
+                (id_user, username, hash_password_lokal(password), role, nama, home),
             )
             _set_akses_user_cursor(cursor, id_user, role, home, akses)
         return True, f"User {username} berhasil dibuat."
@@ -9146,7 +9339,7 @@ def reset_password_user(id_user, password_baru):
                     raise ValueError("User tidak ditemukan.")
                 cursor.execute(
                     "UPDATE manajemen_user SET password = ? WHERE id_user = ?",
-                    (password, user_id),
+                    (hash_password_lokal(password), user_id),
                 )
             return True, f"Password user {_upper(row[0])} berhasil direset di database offline."
 

@@ -1025,6 +1025,13 @@ class InvoiceSheetContainer(QWidget):
             except Exception as exc:
                 print(f"[INVOICE-UNIVER] Sheet metadata payload skipped: {exc}")
         return {
+            # Identitas sheet tujuan wajib ikut: runJavaScript asinkron,
+            # jadi payload ini dapat dieksekusi JS setelah user berpindah
+            # sheet. Tanpa sheetId, isi sheet lama ditulis ke sheet aktif
+            # baru dan kedua sheet menjadi sama.
+            "sheetId": str(
+                getattr(self._owner, "_active_workbook_sheet_id", "") or ""
+            ),
             "columns": columns,
             "rows": rows,
             "locked": self.mutation_locked,
@@ -1065,11 +1072,14 @@ class InvoiceSheetContainer(QWidget):
         formula_map = hidden.get("__formula_cells__", {})
         formula = str(formula_map.get(key) or "") if isinstance(formula_map, dict) else ""
         self._run_js(
-            "window.kargoSetModelCell(%s,%s,%s,%s);" % (
+            "window.kargoSetModelCell(%s,%s,%s,%s,%s);" % (
                 row,
                 _json_dumps(key),
                 _json_dumps(item.text()),
                 _json_dumps(formula),
+                _json_dumps(str(
+                    getattr(self._owner, "_active_workbook_sheet_id", "") or ""
+                )),
             )
         )
 
@@ -1184,6 +1194,20 @@ class InvoiceSheetContainer(QWidget):
                 except Exception as exc:
                     self._on_web_error(f"Gagal mengganti invoice sheet aktif: {exc}")
                     return
+        if not active_sheet_changed:
+            # Snapshot edit dari sheet yang sudah tidak aktif adalah
+            # snapshot basi (mis. debounce sebelum pindah sheet). Jangan
+            # terapkan ke mirror Qt sheet aktif baru.
+            incoming_sheet_id = str(data.get("sheetId") or "").strip()
+            active_sheet_id = str(
+                getattr(self._owner, "_active_workbook_sheet_id", "") or ""
+            ).strip()
+            if (
+                incoming_sheet_id
+                and active_sheet_id
+                and incoming_sheet_id != active_sheet_id
+            ):
+                return
         if self.mutation_locked and not active_sheet_changed:
             self.refresh_univer()
             return
@@ -1803,9 +1827,12 @@ class InvoiceSheetContainer(QWidget):
         formula = str(formulas.get(self._column_key(int(column))) or "") if isinstance(formulas, dict) else ""
         value = item.text() if item is not None else ""
         self._run_js(
-            "window.kargoSetModelCell(%s,%s,%s,%s);" % (
+            "window.kargoSetModelCell(%s,%s,%s,%s,%s);" % (
                 int(row), _json_dumps(self._column_key(int(column))),
                 _json_dumps(value), _json_dumps(formula),
+                _json_dumps(str(
+                    getattr(self._owner, "_active_workbook_sheet_id", "") or ""
+                )),
             )
         )
 

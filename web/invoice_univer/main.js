@@ -788,6 +788,14 @@ function registerEvents() {
       const currentId = String(worksheet?.getSheetId?.() || '')
       if (currentId && currentId !== nextId) previousActiveSheetId = currentId
       worksheet = nextSheet
+      // Batalkan snapshot debounce sheet sebelumnya. Snapshot aktivasi
+      // di bawah sudah membawa workbook penuh; timer lama yang menyala
+      // sesudahnya akan mengemit isi sheet baru sebagai "edit" dan
+      // memicu sinkronisasi balik tepat saat user pindah-pindah sheet.
+      if (snapshotTimer) {
+        clearTimeout(snapshotTimer)
+        snapshotTimer = null
+      }
       lastBridgeRows = []
       scheduleMeasurementColumnVisibility(worksheet)
       const meta = sheetMetaFor(worksheet)
@@ -1457,6 +1465,16 @@ function syncWorkbookFromModel(payload) {
     createWorkbookFromModel(payload)
     return
   }
+  // Payload model Python hanya mewakili satu sheet. runJavaScript
+  // asinkron, jadi payload sheet lama dapat tiba setelah user berpindah
+  // sheet; menulisnya ke worksheet aktif baru membuat kedua sheet sama.
+  // Payload basi dibuang: isi sheet asalnya sudah benar di Univer.
+  const targetSheetId = String(payload?.sheetId || '')
+  const activeSheetId = String(worksheet.getSheetId?.() || '')
+  if (targetSheetId && activeSheetId && targetSheetId !== activeSheetId) {
+    emitSnapshot({ activeSheetChanged: true })
+    return
+  }
   const columns = Array.isArray(payload.columns) ? payload.columns : []
   const rows = Array.isArray(payload.rows) ? payload.rows : []
   const oldData = worksheet.getSheet().getSnapshot()
@@ -2033,8 +2051,13 @@ function activateInvoiceSheet(sheetId) {
   return true
 }
 
-function setModelCell(row, key, value, formula) {
+function setModelCell(row, key, value, formula, sheetId = '') {
   if (!worksheet) return
+  // Sama seperti syncWorkbookFromModel: abaikan edit sel basi dari
+  // sheet yang sudah tidak aktif.
+  const targetSheetId = String(sheetId || '')
+  const activeSheetId = String(worksheet.getSheetId?.() || '')
+  if (targetSheetId && activeSheetId && targetSheetId !== activeSheetId) return
   const columnIndex = lastColumnKeys.indexOf(String(key))
   if (columnIndex < 0) return
   const previousProgrammaticState = programmaticChange
@@ -2381,7 +2404,7 @@ window.kargoRenameInvoiceSheet = (sheetId, sheetName, meta) => renameInvoiceShee
 window.kargoRenameInvoiceSheets = (entries) => renameInvoiceSheets(entries)
 window.kargoActivateInvoiceSheet = (sheetId) => activateInvoiceSheet(sheetId)
 window.kargoSyncActiveSheetModel = (payload) => syncWorkbookFromModel(payload)
-window.kargoSetModelCell = (row, key, value, formula = '') => setModelCell(row, key, value, formula)
+window.kargoSetModelCell = (row, key, value, formula = '', sheetId = '') => setModelCell(row, key, value, formula, sheetId)
 window.kargoSetModelSelection = (row, key) => setModelSelection(row, key)
 window.kargoSetLocked = (value) => {
   locked = Boolean(value)

@@ -1,5 +1,7 @@
 # config.py
+import base64
 import copy
+import hashlib
 import hmac
 import json
 import os
@@ -197,12 +199,59 @@ ROLE_SUPER_APP = "SUPER_ADMIN"
 ROLE_ADMIN_APP = "ADMIN"
 
 
-def _password_sama(password_input: Any, password_tersimpan: Any) -> bool:
-    """Membandingkan password memakai compare_digest."""
-    return hmac.compare_digest(
-        str(password_input or ""),
-        str(password_tersimpan or ""),
+_PASSWORD_HASH_PREFIX = "pbkdf2_sha256$"
+_PASSWORD_HASH_ITERATIONS = 310_000
+
+
+def hash_password_lokal(password: Any) -> str:
+    """Hash password akun lokal untuk kolom manajemen_user.password.
+
+    Format: pbkdf2_sha256$<iterasi>$<salt b64>$<digest b64>. Password
+    asli tidak pernah disimpan, sehingga kebocoran file database tidak
+    langsung membocorkan password user lokal.
+    """
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        str(password or "").encode("utf-8"),
+        salt,
+        _PASSWORD_HASH_ITERATIONS,
     )
+    return (
+        f"{_PASSWORD_HASH_PREFIX}{_PASSWORD_HASH_ITERATIONS}$"
+        f"{base64.urlsafe_b64encode(salt).decode('ascii')}$"
+        f"{base64.urlsafe_b64encode(digest).decode('ascii')}"
+    )
+
+
+def _password_tersimpan_plaintext(password_tersimpan: Any) -> bool:
+    tersimpan = str(password_tersimpan or "")
+    return bool(tersimpan) and not tersimpan.startswith(_PASSWORD_HASH_PREFIX)
+
+
+def _password_sama(password_input: Any, password_tersimpan: Any) -> bool:
+    """Verifikasi password lokal terhadap hash, atau plaintext legacy.
+
+    Plaintext hanya diterima agar akun lama tetap dapat login satu kali;
+    pemanggil login menggantinya dengan hash setelah verifikasi berhasil.
+    Password kosong tidak pernah dianggap cocok.
+    """
+    masukan = str(password_input or "")
+    tersimpan = str(password_tersimpan or "")
+    if not masukan or not tersimpan:
+        return False
+    if not tersimpan.startswith(_PASSWORD_HASH_PREFIX):
+        return hmac.compare_digest(masukan, tersimpan)
+    try:
+        _, iterasi, salt_b64, digest_b64 = tersimpan.split("$", 3)
+        salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+        expected = base64.urlsafe_b64decode(digest_b64.encode("ascii"))
+        actual = hashlib.pbkdf2_hmac(
+            "sha256", masukan.encode("utf-8"), salt, int(iterasi)
+        )
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(actual, expected)
 
 def _verifikasi_login_supabase(
     email: str,
@@ -976,6 +1025,20 @@ def verifikasi_login_sistem(
         )
         if row is None or not _password_sama(password, row[1]):
             return False, None, None
+        if _password_tersimpan_plaintext(row[1]):
+            # Migrasi satu kali: akun legacy yang baru saja membuktikan
+            # passwordnya tidak lagi menyimpan plaintext di database.
+            try:
+                with sqlite3.connect(
+                    CURRENT_SESSION.get("db_name") or db_aktif, timeout=20.0
+                ) as conn_migrasi:
+                    conn_migrasi.execute(
+                        "UPDATE manajemen_user SET password = ? "
+                        "WHERE id_user = ? AND password = ?",
+                        (hash_password_lokal(password), row[0], row[1]),
+                    )
+            except sqlite3.Error as exc:
+                print(f"WARNING: Gagal memigrasi hash password lokal: {exc}")
         status_user = str(row[8] or "AKTIF").strip().upper()
         if status_user != "AKTIF":
             return False, None, None
