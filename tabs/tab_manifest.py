@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStyle,
+    QStyleOptionViewItem,
     QSplitter,
     QTreeWidget,
     QTreeWidgetItem,
@@ -126,12 +127,13 @@ def _normalisasi_manifest_check_state(value):
 class _ManifestTableRow:
     """Record ringan satu baris Manifest untuk model tabel."""
 
-    __slots__ = ("values", "checked", "status_tag")
+    __slots__ = ("values", "checked", "status_tag", "detail_count")
 
-    def __init__(self, values, checked=False, status_tag=""):
+    def __init__(self, values, checked=False, status_tag="", detail_count=1):
         self.values = tuple(values)
         self.checked = bool(checked)
         self.status_tag = str(status_tag or "")
+        self.detail_count = max(1, int(detail_count or 1))
 
 
 class ManifestTableModel(QAbstractTableModel):
@@ -335,6 +337,10 @@ class ManifestStatusDelegate(StatusColorDelegate):
 
     PADDING_LEFT = 4
     PADDING_RIGHT = 4
+    # Jarak teks dari tepi atas sel agar tidak terlalu mepet atas dan
+    # terasa agak ke tengah baris pertama. Naik/turunkan nilai ini saja
+    # bila ingin lebih rapat atau lebih longgar.
+    PADDING_TOP = 7
     ROW_CACHE_LIMIT = 8192
 
     def __init__(self, *args, **kwargs):
@@ -454,7 +460,45 @@ class ManifestStatusDelegate(StatusColorDelegate):
     def paint(self, painter, option, index):
         # Checkbox tetap memakai painter StatusColorDelegate, termasuk tampilan
         # indikator saat selected. Ini menjaga perilaku yang sudah teruji.
-        if not index.isValid() or index.column() == MANIFEST_KOL_CHECK:
+        if not index.isValid():
+            return super().paint(painter, option, index)
+        if index.column() == MANIFEST_KOL_CHECK:
+            # Pada baris multi-rincian yang tinggi, checkbox sejajar baris
+            # pertama (align top), bukan di tengah tinggi baris.
+            strip = option.rect
+            tinggi_strip = min(
+                strip.height(),
+                painter.fontMetrics().height() + 10,
+            )
+            if tinggi_strip < strip.height():
+                opsi_atas = QStyleOptionViewItem(option)
+                opsi_atas.rect = strip.adjusted(
+                    0,
+                    self.PADDING_TOP,
+                    0,
+                    self.PADDING_TOP + tinggi_strip - strip.height(),
+                )
+                # Latar baris penuh digambar dulu agar sisa strip tidak kosong.
+                model = index.model()
+                selected = bool(option.state & QStyle.StateFlag.State_Selected)
+                (
+                    base_brush, alternate_brush, highlight_brush,
+                    _text_color, _highlighted_text_color,
+                ) = self._palette_values(option.palette)
+                if selected:
+                    background_brush = highlight_brush
+                elif self._row_has_highlight(index.row(), model):
+                    background_brush = self._belong_background_brush
+                else:
+                    background_brush = (
+                        alternate_brush if index.row() & 1 else base_brush
+                    )
+                painter.save()
+                try:
+                    painter.fillRect(option.rect, background_brush)
+                finally:
+                    painter.restore()
+                return super().paint(painter, opsi_atas, index)
             return super().paint(painter, option, index)
 
         model = index.model()
@@ -503,9 +547,28 @@ class ManifestStatusDelegate(StatusColorDelegate):
                 painter.setFont(option.font)
                 painter.setPen(foreground)
                 text_rect = option.rect.adjusted(
-                    self.PADDING_LEFT, 0, -self.PADDING_RIGHT, 0
+                    self.PADDING_LEFT,
+                    self.PADDING_TOP,
+                    -self.PADDING_RIGHT,
+                    0,
                 )
-                painter.drawText(text_rect, int(alignment), text)
+                if "\n" not in text:
+                    painter.drawText(text_rect, int(alignment), text)
+                else:
+                    metrics = painter.fontMetrics()
+                    line_pitch = metrics.lineSpacing() + max(
+                        3, round(metrics.height() * 0.25)
+                    )
+                    bottom = text_rect.bottom()
+                    for line_number, line in enumerate(text.split("\n")):
+                        top = text_rect.top() + line_number * line_pitch
+                        if top > bottom:
+                            break
+                        line_rect = text_rect.adjusted(
+                            0, line_number * line_pitch, 0, 0
+                        )
+                        line_rect.setHeight(min(line_pitch, bottom - top + 1))
+                        painter.drawText(line_rect, int(alignment), line)
         finally:
             painter.restore()
 
@@ -653,12 +716,14 @@ class TabManifest(QWidget):
         self._unsaved_manifest_baseline = None
         self._manifest_unsaved_work_lost = False
 
+        # AlignTop seperti Buku Gudang: header sejajar baris rincian pertama
+        # pada Resi multi-baris yang baris tabelnya lebih tinggi.
         self._ALIGNMENT_RESI_MANIFEST = tuple(
-            (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
             if col in (self.KOL_KOLI, self.KOL_BERAT, self.KOL_CBM)
-            else (Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+            else (Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
             if col == self.KOL_TGL_MASUK
-            else (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            else (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
             for col in range(self.KOL_KET + 1)
         )
 
@@ -1028,14 +1093,14 @@ class TabManifest(QWidget):
             "ONGKIR (Rp)", "KETERANGAN",
         ])
         self.tabel_manifest.model().setAlignments((
-            Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter,
-            Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter,
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
             *(
                 self._alignment_cell_resi_manifest(column)
                 for column in range(self.KOL_RESI, self.KOL_CBM + 1)
             ),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
         ))
         self.tabel_manifest.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked,
@@ -1622,11 +1687,57 @@ class TabManifest(QWidget):
         keterangan = row[11] if belong and len(row) > 11 and row[11] else ""
         values[self.KOL_KET] = str(keterangan or "").strip().upper()
 
+        # Resi multi-baris tetap multi-baris seperti Buku Gudang: satu baris
+        # tabel per Resi, kolom nama barang/koli/berat/cbm berisi satu baris
+        # teks per rincian. Header hanya tampil sekali di baris pertama.
+        rincian = row[12] if len(row) > 12 and isinstance(row[12], list) else []
+        detail_count = 1
+        if rincian:
+            detail_count = len(rincian)
+            kolom_rincian = (
+                (self.KOL_NAMA_BARANG, "nama_barang"),
+                (self.KOL_KOLI, "koli"),
+                (self.KOL_BERAT, "berat"),
+                (self.KOL_CBM, "cbm"),
+            )
+            for column, key in kolom_rincian:
+                values[column] = "\n".join(
+                    " ".join(
+                        self._format_cell_resi_manifest(
+                            detail.get(key), column
+                        ).split()
+                    ) or "-"
+                    for detail in rincian
+                    if isinstance(detail, dict)
+                )
+
         return _ManifestTableRow(
             values,
             checked=belong,
             status_tag="BELONG" if belong else "",
+            detail_count=detail_count,
         )
+
+    def _sinkronkan_tinggi_baris_manifest(self):
+        """Tinggi baris mengikuti jumlah rincian, seperti Buku Gudang."""
+        tabel = getattr(self, "tabel_manifest", None)
+        if tabel is None:
+            return
+        model = tabel.model()
+        rows = getattr(model, "_rows", ()) if model is not None else ()
+        if not rows:
+            return
+        base_height = max(1, tabel.verticalHeader().defaultSectionSize())
+        metrics = tabel.fontMetrics()
+        line_pitch = metrics.lineSpacing() + max(
+            3, round(metrics.height() * 0.25)
+        )
+        for row_number, row in enumerate(rows):
+            count = max(1, int(getattr(row, "detail_count", 1) or 1))
+            height = base_height + (count - 1) * line_pitch
+            if tabel.rowHeight(row_number) != height:
+                # FrozenTableView.setRowHeight ikut memperbarui frozen view.
+                tabel.setRowHeight(row_number, height)
 
     def _jadwalkan_filter_resi_manifest(self, _text=None):
         """Debounce pencarian agar pemindaian baris tidak berjalan tiap ketikan."""
@@ -1689,6 +1800,7 @@ class TabManifest(QWidget):
                 for pos, row in enumerate(rows)
             ]
             tabel.model().setRows(prepared_rows)
+            self._sinkronkan_tinggi_baris_manifest()
         except Exception as exc:
             tabel.model().setRows([])
             QMessageBox.critical(
@@ -2327,6 +2439,47 @@ class TabManifest(QWidget):
             ket_val,
         )
 
+    @classmethod
+    def _items_cetak_manifest(cls, data):
+        """Satu item cetak per rincian; header/ongkir/ket hanya item pertama."""
+        items = []
+        for row in data or []:
+            row = tuple(row or ())
+            rincian = row[10] if len(row) > 10 and isinstance(row[10], list) else []
+            if not rincian:
+                items.append(cls._format_baris_cetak_manifest(row))
+                continue
+            for index, detail in enumerate(rincian):
+                if not isinstance(detail, dict):
+                    continue
+                if index == 0:
+                    items.append(cls._format_baris_cetak_manifest((
+                        row[0], row[1], row[2], row[3],
+                        detail.get("nama_barang", ""), detail.get("koli", ""),
+                        detail.get("berat", 0), detail.get("cbm", 0),
+                        row[8] if len(row) > 8 else 0,
+                        row[9] if len(row) > 9 else "",
+                    )))
+                else:
+                    items.append((
+                        "", "", "", "",
+                        detail.get("nama_barang", ""),
+                        format_angka_indonesia(
+                            detail.get("koli", ""),
+                            kosong_jika_nol=True, nilai_kosong="-",
+                        ),
+                        format_angka_indonesia(
+                            detail.get("berat", 0),
+                            kosong_jika_nol=True, nilai_kosong="-",
+                        ),
+                        format_angka_indonesia(
+                            detail.get("cbm", 0),
+                            kosong_jika_nol=True, nilai_kosong="-",
+                        ),
+                        "-", "-",
+                    ))
+        return items
+
     def _buat_payload_cetak_manifest(
         self,
         m_id,
@@ -2352,7 +2505,7 @@ class TabManifest(QWidget):
             "note_manifest": note_manifest,
             "nama_kapal": nama_kapal,
             "tanggal": self._format_tanggal_cetak(tanggal_manifest),
-            "items": [self._format_baris_cetak_manifest(row) for row in data],
+            "items": self._items_cetak_manifest(data),
         }
 
     def siapkan_dan_cetak_dari_id(
@@ -2515,6 +2668,7 @@ class TabManifest(QWidget):
                 z=z,
                 update_geometry=update_geometry,
             )
+            self._sinkronkan_tinggi_baris_manifest()
         finally:
             self._sedang_menerapkan_zoom = zoom_sebelumnya
 

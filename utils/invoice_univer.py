@@ -96,6 +96,11 @@ class _InvoiceUniverBridge(QObject):
         self.owner._on_workbook_order_changed()
 
     @Slot(str)
+    def cancelInvoiceRequested(self, sheet_id: str):
+        """Batalkan Invoice dari konteks menu tab sheet Univer."""
+        self.owner._on_cancel_invoice_requested(sheet_id)
+
+    @Slot(str)
     def sheetSnapshotChanged(self, payload: str):
         self.owner._on_web_sheet_snapshot_changed(payload)
 
@@ -830,6 +835,14 @@ class InvoiceSheetContainer(QWidget):
         if callable(callback):
             callback()
 
+    def _on_cancel_invoice_requested(self, sheet_id):
+        callback = getattr(self._owner, "_batalkan_invoice_dari_sheet", None)
+        if not callable(callback):
+            return
+        # Buka dialog setelah slot WebChannel selesai, sama seperti
+        # Page Setup, agar dialog modal tidak menahan callback JS.
+        QTimer.singleShot(0, lambda: callback(str(sheet_id or "")))
+
     def _on_snapshot_available(self, payload):
         try:
             data = json.loads(payload or "{}")
@@ -1329,7 +1342,15 @@ class InvoiceSheetContainer(QWidget):
             resi_index = next((i for i, col in enumerate(normalized_columns) if col["key"] == "resi"), -1)
             if source and resi_index >= 0:
                 number = str(source.get("no_resi") or "").strip().upper()
-                if values.get("resi", "").strip().upper() != number:
+                nilai_resi = values.get("resi", "").strip().upper()
+                # Baris lanjutan Resi multi-baris memang kosong kolom
+                # Resi-nya; source-nya jangan dibuang, kalau tidak
+                # penomoran dan border grup kehilangan identitas grup.
+                baris_lanjutan = (
+                    not nilai_resi
+                    and source.get("detail_urutan") is not None
+                )
+                if nilai_resi != number and not baris_lanjutan:
                     source = None
             normalized_rows.append({
                 "token": token,
@@ -1337,6 +1358,86 @@ class InvoiceSheetContainer(QWidget):
                 "hidden": hidden,
                 "source": source,
             })
+
+        # Nomor auto-generate tetap bisa diedit/dihapus manual di Univer:
+        # bila nilai NO baris yang sama (token sama) berubah dari model
+        # sebelumnya, itu edit manual user dan ditandai agar renumber
+        # tidak menimpanya. Perbandingan per token, bukan urutan baris:
+        # workbook tersimpan yang baru dimuat urutan tokennya bisa beda
+        # dari model (baris kosong dsb.) padahal barisnya sama. Pindah/
+        # sortir baris tidak memicu ini karena nomor ikut barisnya.
+        # Pada muat pertama (model kosong), nomor tersimpan yang berbeda
+        # dari urutan otomatis juga dianggap manual agar tidak berubah
+        # saat workbook dibuka lagi.
+        # Workbook tersimpan yang baru dimuat: token baris di metadata
+        # Univer bisa berbeda dari token model Python (snapshot native
+        # dipulihkan apa adanya), sehingga pencocokan token saja gagal
+        # dan penghapusan pertama tidak dikenali. Cadangannya: cocokkan
+        # lewat identitas source Resi, lalu lewat posisi baris bila
+        # jumlah barisnya sama.
+        lama_per_source = {}
+        for state in old_state.values():
+            src = state.get("source") or {}
+            kunci = (
+                str(src.get("no_resi") or "").strip().upper(),
+                str(src.get("kode_cabang") or "").strip().upper(),
+                src.get("detail_urutan"),
+            )
+            if kunci[0] and kunci not in lama_per_source:
+                lama_per_source[kunci] = state
+        lama_per_posisi = [
+            old_state[token] for token in old_tokens if token in old_state
+        ]
+        nomor = 0
+        source_sebelumnya = None
+        manual_baru = False
+        for posisi, row_data in enumerate(normalized_rows):
+            source = row_data.get("source") or {}
+            kunci_source = (
+                str(source.get("no_resi") or "").strip().upper(),
+                str(source.get("kode_cabang") or "").strip().upper(),
+            )
+            baris_lanjutan = bool(
+                kunci_source[0]
+                and kunci_source == source_sebelumnya
+                and source.get("detail_urutan") is not None
+            )
+            source_sebelumnya = kunci_source if kunci_source[0] else None
+            if baris_lanjutan:
+                nomor_otomatis = ""
+            else:
+                nomor += 1
+                nomor_otomatis = str(nomor)
+            nilai_no = str(row_data["values"].get("no") or "").strip()
+            if nilai_no.isdigit():
+                # Urutan otomatis berikutnya melanjutkan angka yang tampil.
+                nomor = max(nomor, int(nilai_no)) if not baris_lanjutan else nomor
+            state_lama = old_state.get(row_data["token"])
+            if state_lama is None and kunci_source[0]:
+                state_lama = lama_per_source.get(
+                    (*kunci_source, source.get("detail_urutan"))
+                )
+            if (
+                state_lama is None
+                and len(lama_per_posisi) == len(normalized_rows)
+                and posisi < len(lama_per_posisi)
+            ):
+                state_lama = lama_per_posisi[posisi]
+            state_lama = state_lama or {}
+            nilai_lama = str(
+                (state_lama.get("cells") or {}).get("no") or ""
+            ).strip()
+            hidden = row_data["hidden"]
+            if state_lama and nilai_no != nilai_lama:
+                if not hidden.get("__no_manual__"):
+                    manual_baru = True
+                hidden["__no_manual__"] = True
+            elif not old_tokens and nilai_no != nomor_otomatis:
+                if not hidden.get("__no_manual__"):
+                    manual_baru = True
+                hidden["__no_manual__"] = True
+            elif (state_lama.get("hidden") or {}).get("__no_manual__"):
+                hidden["__no_manual__"] = True
 
         if not normalized_rows:
             inserted_blank_row = True
@@ -1372,6 +1473,7 @@ class InvoiceSheetContainer(QWidget):
         owner.active_columns = deepcopy(normalized_columns)
         owner.headers_aktif = [col["title"] for col in normalized_columns]
 
+        nomor_berubah = False
         self._applying_web_snapshot = True
         self._suppress_model_refresh = True
         previous_signals = self._model.blockSignals(True)
@@ -1389,7 +1491,24 @@ class InvoiceSheetContainer(QWidget):
                 self._model.set_row_template_values(row_index, row_data["hidden"])
                 self._model.set_row_source_metadata(row_index, row_data["source"])
                 self._model.set_row_token(row_index, row_data["token"])
+            nomor_sebelum = [
+                row_data["values"].get("no", "")
+                for row_data in normalized_rows
+            ]
             self._model.renumber_rows()
+            no_index = next(
+                (i for i, col in enumerate(normalized_columns)
+                 if col["key"] == "no"),
+                -1,
+            )
+            nomor_berubah = False
+            if no_index >= 0:
+                for row_index, nilai_lama in enumerate(nomor_sebelum):
+                    item_no = self._model.item(row_index, no_index)
+                    nilai_baru = item_no.text() if item_no is not None else ""
+                    if nilai_baru != str(nilai_lama or ""):
+                        nomor_berubah = True
+                        break
             self._row_tokens = incoming_tokens[:len(normalized_rows)]
             self._last_snapshot = workbook if isinstance(workbook, dict) else self._last_snapshot
             self._structure_dirty = inserted_blank_row
@@ -1421,7 +1540,14 @@ class InvoiceSheetContainer(QWidget):
         is_new_sheet_activation = bool(active_sheet_changed and active_sheet_meta.get("is_new_sheet"))
         if should_mark_dirty and not is_new_sheet_activation:
             self._model.sheetEdited.emit()
-        if inserted_blank_row:
+        if inserted_blank_row or nomor_berubah or manual_baru:
+            # Samakan tampilan Univer dengan nomor hasil renumber model,
+            # misalnya nomor baris lanjutan yang harus kosong. manual_baru
+            # juga wajib disinkronkan balik: penanda __no_manual__ baru
+            # ada di model Python, sedangkan metadata baris di JS masih
+            # lama. Tanpa sinkronisasi ini, pindah sheet lalu kembali
+            # atau simpan workbook membawa hidden lama, penanda manual
+            # hilang, dan nomor yang dihapus muncul lagi.
             self.refresh_univer()
 
     def _reject_schema_change(self, message):

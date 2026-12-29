@@ -3,51 +3,52 @@
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets'
 import { CommandType, ICommandService, Inject, Injector, Plugin, UniverInstanceType } from '@univerjs/core'
 import { ContextMenuGroup, ContextMenuPosition, IMenuManagerService, MenuItemType } from '@univerjs/ui'
+import { Observable } from 'rxjs'
 import { calculateInvoicePagePlan } from './invoice_layout.js'
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core'
-import UniverPresetSheetsCoreEnUS from '@univerjs/preset-sheets-core/locales/en-US'
+import UniverPresetSheetsCoreIdID from '@univerjs/preset-sheets-core/locales/id-ID'
 import '@univerjs/preset-sheets-core/lib/index.css'
 
 // Optional open-source Univer Sheets presets. These extend the native ribbon,
 // menus and context menus; Kargo does not recreate their UI.
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter'
-import UniverPresetSheetsFilterEnUS from '@univerjs/preset-sheets-filter/locales/en-US'
+import UniverPresetSheetsFilterIdID from '@univerjs/preset-sheets-filter/locales/id-ID'
 import '@univerjs/preset-sheets-filter/lib/index.css'
 
 import { UniverSheetsSortPreset } from '@univerjs/preset-sheets-sort'
-import UniverPresetSheetsSortEnUS from '@univerjs/preset-sheets-sort/locales/en-US'
+import UniverPresetSheetsSortIdID from '@univerjs/preset-sheets-sort/locales/id-ID'
 import '@univerjs/preset-sheets-sort/lib/index.css'
 
 import { UniverSheetsDataValidationPreset } from '@univerjs/preset-sheets-data-validation'
-import UniverPresetSheetsDataValidationEnUS from '@univerjs/preset-sheets-data-validation/locales/en-US'
+import UniverPresetSheetsDataValidationIdID from '@univerjs/preset-sheets-data-validation/locales/id-ID'
 import '@univerjs/preset-sheets-data-validation/lib/index.css'
 
 import { UniverSheetsConditionalFormattingPreset } from '@univerjs/preset-sheets-conditional-formatting'
-import UniverPresetSheetsConditionalFormattingEnUS from '@univerjs/preset-sheets-conditional-formatting/locales/en-US'
+import UniverPresetSheetsConditionalFormattingIdID from '@univerjs/preset-sheets-conditional-formatting/locales/id-ID'
 import '@univerjs/preset-sheets-conditional-formatting/lib/index.css'
 
 import { UniverSheetsFindReplacePreset } from '@univerjs/preset-sheets-find-replace'
-import UniverPresetSheetsFindReplaceEnUS from '@univerjs/preset-sheets-find-replace/locales/en-US'
+import UniverPresetSheetsFindReplaceIdID from '@univerjs/preset-sheets-find-replace/locales/id-ID'
 import '@univerjs/preset-sheets-find-replace/lib/index.css'
 
 import { UniverSheetsHyperLinkPreset } from '@univerjs/preset-sheets-hyper-link'
-import UniverPresetSheetsHyperLinkEnUS from '@univerjs/preset-sheets-hyper-link/locales/en-US'
+import UniverPresetSheetsHyperLinkIdID from '@univerjs/preset-sheets-hyper-link/locales/id-ID'
 import '@univerjs/preset-sheets-hyper-link/lib/index.css'
 
 import { UniverSheetsTablePreset } from '@univerjs/preset-sheets-table'
-import UniverPresetSheetsTableEnUS from '@univerjs/preset-sheets-table/locales/en-US'
+import UniverPresetSheetsTableIdID from '@univerjs/preset-sheets-table/locales/id-ID'
 import '@univerjs/preset-sheets-table/lib/index.css'
 
 import { UniverSheetsDrawingPreset } from '@univerjs/preset-sheets-drawing'
-import UniverPresetSheetsDrawingEnUS from '@univerjs/preset-sheets-drawing/locales/en-US'
+import UniverPresetSheetsDrawingIdID from '@univerjs/preset-sheets-drawing/locales/id-ID'
 import '@univerjs/preset-sheets-drawing/lib/index.css'
 
 import { UniverSheetsNotePreset } from '@univerjs/preset-sheets-note'
-import UniverPresetSheetsNoteEnUS from '@univerjs/preset-sheets-note/locales/en-US'
+import UniverPresetSheetsNoteIdID from '@univerjs/preset-sheets-note/locales/id-ID'
 import '@univerjs/preset-sheets-note/lib/index.css'
 
 import { UniverSheetsThreadCommentPreset } from '@univerjs/preset-sheets-thread-comment'
-import UniverPresetSheetsThreadCommentEnUS from '@univerjs/preset-sheets-thread-comment/locales/en-US'
+import UniverPresetSheetsThreadCommentIdID from '@univerjs/preset-sheets-thread-comment/locales/id-ID'
 import '@univerjs/preset-sheets-thread-comment/lib/index.css'
 
 let univer = null
@@ -169,12 +170,91 @@ function sheetMetaFor(sheet = worksheet) {
   return cloneJson(sheetMetaById[id] || {})
 }
 
+// Sheet invoice BATAL ditandai teks tab abu-abu miring agar arsip yang
+// sudah tidak aktif langsung terlihat beda, tanpa mengubah latar tab.
+// Univer tidak punya API warna teks tab, jadi tab-nya ditandai lewat DOM:
+// item tab sheet membawa data-id = sheetId.
+const BATAL_TAB_TEXT_COLOR = '#9AA0A6'
+// Warna latar tab otomatis versi sebelumnya; dibersihkan agar tidak
+// tertinggal sebagai pill abu-abu di snapshot lama.
+const LEGACY_BATAL_TAB_COLORS = ['#D3D6DB', '#E8EAED']
+const batalSheetIds = new Set()
+let batalTabStyleObserver = null
+let batalTabStyleFrame = 0
+
+function refreshBatalTabStyles() {
+  if (typeof document === 'undefined') return
+  if (!document.getElementById('kargo-batal-tab-style')) {
+    const style = document.createElement('style')
+    style.id = 'kargo-batal-tab-style'
+    style.textContent = `
+      [data-u-comp="slide-tab-item"].kargo-batal-tab {
+        color: ${BATAL_TAB_TEXT_COLOR} !important;
+        font-style: italic;
+      }
+    `
+    document.head.appendChild(style)
+  }
+  document
+    .querySelectorAll('[data-u-comp="slide-tab-item"][data-id]')
+    .forEach((tab) => {
+      tab.classList.toggle('kargo-batal-tab', batalSheetIds.has(tab.dataset.id))
+    })
+}
+
+function scheduleBatalTabStyles() {
+  if (batalTabStyleFrame) return
+  batalTabStyleFrame = window.requestAnimationFrame(() => {
+    batalTabStyleFrame = 0
+    refreshBatalTabStyles()
+  })
+}
+
+function ensureBatalTabStyleObserver() {
+  if (batalTabStyleObserver || typeof MutationObserver === 'undefined') return
+  // React Univer dapat menggambar ulang tab saat pindah sheet/geser urutan
+  // dan menghapus class penanda; observer memasangnya kembali.
+  batalTabStyleObserver = new MutationObserver(() => scheduleBatalTabStyles())
+  batalTabStyleObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['class', 'aria-selected', 'data-id'],
+  })
+}
+
+function applyBatalTabColor(sheet, meta) {
+  if (!sheet) return
+  const id = String(sheet.getSheetId?.() || '')
+  if (!id) return
+  if (String(meta?.status || '').toUpperCase() === 'BATAL') batalSheetIds.add(id)
+  else batalSheetIds.delete(id)
+  try {
+    if (LEGACY_BATAL_TAB_COLORS.includes(sheet.getTabColor?.())) {
+      // Programmatic: pembersihan warna otomatis bukan edit pengguna,
+      // jangan memicu snapshot/dirty.
+      const previousProgrammaticState = programmaticChange
+      programmaticChange = true
+      try {
+        sheet.setTabColor?.('')
+      } finally {
+        programmaticChange = previousProgrammaticState
+      }
+    }
+  } catch (error) {
+    console.warn('[Kargo] Unable to clear legacy BATAL tab color', error)
+  }
+  ensureBatalTabStyleObserver()
+  scheduleBatalTabStyles()
+}
+
 function setSheetMetaFor(sheet, meta) {
   if (!sheet) return false
   const id = String(sheet.getSheetId?.() || '')
   if (!id) return false
   const value = cloneJson(meta)
   sheetMetaById[id] = value
+  applyBatalTabColor(sheet, value)
   try {
     const current = sheet.getRowCustomMetadata?.(0) || {}
     sheet.setRowCustomMetadata(0, { ...current, kargoHeader: true, kargoInvoiceMeta: value })
@@ -937,7 +1017,10 @@ function registerEvents() {
       // Moving a tab changes workbook order only; it does not mutate the
       // invoice contents, so keep this one operation available on LUNAS/BATAL.
       const isSheetReorder = id === 'sheet.command.set-worksheet-order'
-      if (isSheetCommand && !isSheetActivation && !isInsertSheet && !isSheetReorder) event.cancel = true
+      // Warna tab juga kosmetik pengorganisasian workbook; sheet BATAL
+      // diberi warna abu-abu otomatis lewat perintah ini.
+      const isTabColor = id === 'sheet.command.set-tab-color'
+      if (isSheetCommand && !isSheetActivation && !isInsertSheet && !isSheetReorder && !isTabColor) event.cancel = true
     }))
   }
 }
@@ -1063,22 +1146,11 @@ function buildBridgePayload() {
   }
   lastColumnKeys = columns.map((item) => item.key)
 
-  // The NO column is an automatic display sequence, not a transaction value.
-  // Re-number it in the visible Univer sheet after insert/delete/sort so the
-  // spreadsheet and hidden Python model cannot disagree about row numbers.
+  // The NO column auto-generates in the Python model, but the user may
+  // edit or delete a number manually, and continuation rows of a
+  // multi-row Resi stay blank. Never renumber here: snapshot values go
+  // to Python as-is, and Python pushes corrections back via refresh.
   const noColumnIndex = columns.findIndex((column) => column.key === 'no')
-  if (noColumnIndex >= 0 && lastActiveRow >= 1) {
-    let numberingChanged = false
-    for (let row = 1; row <= lastActiveRow; row += 1) {
-      const desiredNumber = String(row)
-      const currentValue = sheetSnapshot.cellData?.[row]?.[noColumnIndex]?.v
-      if (String(currentValue ?? '') !== desiredNumber) {
-        worksheet.getRange(`${columnName(noColumnIndex)}${row + 1}`).setValue(desiredNumber)
-        numberingChanged = true
-      }
-    }
-    if (numberingChanged) sheetSnapshot = worksheet.getSheet().getSnapshot()
-  }
 
   const rows = []
   const rowTokens = []
@@ -1265,16 +1337,44 @@ function registerRowMetadata(sheet, rows) {
   sheet.setRowCustomMetadata(0, { ...headerMeta, kargoHeader: true })
 }
 
+function multiRowResiGroups(sheet, dataRowCount) {
+  // Grup baris rincian satu Resi: baris data berurutan dengan source Resi
+  // sama dan detail_urutan terisi. Mengembalikan rentang baris sheet
+  // (1-based, header di baris 1) untuk grup berisi lebih dari satu baris.
+  const groups = []
+  let current = null
+  for (let dataRow = 0; dataRow < dataRowCount; dataRow += 1) {
+    const meta = sheet.getRowCustomMetadata?.(dataRow + 1) || {}
+    const source = meta.kargoSourceResi
+    const key = source && typeof source === 'object'
+      && String(source.no_resi || '').trim()
+      && source.detail_urutan !== undefined && source.detail_urutan !== null
+      ? `${String(source.no_resi).trim().toUpperCase()}|${String(source.kode_cabang || '').trim().toUpperCase()}`
+      : ''
+    if (key && current && current.key === key) {
+      current.end = dataRow + 2
+    } else {
+      if (current && current.end > current.start) groups.push(current)
+      current = key ? { key, start: dataRow + 2, end: dataRow + 2 } : null
+    }
+  }
+  if (current && current.end > current.start) groups.push(current)
+  return groups
+}
+
 function applyInvoiceTableBorders(sheet, columns, dataRowCount = 0, force = false) {
   if (!sheet || !Array.isArray(columns) || !columns.length) return false
-  const borderType = univerAPI?.Enum?.BorderType?.ALL
+  const borderTypes = univerAPI?.Enum?.BorderType || {}
+  const borderType = borderTypes.ALL
   const borderStyle = univerAPI?.Enum?.BorderStyleTypes?.THIN
   const noBorderStyle = univerAPI?.Enum?.BorderStyleTypes?.NONE
   if (borderType === undefined || borderStyle === undefined || noBorderStyle === undefined) return false
 
   const sheetId = String(sheet.getSheetId?.() || '')
   const lastRow = Math.max(1, Math.trunc(Number(dataRowCount) || 0) + 1)
-  const signature = `${columns.length}|${lastRow}`
+  const groups = multiRowResiGroups(sheet, Math.max(0, lastRow - 1))
+  const groupSignature = groups.map((group) => `${group.start}-${group.end}`).join(',')
+  const signature = `${columns.length}|${lastRow}|${groupSignature}`
   const previous = invoiceTableBorderSignatures.get(sheetId)
   if (!force && previous?.signature === signature) return false
 
@@ -1294,6 +1394,38 @@ function applyInvoiceTableBorders(sheet, columns, dataRowCount = 0, force = fals
     }
     const address = `A1:${columnName(columns.length - 1)}${lastRow}`
     sheet.getRange(address).setBorder(borderType, borderStyle, '#000000')
+    // Resi multi-baris: border hanya di luar grup, garis dalam antarbaris
+    // dan antarkolom di dalam grup dihapus.
+    for (const group of groups) {
+      const groupAddress = `A${group.start}:${columnName(columns.length - 1)}${group.end}`
+      if (borderTypes.INSIDE !== undefined) {
+        sheet.getRange(groupAddress).setBorder(borderTypes.INSIDE, noBorderStyle)
+      } else {
+        for (let row = group.start; row < group.end; row += 1) {
+          if (borderTypes.BOTTOM !== undefined) {
+            sheet.getRange(`A${row}:${columnName(columns.length - 1)}${row}`)
+              .setBorder(borderTypes.BOTTOM, noBorderStyle)
+          }
+          if (borderTypes.TOP !== undefined) {
+            sheet.getRange(`A${row + 1}:${columnName(columns.length - 1)}${row + 1}`)
+              .setBorder(borderTypes.TOP, noBorderStyle)
+          }
+        }
+        for (let column = 1; column < columns.length; column += 1) {
+          if (borderTypes.LEFT !== undefined) {
+            sheet.getRange(`${columnName(column)}${group.start}:${columnName(column)}${group.end}`)
+              .setBorder(borderTypes.LEFT, noBorderStyle)
+          }
+          if (borderTypes.RIGHT !== undefined) {
+            sheet.getRange(`${columnName(column - 1)}${group.start}:${columnName(column - 1)}${group.end}`)
+              .setBorder(borderTypes.RIGHT, noBorderStyle)
+          }
+        }
+      }
+      if (borderTypes.OUTSIDE !== undefined) {
+        sheet.getRange(groupAddress).setBorder(borderTypes.OUTSIDE, borderStyle, '#000000')
+      }
+    }
     invoiceTableBorderSignatures.set(sheetId, {
       signature,
       columnCount: columns.length,
@@ -1712,6 +1844,11 @@ function restoreWorkbook(snapshot, sheetsMetadata = []) {
         })
       })
     }
+    // Sheet BATAL dari snapshot lama yang belum punya warna tab tetap
+    // tampil abu-abu, termasuk yang metadata-nya hanya ada di custom.
+    for (const restoredSheet of restoredSheets) {
+      applyBatalTabColor(restoredSheet, sheetMetaFor(restoredSheet))
+    }
     // Migrate legacy saved Invoice sheets to the native Univer Accounting
     // number format, but only for the dedicated ONGKIR and TARIF columns.
     for (const restoredSheet of restoredSheets) {
@@ -2113,7 +2250,10 @@ function getKargoNativeRibbonTabList() {
   return candidates.find((list) => {
     const labels = [...list.querySelectorAll('button[role="tab"]')]
       .map((tab) => (tab.textContent || '').normalize('NFKC').trim().toLowerCase())
-    return labels.includes('view') && labels.includes('start') && labels.includes('insert')
+    // Label ribbon mengikuti locale id-ID (Mulai/Sisipkan/Tampilan);
+    // label en-US tetap diterima agar deteksi tidak rapuh bila locale berubah.
+    const has = (...names) => names.some((name) => labels.includes(name))
+    return has('tampilan', 'view') && has('mulai', 'start') && has('sisipkan', 'insert')
   }) || null
 }
 
@@ -2188,15 +2328,15 @@ function ensureKargoPageSetupRibbonButton() {
   if (!nativeTabs.length) return false
 
   const referenceTab = nativeTabs.find((tab) =>
-    (tab.textContent || '').normalize('NFKC').trim().toLowerCase() === 'view'
+    ['tampilan', 'view'].includes((tab.textContent || '').normalize('NFKC').trim().toLowerCase())
   )
   if (!referenceTab) return false
 
   const button = document.createElement('button')
   button.type = 'button'
   button.dataset.kargoPageSetup = 'true'
-  button.textContent = 'Page Setup'
-  button.setAttribute('aria-label', 'Page Setup Invoice')
+  button.textContent = 'Pengaturan Halaman'
+  button.setAttribute('aria-label', 'Pengaturan Halaman Invoice')
   button.setAttribute('aria-haspopup', 'dialog')
   button.tabIndex = 0
 
@@ -2444,6 +2584,45 @@ window.kargoDebugPageBreaks = () => ({
 
 const KARGO_MOVE_SHEET_TO_FRONT = 'kargo.sheet.operation.move-to-front'
 const KARGO_COPY_SHEET_TO_FRONT = 'kargo.sheet.operation.copy-to-front'
+const KARGO_CANCEL_INVOICE = 'kargo.sheet.operation.cancel-invoice'
+const UNIVER_REMOVE_SHEET_CONFIRM = 'sheet.command.remove-sheet-confirm'
+
+// Klik kanan tab sheet mengaktifkan sheet itu lebih dulu (perilaku bawaan
+// Univer), jadi metadata sheet aktif adalah sheet yang menunya dibuka.
+function activeSheetInvoiceMeta() {
+  return sheetMetaFor(worksheet) || {}
+}
+
+function activeSheetIsSavedInvoice() {
+  return Boolean(String(activeSheetInvoiceMeta().no_invoice || '').trim())
+}
+
+// Menu konteks tab sheet tidak tahu status bisnis sheet; disabled$ ini
+// dievaluasi ulang setiap menu dibuka dan setiap perintah sheet berjalan,
+// sehingga Delete membeku untuk sheet Invoice tersimpan tetapi tetap aktif
+// untuk sheet draft yang belum tersimpan.
+function sheetMenuDisabled$(accessor, evaluate) {
+  const commandService = accessor.get(ICommandService)
+  return new Observable((subscriber) => {
+    const update = () => {
+      try {
+        subscriber.next(Boolean(evaluate()))
+      } catch (error) {
+        subscriber.next(false)
+      }
+    }
+    const disposable = commandService.onCommandExecuted((command) => {
+      const id = String(command?.id || '')
+      if (
+        id.includes('sheet.command')
+        || id.includes('sheet.operation')
+        || id === KARGO_CANCEL_INVOICE
+      ) update()
+    })
+    update()
+    return () => disposable.dispose()
+  })
+}
 
 class KargoInvoiceSheetMenuPlugin extends Plugin {
   constructor(injector) {
@@ -2465,10 +2644,39 @@ class KargoInvoiceSheetMenuPlugin extends Plugin {
       type: CommandType.OPERATION,
       handler: (_accessor, params) => copyInvoiceSheetToFront(params?.subUnitId),
     }))
+    this.disposeWithMe(commandService.registerCommand({
+      id: KARGO_CANCEL_INVOICE,
+      type: CommandType.OPERATION,
+      handler: (_accessor, params) => {
+        // Pembatalan adalah aksi bisnis Python (dialog alasan wajib +
+        // transaksi database); JS hanya meneruskan sheet yang diklik kanan.
+        safeCall(
+          'cancelInvoiceRequested',
+          String(params?.subUnitId || worksheet?.getSheetId?.() || ''),
+        )
+        return true
+      },
+    }))
 
     menuManager.mergeMenu({
       [ContextMenuPosition.FOOTER_TABS]: {
         [ContextMenuGroup.OTHERS]: {
+          // Sheet Invoice yang sudah tersimpan tidak boleh dihapus dari
+          // Workbook; bekukan menu Delete-nya. Sheet draft yang belum
+          // tersimpan tetap dapat dihapus. Proteksi BeforeSheetDelete
+          // tetap menjadi pengaman terakhir di belakang menu ini.
+          [UNIVER_REMOVE_SHEET_CONFIRM]: {
+            order: 0,
+            menuItemFactory: (accessor) => ({
+              id: UNIVER_REMOVE_SHEET_CONFIRM,
+              type: MenuItemType.BUTTON,
+              title: 'sheets-ui.sheetConfig.delete',
+              disabled$: sheetMenuDisabled$(accessor, () => (
+                activeSheetIsSavedInvoice()
+                || (workbook?.getSheets?.() || []).length <= 1
+              )),
+            }),
+          },
           // The native copy command clones all values and Kargo billing metadata.
           // Hide it here so users use the safe blank-DRAFT copy action instead.
           'sheet.command.copy-sheet': { hidden: true },
@@ -2477,7 +2685,7 @@ class KargoInvoiceSheetMenuPlugin extends Plugin {
             menuItemFactory: () => ({
               id: KARGO_MOVE_SHEET_TO_FRONT,
               type: MenuItemType.BUTTON,
-              title: 'Move to First',
+              title: 'Pindah ke Paling Awal',
             }),
           },
           [KARGO_COPY_SHEET_TO_FRONT]: {
@@ -2485,7 +2693,25 @@ class KargoInvoiceSheetMenuPlugin extends Plugin {
             menuItemFactory: () => ({
               id: KARGO_COPY_SHEET_TO_FRONT,
               type: MenuItemType.BUTTON,
-              title: 'Copy to First (Blank Draft)',
+              title: 'Salin ke Paling Awal (Draft Kosong)',
+            }),
+          },
+          [KARGO_CANCEL_INVOICE]: {
+            order: 13,
+            menuItemFactory: (accessor) => ({
+              id: KARGO_CANCEL_INVOICE,
+              type: MenuItemType.BUTTON,
+              title: 'Batalkan Invoice…',
+              // Draft belum bernomor dan sheet terminal tidak dapat
+              // dibatalkan; alasan lain (pembayaran, workbook dirty)
+              // dijelaskan Python saat item diklik.
+              disabled$: sheetMenuDisabled$(accessor, () => {
+                const meta = activeSheetInvoiceMeta()
+                const status = String(meta.status || '').trim().toUpperCase()
+                return !String(meta.no_invoice || '').trim()
+                  || status === 'LUNAS'
+                  || status === 'BATAL'
+              }),
             }),
           },
         },
@@ -2504,20 +2730,20 @@ function initializeUniver() {
   try {
     initializePageBreakOverlay()
     const result = createUniver({
-      locale: LocaleType.EN_US,
+      locale: LocaleType.ID_ID,
       locales: {
-        [LocaleType.EN_US]: mergeLocales(
-          UniverPresetSheetsCoreEnUS,
-          UniverPresetSheetsFilterEnUS,
-          UniverPresetSheetsSortEnUS,
-          UniverPresetSheetsDataValidationEnUS,
-          UniverPresetSheetsConditionalFormattingEnUS,
-          UniverPresetSheetsFindReplaceEnUS,
-          UniverPresetSheetsHyperLinkEnUS,
-          UniverPresetSheetsTableEnUS,
-          UniverPresetSheetsDrawingEnUS,
-          UniverPresetSheetsNoteEnUS,
-          UniverPresetSheetsThreadCommentEnUS,
+        [LocaleType.ID_ID]: mergeLocales(
+          UniverPresetSheetsCoreIdID,
+          UniverPresetSheetsFilterIdID,
+          UniverPresetSheetsSortIdID,
+          UniverPresetSheetsDataValidationIdID,
+          UniverPresetSheetsConditionalFormattingIdID,
+          UniverPresetSheetsFindReplaceIdID,
+          UniverPresetSheetsHyperLinkIdID,
+          UniverPresetSheetsTableIdID,
+          UniverPresetSheetsDrawingIdID,
+          UniverPresetSheetsNoteIdID,
+          UniverPresetSheetsThreadCommentIdID,
         ),
       },
       plugins: [KargoInvoiceSheetMenuPlugin],

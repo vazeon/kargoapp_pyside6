@@ -4318,6 +4318,56 @@ def ambil_daftar_tahun_manifest(kode_cabang):
            ORDER BY tahun DESC"""
     )
 
+def ambil_rincian_resi_batch(no_resi_list):
+    """Rincian barang per Resi dari data_resi_detail, urut urutan/id_detail.
+
+    Mengembalikan dict no_resi -> list dict {urutan, id_detail, nama_barang,
+    koli, berat, cbm}. Resi tanpa baris detail tidak ada di dict; pemanggil
+    memakai ringkasan view sebagai fallback satu baris.
+    """
+    daftar = list(dict.fromkeys(
+        str(nomor or "").strip().upper()
+        for nomor in (no_resi_list or [])
+        if str(nomor or "").strip()
+    ))
+    hasil = {}
+    for awal in range(0, len(daftar), 500):
+        chunk = daftar[awal:awal + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = _fetchall(
+            f"""
+            SELECT no_resi, urutan, id_detail, COALESCE(nama_barang, ''),
+                   COALESCE(koli, ''), COALESCE(berat, 0), COALESCE(cbm, 0)
+            FROM data_resi_detail
+            WHERE UPPER(no_resi) IN ({placeholders})
+              AND deleted_at IS NULL
+            ORDER BY UPPER(no_resi) ASC, urutan ASC, id_detail ASC
+            """,
+            chunk,
+        ) or []
+        for row in rows:
+            nomor = str(row[0] or "").strip().upper()
+            hasil.setdefault(nomor, []).append({
+                "urutan": int(row[1] or 0),
+                "id_detail": int(row[2] or 0),
+                "nama_barang": str(row[3] or ""),
+                "koli": str(row[4] if row[4] is not None else ""),
+                "berat": float(row[5] or 0),
+                "cbm": float(row[6] or 0),
+            })
+    return hasil
+
+def _tambah_rincian_ke_rows(rows, indeks_no_resi=0):
+    """Tambahkan list rincian sebagai elemen terakhir tiap tuple row."""
+    rows = [tuple(row) for row in (rows or [])]
+    if not rows:
+        return rows
+    rincian = ambil_rincian_resi_batch([row[indeks_no_resi] for row in rows])
+    return [
+        row + (rincian.get(str(row[indeks_no_resi] or "").strip().upper(), []),)
+        for row in rows
+    ]
+
 def ambil_resi_untuk_manifest(kode_cabang, wilayah, is_edit_mode, edit_manifest_id):
     """Ambil Resi lokal SBY dan Resi JKT yang sudah diteruskan melalui Manifest Jakarta."""
     cabang = _kode_cabang_aktif(kode_cabang)
@@ -4349,7 +4399,7 @@ def ambil_resi_untuk_manifest(kode_cabang, wilayah, is_edit_mode, edit_manifest_
 
     hasil = list(_fetchall(query, params) or [])
     if cabang != 'SBY':
-        return hasil
+        return _tambah_rincian_ke_rows(hasil)
 
     # Forwarding Jakarta menjadi sumber Resi tambahan di daftar SBY. Resi yang
     # sudah masuk Manifest SBY lain tidak ditampilkan; saat edit, Resi yang
@@ -4372,7 +4422,7 @@ def ambil_resi_untuk_manifest(kode_cabang, wilayah, is_edit_mode, edit_manifest_
         (f"%{wilayah}%", manifest_id if is_edit_mode else "", manifest_id),
     ) or []
     hasil.extend(forwarded)
-    return hasil
+    return _tambah_rincian_ke_rows(hasil)
 
 def ambil_histori_manifest(kode_cabang, tahun_terpilih):
     """Riwayat Manifest cabang, termasuk jumlah Resi forwarding Jakarta untuk Manifest SBY."""
@@ -4561,7 +4611,7 @@ def ambil_data_manifest_untuk_ekspor(kode_cabang, tahun, provinsi):
             (tahun, provinsi, provinsi, provinsi),
         ) or []
         hasil.extend(forwarded)
-    return hasil
+    return _tambah_rincian_ke_rows(hasil, indeks_no_resi=7)
 
 def ambil_resi_untuk_manifest_jakarta(kode_cabang, is_edit_mode=False, edit_manifest_id=None):
     """Ambil semua Resi JKT lintas wilayah untuk Manifest forwarding Jakarta."""
@@ -4571,7 +4621,7 @@ def ambil_resi_untuk_manifest_jakarta(kode_cabang, is_edit_mode=False, edit_mani
     manifest_id = str(edit_manifest_id or "").strip().upper()
     if is_edit_mode and not manifest_id:
         return []
-    return _fetchall(
+    return _tambah_rincian_ke_rows(_fetchall(
         """
         SELECT
             r.no_resi, r.tanggal_masuk, COALESCE(r.pengirim, ''),
@@ -4593,7 +4643,7 @@ def ambil_resi_untuk_manifest_jakarta(kode_cabang, is_edit_mode=False, edit_mani
         ORDER BY r.tanggal_masuk ASC, r.no_resi ASC
         """,
         (manifest_id, manifest_id),
-    )
+    ))
 
 
 def ambil_histori_manifest_jakarta(kode_cabang):
@@ -5143,7 +5193,7 @@ def ambil_resi_detail_untuk_cetak(kode_cabang, resi_list, manifest_id=None):
         return []
     placeholders = ",".join("?" for _ in daftar_resi)
     params = [str(kode_cabang or '').strip().upper(), *daftar_resi]
-    return _fetchall(
+    return _tambah_rincian_ke_rows(_fetchall(
         f"""SELECT r.no_resi, r.pengirim, r.penerima, r.kota_tujuan,
                    r.nama_barang, r.koli, r.berat, r.cbm,
                    r.total_ongkir,
@@ -5161,7 +5211,7 @@ def ambil_resi_detail_untuk_cetak(kode_cabang, resi_list, manifest_id=None):
                   )""",
         (str(kode_cabang or '').strip().upper(), str(manifest_id or '').strip().upper(), *daftar_resi,
          str(kode_cabang or '').strip().upper(), str(manifest_id or '').strip().upper()),
-    )
+    ))
 
 
 def ambil_resi_list_by_manifest(manifest_id, kode_cabang):
@@ -5496,12 +5546,123 @@ def _selesaikan_resi_invoice_cursor(cursor, no_invoice):
                 return False, f"Status Resi {nomor_aktif} gagal diperbarui."
     return True, ""
 
-def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
+def _sinkronkan_status_sheet_snapshot_cursor(
+    cursor, workbook_id, sheet_id, no_invoice, status, extra_meta=None
+):
+    """Samakan metadata sheet pada snapshot Workbook dengan status database.
+
+    Tanpa sinkronisasi ini sheet yang statusnya diubah di luar jalur Simpan
+    Workbook (mis. dibatalkan) dapat tampil seolah masih aktif saat Workbook
+    dibuka kembali, karena UI membaca status dari metadata snapshot.
+    """
+    if not workbook_id:
+        return
+    wb_row = cursor.execute(
+        "SELECT snapshot_json FROM invoice_workbook WHERE workbook_id = ? LIMIT 1",
+        (workbook_id,),
+    ).fetchone()
+    snapshot_raw = str(wb_row[0] or "") if wb_row else ""
+    try:
+        snapshot_data = json.loads(snapshot_raw) if snapshot_raw else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        snapshot_data = {}
+    if not isinstance(snapshot_data, dict) or not snapshot_data:
+        cursor.execute(
+            "UPDATE invoice_workbook SET updated_at = CURRENT_TIMESTAMP "
+            "WHERE workbook_id = ?",
+            (workbook_id,),
+        )
+        return
+    custom = snapshot_data.get("custom")
+    if not isinstance(custom, dict):
+        custom = {}
+        snapshot_data["custom"] = custom
+    all_meta = custom.get("kargoInvoiceSheets")
+    if not isinstance(all_meta, dict):
+        all_meta = {}
+        custom["kargoInvoiceSheets"] = all_meta
+    sheet_key = str(sheet_id or "")
+    sheet_meta = all_meta.get(sheet_key)
+    if not isinstance(sheet_meta, dict):
+        sheet_meta = {}
+        all_meta[sheet_key] = sheet_meta
+    sheet_meta.update({
+        "no_invoice": str(no_invoice or "").strip().upper(),
+        "status": str(status or "").strip().upper(),
+    })
+    if isinstance(extra_meta, dict):
+        sheet_meta.update(extra_meta)
+    cursor.execute(
+        "UPDATE invoice_workbook SET snapshot_json = ?, "
+        "updated_at = CURRENT_TIMESTAMP WHERE workbook_id = ?",
+        (json.dumps(snapshot_data, ensure_ascii=False), workbook_id),
+    )
+
+
+def ambil_info_pembatalan_invoice(no_invoice):
+    """Info terkini untuk dialog Batalkan Invoice, langsung dari database.
+
+    Mengembalikan dict berisi status, client, total, total pembayaran, dan
+    daftar Resi yang akan dilepas, atau None bila Invoice tidak ditemukan.
+    """
+    invoice = str(no_invoice or "").strip().upper()
+    if not invoice:
+        return None
+    conn = None
+    try:
+        conn = get_db_connection()
+        row = conn.execute(
+            "SELECT status, client, total_akhir, workbook_id, sheet_id "
+            "FROM invoice_header WHERE no_invoice = ? LIMIT 1",
+            (invoice,),
+        ).fetchone()
+        if not row:
+            return None
+        pembayaran = conn.execute(
+            "SELECT COALESCE(SUM(nominal), 0) FROM invoice_payment "
+            "WHERE no_invoice = ?",
+            (invoice,),
+        ).fetchone()
+        try:
+            relasi = conn.execute(
+                "SELECT no_resi, kode_cabang FROM invoice_resi "
+                "WHERE no_invoice = ? ORDER BY no_resi",
+                (invoice,),
+            ).fetchall()
+        except sqlite3.Error:
+            relasi = []
+        return {
+            "no_invoice": invoice,
+            "status": str(row[0] or "").strip().upper(),
+            "client": str(row[1] or "").strip(),
+            "total_akhir": max(0, int(row[2] or 0)),
+            "total_pembayaran": int(pembayaran[0] or 0) if pembayaran else 0,
+            "workbook_id": str(row[3] or "").strip(),
+            "sheet_id": str(row[4] or "").strip(),
+            "daftar_resi": [
+                {
+                    "no_resi": str(item[0] or "").strip().upper(),
+                    "kode_cabang": str(item[1] or "").strip().upper(),
+                }
+                for item in relasi
+                if str(item[0] or "").strip()
+            ],
+        }
+    finally:
+        _close(conn)
+
+
+def ubah_status_penagihan_invoice(
+    no_invoice, status_baru, kode_cabang=None,
+    kategori_batal="", catatan_batal="",
+):
     """Ubah status Invoice secara atomic.
 
     ``LUNAS`` menandai Resi terkait sebagai ``SELESAI``. ``BATAL`` melepas
     relasi operasional Resi, tetapi tetap mempertahankan header, detail, dan
     metadata Invoice sebagai arsip. ``LUNAS`` dan ``BATAL`` bersifat terminal.
+    Pembatalan wajib menyertakan kategori alasan; siapa/kapan/alasannya
+    disimpan pada metadata Invoice dan metadata sheet snapshot Workbook.
     """
 
     invoice = str(no_invoice or "").strip().upper()
@@ -5510,6 +5671,10 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
         return False, "Nomor invoice tidak boleh kosong."
     if status not in {"BELUM LUNAS", "LUNAS", "MACET", "BATAL"}:
         return False, "Status penagihan tidak valid."
+    kategori_batal = " ".join(str(kategori_batal or "").split())
+    catatan_batal = str(catatan_batal or "").strip()
+    if status == "BATAL" and not kategori_batal:
+        return False, "Alasan pembatalan Invoice wajib diisi."
 
     cabang = _kode_cabang_aktif(kode_cabang)
     try:
@@ -5523,8 +5688,8 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
         existing = cursor.execute(
-            "SELECT status, workbook_id, total_akhir FROM invoice_header "
-            "WHERE no_invoice = ? LIMIT 1",
+            "SELECT status, workbook_id, total_akhir, sheet_id, metadata_json "
+            "FROM invoice_header WHERE no_invoice = ? LIMIT 1",
             (invoice,),
         ).fetchone()
         if not existing:
@@ -5534,6 +5699,8 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
         status_lama = str(existing[0] or "").strip().upper()
         workbook_id = str(existing[1] or "").strip()
         total_tagihan = max(0, int(existing[2] or 0))
+        sheet_id = str(existing[3] or "").strip()
+        metadata_lama = existing[4]
         if status_lama == status:
             conn.rollback()
             return True, f"Invoice {invoice} sudah berstatus {status}."
@@ -5587,20 +5754,55 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
                 "Catat pengembalian dana terlebih dahulu sebelum membatalkan invoice."
             )
 
-        cursor.execute(
-            """
-            UPDATE invoice_header
-            SET status = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE no_invoice = ?
-            """,
-            (status, invoice),
-        )
-
-        if workbook_id:
+        actor_id, actor_username, actor_name = _audit_actor_values()
+        pembatalan = None
+        jumlah_resi_dilepas = 0
+        if status == "BATAL":
+            pembatalan = {
+                "kategori": kategori_batal,
+                "catatan": catatan_batal,
+                "oleh_user_id": actor_id,
+                "oleh_username": actor_username,
+                "oleh_nama": actor_name,
+                "pada": datetime.now().isoformat(timespec="seconds"),
+            }
+            try:
+                metadata = json.loads(str(metadata_lama or "{}"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            metadata["pembatalan"] = pembatalan
             cursor.execute(
-                "UPDATE invoice_workbook SET updated_at = CURRENT_TIMESTAMP WHERE workbook_id = ?",
-                (workbook_id,),
+                """
+                UPDATE invoice_header
+                SET status = ?, metadata_json = ?,
+                    updated_at = CURRENT_TIMESTAMP,
+                    updated_by_user_id = ?, updated_by_username = ?,
+                    updated_by_name = ?
+                WHERE no_invoice = ?
+                """,
+                (
+                    status, json.dumps(metadata, ensure_ascii=False),
+                    actor_id, actor_username, actor_name, invoice,
+                ),
             )
+        else:
+            cursor.execute(
+                """
+                UPDATE invoice_header
+                SET status = ?, updated_at = CURRENT_TIMESTAMP,
+                    updated_by_user_id = ?, updated_by_username = ?,
+                    updated_by_name = ?
+                WHERE no_invoice = ?
+                """,
+                (status, actor_id, actor_username, actor_name, invoice),
+            )
+
+        _sinkronkan_status_sheet_snapshot_cursor(
+            cursor, workbook_id, sheet_id, invoice, status,
+            {"pembatalan": pembatalan} if pembatalan else None,
+        )
 
         if status == "BATAL":
             # invoice_detail dan metadata_json tetap menjadi arsip snapshot.
@@ -5610,6 +5812,7 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
                 "DELETE FROM invoice_resi WHERE no_invoice = ?",
                 (invoice,),
             )
+            jumlah_resi_dilepas = max(0, cursor.rowcount)
 
         if status == "LUNAS":
             selesai, pesan_selesai = _selesaikan_resi_invoice_cursor(cursor, invoice)
@@ -5618,6 +5821,12 @@ def ubah_status_penagihan_invoice(no_invoice, status_baru, kode_cabang=None):
                 return False, pesan_selesai
 
         conn.commit()
+        if status == "BATAL":
+            return True, (
+                f"Invoice {invoice} berhasil dibatalkan. "
+                f"{jumlah_resi_dilepas} Resi dilepas dan kembali dapat "
+                "ditagihkan melalui Manifest Penagihan."
+            )
         return True, f"Invoice {invoice} berhasil ditandai {status}."
     except sqlite3.Error as exc:
         _rollback(conn)
@@ -5866,6 +6075,7 @@ def ambil_resi_belum_ditagihkan(
             """,
             params,
         ).fetchall()
+        rincian_per_resi = ambil_rincian_resi_batch([row[0] for row in rows])
         return [
             {
                 "no_resi": str(row[0] or "").strip().upper(),
@@ -5887,6 +6097,9 @@ def ambil_resi_belum_ditagihkan(
                 ),
                 "status_resi": str(row[13] or "").strip().upper(),
                 "revision": int(row[14] or 0),
+                "rincian": rincian_per_resi.get(
+                    str(row[0] or "").strip().upper(), []
+                ),
             }
             for row in rows
         ]
@@ -6830,15 +7043,105 @@ def _kumpulkan_detail_invoice_per_resi(metadata_json, items, source_resi=None):
     return hasil
 
 
-def _sinkronkan_data_resi_dari_invoice_cursor(cursor, no_invoice, header, items):
-    """Tidak menulis data Invoice kembali ke Resi.
+def _sinkronkan_data_resi_dari_invoice_cursor(
+    cursor, no_invoice, header, items, source_resi=None
+):
+    """Isi ongkir data_resi dari nominal Invoice yang baru disimpan.
 
-    data_resi dan data_resi_detail adalah sumber kebenaran pengiriman. Invoice
-    mengambil snapshot dari Resi saat dibuat, tetapi tidak boleh mengisi atau
-    menimpa informasi barang maupun nilai komersial Resi setelahnya.
-    Parameter dipertahankan untuk kompatibilitas pemanggil lama.
+    Hanya ongkir yang ditulis kembali; informasi barang tetap milik Resi.
+    Nominal kolom amount Invoice adalah subtotal sebelum PPN, jadi
+    subtotal_ongkir = jumlah amount semua baris Resi tersebut (admin boleh
+    mengisi ongkir per item rincian, yang tersimpan jumlah akhirnya) dan
+    total_ongkir = subtotal (+ PPN 1,1% bila Invoice PAJAK). Nominal kosong
+    atau nol tidak menimpa ongkir Resi yang sudah ada. Tarif per kg/cbm
+    tidak diubah karena Invoice hanya mengetahui nominal akhir.
+
+    revision sengaja tidak dinaikkan: revision adalah pagar "data Resi
+    berubah sejak dipilih ke Invoice", sedangkan ongkir ini baru saja
+    ditulis oleh Invoice itu sendiri. is_synced tetap 0 agar ikut tersinkron.
     """
-    return None
+    header = header if isinstance(header, dict) else {}
+    if str(header.get("status") or "").strip().upper() in {"LUNAS", "BATAL"}:
+        return
+    per_resi = _kumpulkan_detail_invoice_per_resi(
+        header.get("metadata_json"), items, source_resi
+    )
+    if not per_resi:
+        return
+    # Hanya Resi yang benar-benar terhubung ke Invoice ini yang boleh
+    # diperbarui, dicocokkan per nomor + cabang sumber.
+    terhubung = {}
+    for sumber in (source_resi or []):
+        if not isinstance(sumber, dict):
+            continue
+        nomor = str(sumber.get("no_resi") or "").strip().upper()
+        if nomor:
+            terhubung[nomor] = str(sumber.get("kode_cabang") or "").strip().upper()
+    for item in (items or []):
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("data_kolom")
+        if isinstance(raw, dict):
+            data = raw
+        else:
+            try:
+                data = json.loads(str(raw or "{}"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+        sumber = data.get("__source_resi__") if isinstance(data, dict) else None
+        if isinstance(sumber, dict):
+            nomor = str(sumber.get("no_resi") or "").strip().upper()
+            if nomor and nomor not in terhubung:
+                terhubung[nomor] = str(
+                    sumber.get("kode_cabang") or ""
+                ).strip().upper()
+
+    jenis_pajak = str(header.get("jenis_pajak") or "NONPAJAK").strip().upper()
+    for nomor, entry in per_resi.items():
+        tagihan = entry.get("tagihan") or Decimal(0)
+        if tagihan <= 0:
+            continue
+        kode_cabang = (
+            terhubung.get(nomor)
+            or str(entry.get("kode_cabang") or "").strip().upper()
+            or None
+        )
+        if nomor not in terhubung and not kode_cabang:
+            # Baris tanpa source metadata dan tanpa cabang tidak cukup
+            # pasti identitasnya untuk menulis ongkir Resi.
+            continue
+        resolved = _resolve_resi_aktif_cursor(cursor, nomor, kode_cabang)
+        if not resolved:
+            continue
+        no_resi_aktif, cabang_aktif = resolved
+        subtotal = int(tagihan.quantize(Decimal("1")))
+        if subtotal <= 0:
+            continue
+        if jenis_pajak == "PAJAK":
+            total = subtotal + int(
+                (Decimal(subtotal) * Decimal("0.011")).quantize(Decimal("1"))
+            )
+        else:
+            total = subtotal
+        cursor.execute(
+            """
+            UPDATE data_resi
+            SET subtotal_ongkir = ?,
+                total_ongkir = ?,
+                is_synced = 0,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE UPPER(no_resi) = UPPER(?)
+              AND UPPER(kode_cabang) = UPPER(?)
+              AND (
+                    COALESCE(subtotal_ongkir, -1) <> ?
+                    OR COALESCE(total_ongkir, -1) <> ?
+                  )
+            """,
+            (
+                subtotal, total, no_resi_aktif, cabang_aktif or "",
+                subtotal, total,
+            ),
+        )
 
 def simpan_workbook_invoice(workbook_data, daftar_sheet):
     """Simpan satu workbook beserta semua invoice-sheet dalam satu transaksi."""
@@ -7188,7 +7491,7 @@ def simpan_workbook_invoice(workbook_data, daftar_sheet):
                     cursor, no_invoice, items, source_resi
                 )
                 _sinkronkan_data_resi_dari_invoice_cursor(
-                    cursor, no_invoice, header, items
+                    cursor, no_invoice, header, items, source_resi
                 )
                 if is_update and (detail_changed or relation_changed):
                     _touch_invoice_header_after_child_change(cursor, no_invoice, now)
@@ -7753,6 +8056,9 @@ def simpan_atau_update_invoice(header, items, is_update=False):
         detail_changed = _simpan_detail_invoice(cursor, no_invoice, items)
         relation_changed = _sinkronkan_invoice_resi_cursor(
             cursor, no_invoice, items, source_resi
+        )
+        _sinkronkan_data_resi_dari_invoice_cursor(
+            cursor, no_invoice, header, items, source_resi
         )
         if is_update and (detail_changed or relation_changed):
             _touch_invoice_header_after_child_change(cursor, no_invoice, now)

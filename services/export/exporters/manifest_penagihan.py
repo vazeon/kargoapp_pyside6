@@ -224,14 +224,31 @@ def export_manifest_penagihan(
                             else float(nominal)
                         ) if nominal else None
 
+                        # Resi multi-baris tetap multi-baris seperti ekspor
+                        # Buku Gudang; total tetap sekali per Resi.
+                        rincian = row_data.get("rincian") or []
+                        if rincian:
+                            jenis_paket = "\n".join(
+                                str(detail.get("nama_barang") or "").strip() or "-"
+                                for detail in rincian
+                                if isinstance(detail, dict)
+                            )
+                            koli_tampil = "\n".join(
+                                str(detail.get("koli") or "").strip() or "-"
+                                for detail in rincian
+                                if isinstance(detail, dict)
+                            )
+                        else:
+                            jenis_paket = str(row_data.get("jenis_paket") or "")
+                            koli_tampil = str(row_data.get("koli") or "")
                         row_values = [
                             str(row_data.get("no_manifest") or ""),
                             str(row_data.get("no_resi") or ""),
                             str(row_data.get("pengirim") or ""),
                             str(row_data.get("penerima") or ""),
                             kota_tujuan_tampilan(row_data.get("tujuan")),
-                            str(row_data.get("jenis_paket") or ""),
-                            str(row_data.get("koli") or ""),
+                            jenis_paket,
+                            koli_tampil,
                             kg_m3_tampilan(row_data),
                             nominal_excel,
                             str(row_data.get("invoice_label") or ""),
@@ -247,14 +264,22 @@ def export_manifest_penagihan(
                             cell.font = Font(color="202020")
                             if col_index in (1, 2):  # KODE dan RESI
                                 cell.alignment = Alignment(
-                                    horizontal="center", vertical="center"
+                                    horizontal="center", vertical="top",
+                                    wrap_text=True,
                                 )
                             elif col_index in (7, 8):  # KOLI dan KG/M3
                                 cell.alignment = Alignment(
-                                    horizontal="right", vertical="center"
+                                    horizontal="right", vertical="top",
+                                    wrap_text=True,
                                 )
                             else:
-                                cell.alignment = Alignment(vertical="center")
+                                cell.alignment = Alignment(
+                                    vertical="top", wrap_text=True
+                                )
+                        if len(rincian) > 1:
+                            sheet.row_dimensions[sheet_row].height = (
+                                15 * len(rincian)
+                            )
                         sheet.cell(sheet_row, 8).number_format = "@"
                         sheet.cell(sheet_row, 9).number_format = '"Rp" #,##0'
 

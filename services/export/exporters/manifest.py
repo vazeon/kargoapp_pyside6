@@ -301,16 +301,42 @@ class ManifestExporter:
         total_ongkir = Decimal("0")
 
         for index, row in enumerate(rows, 1):
+            # Resi multi-baris tetap multi-baris seperti ekspor Buku Gudang:
+            # satu baris Excel per Resi, kolom detail berisi satu baris teks
+            # per rincian. Total tetap dari nilai ringkasan Resi.
+            rincian = row[17] if len(row) > 17 and isinstance(row[17], list) else []
+            if rincian:
+                nama_barang = "\n".join(
+                    _teks_atau_dash(detail.get("nama_barang"))
+                    for detail in rincian if isinstance(detail, dict)
+                )
+                koli = "\n".join(
+                    _teks_atau_dash(detail.get("koli"))
+                    for detail in rincian if isinstance(detail, dict)
+                )
+                berat = "\n".join(
+                    _teks_atau_dash(_excel_number_or_dash(detail.get("berat")))
+                    for detail in rincian if isinstance(detail, dict)
+                )
+                cbm = "\n".join(
+                    _teks_atau_dash(_excel_number_or_dash(detail.get("cbm")))
+                    for detail in rincian if isinstance(detail, dict)
+                )
+            else:
+                nama_barang = _teks_atau_dash(row[11])
+                koli = _koli_excel(row[12])
+                berat = _excel_number_or_dash(row[13])
+                cbm = _excel_number_or_dash(row[14])
             values = (
                 index,
                 _teks_atau_dash(row[7]),
                 _teks_atau_dash(row[8]),
                 _teks_atau_dash(row[9]),
                 self._kota_tujuan(row[10], provinsi),
-                _teks_atau_dash(row[11]),
-                _koli_excel(row[12]),
-                _excel_number_or_dash(row[13]),
-                _excel_number_or_dash(row[14]),
+                nama_barang,
+                koli,
+                berat,
+                cbm,
                 _excel_number_or_dash(row[15]),
                 _teks(row[16]) or None,
             )
@@ -324,9 +350,9 @@ class ManifestExporter:
                 cell = ws.cell(excel_row, column, value)
                 cell.border = border
                 cell.alignment = Alignment(
-                    vertical="center",
+                    vertical="top",
                     horizontal=("right" if column in (7, 8, 9, 10) else "left"),
-                    wrap_text=column in (3, 4, 5, 6, 11),
+                    wrap_text=column in (3, 4, 5, 6, 7, 8, 9, 11),
                 )
                 if index % 2 == 0:
                     cell.fill = PatternFill("solid", fgColor="EAF2F8")
@@ -336,7 +362,7 @@ class ManifestExporter:
             ws.cell(excel_row, 8).number_format = '#,##0.00;[Red]-#,##0.00;-'
             ws.cell(excel_row, 9).number_format = '#,##0.00;[Red]-#,##0.00;-'
             ws.cell(excel_row, 10).number_format = '"Rp" #,##0;[Red]-"Rp" #,##0;-'
-            ws.row_dimensions[excel_row].height = 21
+            ws.row_dimensions[excel_row].height = 21 * max(1, len(rincian))
 
         total_row = first_data_row + len(rows)
         ws.merge_cells(start_row=total_row, start_column=1, end_row=total_row, end_column=6)

@@ -95,7 +95,15 @@ def _siapkan_baris_manifest(list_items):
     total_cbm = Decimal("0")
     total_seluruh_ongkir = Decimal("0")
 
+    nomor = 0
     for index, row in enumerate(list_items):
+        # Baris rincian lanjutan tidak punya nomor Resi; nomor urut hanya
+        # naik pada baris pertama tiap Resi.
+        if str(_nilai_row(row, 0, "") or "").strip():
+            nomor += 1
+            nomor_tampil = str(nomor)
+        else:
+            nomor_tampil = ""
         nilai_berat = _nilai_row(row, 6, 0)
         nilai_cbm = _nilai_row(row, 7, 0)
         total_ongkir = _nilai_row(row, 8, "-")
@@ -110,7 +118,7 @@ def _siapkan_baris_manifest(list_items):
         kota_cetak = kota_raw.split(" - ")[-1].strip() if " - " in kota_raw else kota_raw.strip()
         baris_tabel.append(
             "<tr>"
-            f'<td align="center">{index + 1}</td>'
+            f'<td align="center">{nomor_tampil}</td>'
             f"<td>{_esc(_nilai_row(row, 0))}</td>"
             f"<td>{_esc(_nilai_row(row, 1))}</td>"
             f"<td>{_esc(_nilai_row(row, 2))}</td>"

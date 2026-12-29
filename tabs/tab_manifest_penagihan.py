@@ -233,6 +233,53 @@ class _DelegateZebraResi(QStyledItemDelegate):
                         styled_option.text,
                     )
             painter.restore()
+        elif "\n" in (styled_option.text or ""):
+            # Sel rincian multi-baris digambar per baris teks seperti Buku
+            # Gudang; latar/seleksi tetap dari style Qt.
+            teks_asli = styled_option.text
+            styled_option.text = ""
+            style = widget.style() if widget is not None else QApplication.style()
+            style.drawControl(
+                QStyle.ControlElement.CE_ItemViewItem,
+                styled_option,
+                painter,
+                widget,
+            )
+            painter.save()
+            try:
+                painter.setClipRect(styled_option.rect)
+                painter.setFont(styled_option.font)
+                if is_selected:
+                    painter.setPen(
+                        styled_option.palette.color(
+                            QPalette.ColorRole.HighlightedText
+                        )
+                    )
+                else:
+                    painter.setPen(
+                        styled_option.palette.color(QPalette.ColorRole.Text)
+                    )
+                metrics = painter.fontMetrics()
+                line_pitch = metrics.lineSpacing() + max(
+                    3, round(metrics.height() * 0.25)
+                )
+                text_rect = styled_option.rect.adjusted(4, 0, -4, 0)
+                bottom = text_rect.bottom()
+                for line_number, line in enumerate(teks_asli.split("\n")):
+                    top = text_rect.top() + line_number * line_pitch
+                    if top > bottom:
+                        break
+                    line_rect = text_rect.adjusted(
+                        0, line_number * line_pitch, 0, 0
+                    )
+                    line_rect.setHeight(min(line_pitch, bottom - top + 1))
+                    painter.drawText(
+                        line_rect,
+                        int(styled_option.displayAlignment),
+                        line,
+                    )
+            finally:
+                painter.restore()
         else:
             style = widget.style() if widget is not None else QApplication.style()
             style.drawControl(
@@ -1060,6 +1107,9 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                             "metode": str(payment[3] or "").strip().upper(),
                         })
 
+            rincian_per_resi = db_service.ambil_rincian_resi_batch(
+                [row[0] for row in rows]
+            )
             hasil = []
             for row in rows:
                 no_resi = str(row[0] or "").strip().upper()
@@ -1140,6 +1190,7 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                     "created_at": dibuat_pada,
                     "revision": revision_resi,
                     "resi_lunas_langsung": direct_paid,
+                    "rincian": rincian_per_resi.get(no_resi, []),
                 })
             return hasil
         except sqlite3.Error as exc:
@@ -1251,14 +1302,34 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                     self._item_data_by_resi[item_data["no_resi"]] = item_data
                     nilai_kg_m3 = self._kg_m3_tampilan(item_data)
                     nominal = self._angka_tagihan(item_data["tagihan"])
+                    # Resi multi-baris tetap multi-baris seperti Buku Gudang:
+                    # JENIS PAKET/KOLI/KG-M3 satu baris teks per rincian,
+                    # header hanya tampil sekali.
+                    rincian = item_data.get("rincian") or []
+                    if rincian:
+                        jenis_paket = "\n".join(
+                            " ".join(
+                                str(detail.get("nama_barang") or "").split()
+                            ) or "-"
+                            for detail in rincian
+                            if isinstance(detail, dict)
+                        )
+                        koli_tampil = "\n".join(
+                            " ".join(str(detail.get("koli") or "").split()) or "-"
+                            for detail in rincian
+                            if isinstance(detail, dict)
+                        )
+                    else:
+                        jenis_paket = item_data["jenis_paket"]
+                        koli_tampil = item_data["koli"]
                     values = (
                         item_data["no_manifest"],
                         item_data["no_resi"],
                         item_data["pengirim"],
                         item_data["penerima"],
                         self._kota_tujuan_tampilan(item_data["tujuan"]),
-                        item_data["jenis_paket"],
-                        item_data["koli"],
+                        jenis_paket,
+                        koli_tampil,
                         nilai_kg_m3,
                         f"Rp {format_ke_rupiah(int(nominal))}" if nominal else "",
                         item_data["invoice_label"],
@@ -1289,13 +1360,13 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                                 "Klik kanan pada baris ini lalu pilih Edit untuk mengubah nilai."
                             )
                         if column in (6, 7, 8):
-                            cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                            cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
                         elif column == 10:
-                            cell.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                            cell.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
                         elif column in (0, 1, 9, 11):
-                            cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+                            cell.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
                         else:
-                            cell.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                            cell.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
                         if column == 8:
                             cell.setData(Qt.ItemDataRole.UserRole, int(nominal))
                         if column == 1:
@@ -1324,6 +1395,18 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
                                 else "Pembayaran TF (RESI) sudah dicatat lunas."
                             )
                         self.tabel.setItem(row_index, column, cell)
+                    if len(rincian) > 1:
+                        base_height = max(
+                            1, self.tabel.verticalHeader().defaultSectionSize()
+                        )
+                        metrics = self.tabel.fontMetrics()
+                        line_pitch = metrics.lineSpacing() + max(
+                            3, round(metrics.height() * 0.25)
+                        )
+                        self.tabel.setRowHeight(
+                            row_index,
+                            base_height + (len(rincian) - 1) * line_pitch,
+                        )
                     jumlah_resi += 1
                     total_tagihan += nominal
 
@@ -1468,6 +1551,17 @@ class TabManifestPenagihan(QWidget, ZoomTableMixin):
         manual = str(row.get("kg_m3_manual") or "").strip()
         if manual:
             return manual
+        rincian = row.get("rincian") if isinstance(row, dict) else None
+        if isinstance(rincian, list) and rincian:
+            # Satu baris teks per rincian, sejajar JENIS PAKET dan KOLI.
+            return "\n".join(
+                self._kg_m3_tampilan({
+                    "berat": detail.get("berat"),
+                    "cbm": detail.get("cbm"),
+                }) or "-"
+                for detail in rincian
+                if isinstance(detail, dict)
+            )
         try:
             berat = Decimal(str(row.get("berat") or 0))
         except (InvalidOperation, ValueError, TypeError):

@@ -651,8 +651,24 @@ class TabManifestJakarta(QWidget):
                 check_item.setData(self.ROLE_NO_RESI, str(data[0] or "").strip().upper())
                 self.tabel_resi.setItem(row_index, self.KOL_CHECK, check_item)
 
+                # Resi multi-baris tetap multi-baris seperti Buku Gudang:
+                # kolom nama barang/koli/berat/cbm satu baris teks per rincian.
+                rincian = (
+                    data[10]
+                    if len(data) > 10 and isinstance(data[10], list)
+                    else []
+                )
+                kunci_rincian = {6: "nama_barang", 7: "koli", 8: "berat", 9: "cbm"}
                 for col, raw in enumerate(data[:9], start=1):
-                    if col == self.KOL_RESI:
+                    if rincian and col in kunci_rincian:
+                        value = "\n".join(
+                            " ".join(
+                                str(detail.get(kunci_rincian[col]) or "").split()
+                            ) or "-"
+                            for detail in rincian
+                            if isinstance(detail, dict)
+                        )
+                    elif col == self.KOL_RESI:
                         value = str(raw or "")
                     elif col == 2:
                         value = format_tanggal_ke_ui(raw) if raw else ""
@@ -661,8 +677,22 @@ class TabManifestJakarta(QWidget):
                     item = QTableWidgetItem(value)
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                     if col in (7, 8, 9):
-                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+                    else:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
                     self.tabel_resi.setItem(row_index, col, item)
+                if len(rincian) > 1:
+                    base_height = max(
+                        1, self.tabel_resi.verticalHeader().defaultSectionSize()
+                    )
+                    metrics = self.tabel_resi.fontMetrics()
+                    line_pitch = metrics.lineSpacing() + max(
+                        3, round(metrics.height() * 0.25)
+                    )
+                    self.tabel_resi.setRowHeight(
+                        row_index,
+                        base_height + (len(rincian) - 1) * line_pitch,
+                    )
             self._filter_tabel_resi()
         except Exception as exc:
             logger.exception("[Manifest Jakarta] Gagal memuat Resi.")
