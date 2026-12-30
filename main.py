@@ -2205,6 +2205,7 @@ def jalankan_aplikasi():
     with db_service.performance_timer("Startup.init_db", threshold=0.05):
         db_path = init_db(nama_db)
     CURRENT_SESSION["db_name"] = db_path
+    db_service.buat_backup_harian_otomatis()
 
     with db_service.performance_timer("Startup.load_system_settings", threshold=0.05):
         DATA_CLIENT.update(muat_pengaturan_sistem())
@@ -2287,6 +2288,7 @@ def jalankan_aplikasi():
             with db_service.performance_timer("Dashboard.init_db", threshold=0.05):
                 db_path_aktif = init_db(nama_db_aktif)
         CURRENT_SESSION["db_name"] = db_path_aktif
+        db_service.buat_backup_harian_otomatis()
 
         with db_service.performance_timer("Dashboard.load_system_settings", threshold=0.05):
             DATA_CLIENT.update(muat_pengaturan_sistem())

@@ -50,6 +50,7 @@ from utils.typography import (
     get_fixed_font_sizes,
     get_font_weights,
 )
+from themes.components.table import TABLE_ITEM_PAD_H, TABLE_ITEM_PAD_TOP
 from themes.modules.buku_gudang import (
     get_buku_gudang_styles,
     get_buku_gudang_menu_style,
@@ -263,7 +264,9 @@ class _DelegateZebraResi(QStyledItemDelegate):
                 line_pitch = metrics.lineSpacing() + max(
                     3, round(metrics.height() * 0.25)
                 )
-                text_rect = styled_option.rect.adjusted(4, 0, -4, 0)
+                text_rect = styled_option.rect.adjusted(
+                    TABLE_ITEM_PAD_H, TABLE_ITEM_PAD_TOP, -TABLE_ITEM_PAD_H, 0
+                )
                 bottom = text_rect.bottom()
                 for line_number, line in enumerate(teks_asli.split("\n")):
                     top = text_rect.top() + line_number * line_pitch
@@ -275,12 +278,22 @@ class _DelegateZebraResi(QStyledItemDelegate):
                     line_rect.setHeight(min(line_pitch, bottom - top + 1))
                     painter.drawText(
                         line_rect,
-                        int(styled_option.displayAlignment),
+                        int(
+                            (styled_option.displayAlignment
+                             & Qt.AlignmentFlag.AlignHorizontal_Mask)
+                            | Qt.AlignmentFlag.AlignTop
+                        ),
                         line,
                     )
             finally:
                 painter.restore()
         else:
+            # Teks satu baris digambar manual dengan padding pusat yang
+            # sama seperti delegate Manifest/Buku Gudang. Jalur native
+            # CE_ItemViewItem menambahkan jarak atas sendiri sehingga
+            # teks terlihat lebih mepet bawah dibanding tab lain.
+            teks_asli = styled_option.text
+            styled_option.text = ""
             style = widget.style() if widget is not None else QApplication.style()
             style.drawControl(
                 QStyle.ControlElement.CE_ItemViewItem,
@@ -288,6 +301,35 @@ class _DelegateZebraResi(QStyledItemDelegate):
                 painter,
                 widget,
             )
+            if teks_asli:
+                painter.save()
+                try:
+                    painter.setClipRect(styled_option.rect)
+                    painter.setFont(styled_option.font)
+                    if is_selected:
+                        painter.setPen(
+                            styled_option.palette.color(
+                                QPalette.ColorRole.HighlightedText
+                            )
+                        )
+                    else:
+                        painter.setPen(
+                            styled_option.palette.color(QPalette.ColorRole.Text)
+                        )
+                    text_rect = styled_option.rect.adjusted(
+                        TABLE_ITEM_PAD_H, TABLE_ITEM_PAD_TOP, -TABLE_ITEM_PAD_H, 0
+                    )
+                    painter.drawText(
+                        text_rect,
+                        int(
+                            (styled_option.displayAlignment
+                             & Qt.AlignmentFlag.AlignHorizontal_Mask)
+                            | Qt.AlignmentFlag.AlignTop
+                        ),
+                        teks_asli,
+                    )
+                finally:
+                    painter.restore()
 
         # Gambar outline setelah isi sel agar garis tetap terlihat pada zebra
         # maupun ketika salah satu baris di dalam grup sedang dipilih.

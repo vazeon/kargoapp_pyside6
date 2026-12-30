@@ -11,14 +11,23 @@ def _dapatkan_ukuran_font_default() -> float:
     return get_fixed_font_sizes_pt().get("sz_base", 9.0)
 
 
+# Padding tabel terpusat: stylesheet global dan delegate yang menggambar
+# teks sendiri (Buku Gudang, Manifest, Manifest Penagihan) membaca nilai
+# yang sama dari sini, jadi cukup diubah di satu tempat.
+TABLE_ITEM_PAD_H = 2    # padding kiri-kanan isi sel
+TABLE_ITEM_PAD_TOP = 7  # jarak teks align-top dari tepi atas sel
+TABLE_HEADER_PAD_H = 2  # padding kiri-kanan judul kolom
+
+
 @dataclass
 class TableMetrics:
     font_family: str = field(default_factory=dapatkan_font_aplikasi_aktif)
     font_size_pt: float = field(default_factory=_dapatkan_ukuran_font_default)
 
-    item_pad: int = 4
+    item_pad: int = TABLE_ITEM_PAD_H
+    item_pad_top: int = TABLE_ITEM_PAD_TOP
     header_v: int = 4
-    header_h: int = 8
+    header_h: int = TABLE_HEADER_PAD_H
     indicator_size: int = 16
 
 
@@ -48,6 +57,7 @@ def get_table_styles(
     focus_bg = ui_colors["field_focus_background"]
 
     item_pad = 0 if cell_editors else metrics.item_pad
+    item_pad_top = 0 if cell_editors else metrics.item_pad_top
     editor_focus_bg = bg if cell_editors else focus_bg
     selection_styles = ""
     if cell_editors:
@@ -83,7 +93,7 @@ def get_table_styles(
         }}
 
         QTableWidget::item, QTableView::item {{
-            padding: {item_pad}px;
+            padding: {item_pad_top}px {item_pad}px {item_pad}px {item_pad}px;
         }}
 
         /* Tegaskan warna zebra agar tidak kalah oleh pseudo-state theme global. */

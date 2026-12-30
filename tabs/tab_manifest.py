@@ -57,6 +57,7 @@ from utils.input_style_helper import (
     paksa_kapital_lineedit,
     terapkan_style_input_global,
 )
+from themes.components.table import TABLE_ITEM_PAD_H, TABLE_ITEM_PAD_TOP
 from themes.modules.manifest import (
     get_manifest_history_date_appearance,
     get_manifest_row_highlight,
@@ -335,12 +336,12 @@ class ManifestTableView(FrozenTableView):
 class ManifestStatusDelegate(StatusColorDelegate):
     """Fast-paint untuk sel teks; checkbox tetap memakai renderer Qt."""
 
-    PADDING_LEFT = 4
-    PADDING_RIGHT = 4
+    PADDING_LEFT = TABLE_ITEM_PAD_H
+    PADDING_RIGHT = TABLE_ITEM_PAD_H
     # Jarak teks dari tepi atas sel agar tidak terlalu mepet atas dan
     # terasa agak ke tengah baris pertama. Naik/turunkan nilai ini saja
     # bila ingin lebih rapat atau lebih longgar.
-    PADDING_TOP = 7
+    PADDING_TOP = TABLE_ITEM_PAD_TOP
     ROW_CACHE_LIMIT = 8192
 
     def __init__(self, *args, **kwargs):
@@ -458,27 +459,22 @@ class ManifestStatusDelegate(StatusColorDelegate):
         return highlighted
 
     def paint(self, painter, option, index):
-        # Checkbox tetap memakai painter StatusColorDelegate, termasuk tampilan
-        # indikator saat selected. Ini menjaga perilaku yang sudah teruji.
         if not index.isValid():
             return super().paint(painter, option, index)
         if index.column() == MANIFEST_KOL_CHECK:
-            # Pada baris multi-rincian yang tinggi, checkbox sejajar baris
-            # pertama (align top), bukan di tengah tinggi baris.
             strip = option.rect
-            tinggi_strip = min(
-                strip.height(),
-                painter.fontMetrics().height() + 10,
-            )
-            if tinggi_strip < strip.height():
+            tinggi_strip = 20
+            offset_atas = self.PADDING_TOP + max(
+                0, (painter.fontMetrics().height() - 16) // 2
+            ) - 3
+            if offset_atas + tinggi_strip < strip.height():
                 opsi_atas = QStyleOptionViewItem(option)
                 opsi_atas.rect = strip.adjusted(
                     0,
-                    self.PADDING_TOP,
+                    offset_atas,
                     0,
-                    self.PADDING_TOP + tinggi_strip - strip.height(),
+                    offset_atas + tinggi_strip - strip.height(),
                 )
-                # Latar baris penuh digambar dulu agar sisa strip tidak kosong.
                 model = index.model()
                 selected = bool(option.state & QStyle.StateFlag.State_Selected)
                 (

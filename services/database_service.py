@@ -2524,6 +2524,165 @@ def _buat_backup_db_sebelum_import_resi():
             source_conn.close()
 
 
+def buat_backup_harian_otomatis(retensi_hari=14):
+    """Snapshot database lokal sekali sehari ke folder backup_harian/.
+
+    Dipanggil saat aplikasi start dan sesudah login. Kegagalan backup
+    tidak boleh menghalangi aplikasi berjalan, jadi semua error dicatat
+    di log dan fungsi mengembalikan string kosong. Backup hari yang sama
+    tidak ditimpa; backup lebih tua dari retensi_hari dihapus.
+    """
+    db_path = str(CURRENT_SESSION.get("db_name") or "database_cargo.db").strip()
+    if not db_path or db_path == ":memory:":
+        return ""
+
+    sumber_path = os.path.abspath(os.path.expanduser(db_path))
+    if not os.path.isfile(sumber_path):
+        return ""
+
+    folder_backup = os.path.join(os.path.dirname(sumber_path), "backup_harian")
+    nama_db = os.path.splitext(os.path.basename(sumber_path))[0] or "database_cargo"
+    hari_ini = datetime.now().strftime("%Y-%m-%d")
+    backup_path = os.path.join(folder_backup, f"{nama_db}_{hari_ini}.sqlite3")
+
+    try:
+        os.makedirs(folder_backup, exist_ok=True)
+        if not os.path.exists(backup_path):
+            source_conn = None
+            backup_conn = None
+            try:
+                source_conn = sqlite3.connect(sumber_path, timeout=20.0)
+                backup_conn = sqlite3.connect(backup_path, timeout=20.0)
+                source_conn.backup(backup_conn, pages=1000, sleep=0.05)
+                backup_conn.commit()
+                hasil = backup_conn.execute("PRAGMA integrity_check").fetchone()
+                if not hasil or str(hasil[0]).lower() != "ok":
+                    raise RuntimeError(f"integrity_check backup gagal: {hasil}")
+            except Exception:
+                if backup_conn:
+                    backup_conn.rollback()
+                try:
+                    if os.path.exists(backup_path):
+                        os.remove(backup_path)
+                except OSError:
+                    pass
+                raise
+            finally:
+                if backup_conn:
+                    backup_conn.close()
+                if source_conn:
+                    source_conn.close()
+            logger.info("[BackupHarian] Snapshot dibuat: %s", backup_path)
+
+        # Retensi: hapus backup harian yang lebih tua dari batas.
+        batas = datetime.now().timestamp() - max(1, int(retensi_hari)) * 86400
+        for nama_file in os.listdir(folder_backup):
+            if not (nama_file.startswith(f"{nama_db}_") and nama_file.endswith(".sqlite3")):
+                continue
+            path_file = os.path.join(folder_backup, nama_file)
+            try:
+                if os.path.isfile(path_file) and os.path.getmtime(path_file) < batas:
+                    os.remove(path_file)
+                    logger.info("[BackupHarian] Backup lama dihapus: %s", path_file)
+            except OSError:
+                logger.exception("[BackupHarian] Gagal menghapus backup lama %s", path_file)
+        return backup_path
+    except Exception:
+        logger.exception("[BackupHarian] Backup harian gagal")
+        return ""
+
+
+def _folder_backup_harian():
+    db_path = str(CURRENT_SESSION.get("db_name") or "database_cargo.db").strip()
+    if not db_path or db_path == ":memory:":
+        return "", ""
+    sumber_path = os.path.abspath(os.path.expanduser(db_path))
+    folder = os.path.join(os.path.dirname(sumber_path), "backup_harian")
+    return sumber_path, folder
+
+
+def daftar_backup_harian():
+    """Daftar file backup harian database aktif, terbaru dulu."""
+    sumber_path, folder = _folder_backup_harian()
+    if not folder or not os.path.isdir(folder):
+        return []
+    nama_db = os.path.splitext(os.path.basename(sumber_path))[0] or "database_cargo"
+    hasil = []
+    for nama_file in os.listdir(folder):
+        if not (nama_file.startswith(f"{nama_db}_") and nama_file.endswith(".sqlite3")):
+            continue
+        path_file = os.path.join(folder, nama_file)
+        if os.path.isfile(path_file):
+            hasil.append({
+                "path": path_file,
+                "nama": nama_file,
+                "ukuran": os.path.getsize(path_file),
+                "mtime": os.path.getmtime(path_file),
+            })
+    hasil.sort(key=lambda item: item["mtime"], reverse=True)
+    return hasil
+
+
+def restore_backup_harian(backup_path):
+    """Pulihkan database aktif dari file backup harian terpilih.
+
+    Database aktif saat ini disimpan dulu sebagai
+    ``<nama>_sebelum_restore_<timestamp>.sqlite3`` di folder yang sama,
+    lalu isi backup disalin ke database aktif memakai API backup SQLite
+    (aman walau file sedang terbuka). Mengembalikan path cadangan
+    sebelum restore. Aplikasi wajib di-restart sesudahnya.
+    """
+    sumber_path, folder = _folder_backup_harian()
+    if not sumber_path or not os.path.isfile(sumber_path):
+        raise FileNotFoundError("Database aktif tidak ditemukan.")
+    backup_path = os.path.abspath(os.path.expanduser(str(backup_path or "")))
+    if os.path.dirname(backup_path) != folder or not os.path.isfile(backup_path):
+        raise ValueError("File backup tidak valid atau bukan dari folder backup_harian.")
+    if os.path.abspath(backup_path) == sumber_path:
+        raise ValueError("File backup sama dengan database aktif.")
+
+    nama_db = os.path.splitext(os.path.basename(sumber_path))[0] or "database_cargo"
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    cadangan_path = os.path.join(
+        folder, f"{nama_db}_sebelum_restore_{timestamp}.sqlite3"
+    )
+
+    # Validasi backup dulu sebelum menyentuh database aktif.
+    cek_conn = sqlite3.connect(f"file:{backup_path}?mode=ro", uri=True, timeout=20.0)
+    try:
+        hasil = cek_conn.execute("PRAGMA integrity_check").fetchone()
+        if not hasil or str(hasil[0]).lower() != "ok":
+            raise RuntimeError(f"File backup rusak (integrity_check: {hasil}).")
+    finally:
+        cek_conn.close()
+
+    # Cadangkan database aktif saat ini.
+    aktif_conn = sqlite3.connect(sumber_path, timeout=20.0)
+    cadangan_conn = sqlite3.connect(cadangan_path, timeout=20.0)
+    try:
+        aktif_conn.backup(cadangan_conn, pages=1000, sleep=0.05)
+        cadangan_conn.commit()
+    finally:
+        cadangan_conn.close()
+        aktif_conn.close()
+
+    # Salin isi backup ke database aktif.
+    backup_conn = sqlite3.connect(f"file:{backup_path}?mode=ro", uri=True, timeout=20.0)
+    aktif_conn = sqlite3.connect(sumber_path, timeout=20.0)
+    try:
+        backup_conn.backup(aktif_conn, pages=1000, sleep=0.05)
+        aktif_conn.commit()
+    finally:
+        aktif_conn.close()
+        backup_conn.close()
+
+    logger.info(
+        "[BackupHarian] Restore dari %s; cadangan sebelum restore: %s",
+        backup_path, cadangan_path,
+    )
+    return cadangan_path
+
+
 def _naikkan_counter_resi_import_cursor(cursor, no_resi, data, kode_cabang):
     """Naikkan high-water counter lokal bila nomor impor cocok dengan seri aktif.
 

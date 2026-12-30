@@ -597,7 +597,9 @@ function applyAccountingFormatToSheet(sheet) {
 
 const MEASUREMENT_COLUMN_KEYS = new Set(['package', 'quantity', 'weight', 'volume'])
 const MEASUREMENT_ZERO_HIDDEN_INTEGER_FORMAT = '#,##0;-#,##0;;@'
-const MEASUREMENT_ZERO_HIDDEN_DECIMAL_FORMAT = '#,##0.##;-#,##0.##;;@'
+// General, bukan '#,##0.##': pola desimal itu menampilkan koma di akhir
+// untuk nilai bulat pada locale id-ID (77 tampil "77,").
+const MEASUREMENT_ZERO_HIDDEN_DECIMAL_FORMAT = 'General;-General;;@'
 
 function isMeasurementColumnKey(value) {
   return MEASUREMENT_COLUMN_KEYS.has(String(value || '').trim().toLowerCase())
@@ -621,6 +623,20 @@ function applyMeasurementNumberFormatsToSheet(sheet) {
     const pattern = measurementNumberFormat(metadata.kargoKey, metadata.kargoType)
     if (!pattern) continue
     sheet.getRange(`${columnName(column)}2:${columnName(column)}${rowCount}`).setNumberFormat(pattern)
+  }
+}
+
+function applyNoColumnAlignment(sheet) {
+  // Kolom NO default rata tengah.
+  if (!sheet) return
+  const snapshot = sheet.getSheet?.().getSnapshot?.() || {}
+  const rowCount = Math.max(2, Number(snapshot.rowCount || MIN_SHEET_ROWS))
+  const columnCount = Math.max(0, Number(snapshot.columnCount || 0))
+  for (let column = 0; column < columnCount; column += 1) {
+    const metadata = sheet.getColumnCustomMetadata?.(column) || {}
+    if (String(metadata.kargoKey || '').trim().toLowerCase() !== 'no') continue
+    sheet.getRange(`${columnName(column)}2:${columnName(column)}${rowCount}`)
+      .setHorizontalAlignment('center')
   }
 }
 
@@ -805,7 +821,7 @@ function setCellValue(sheet, row, column, value, type, formula = '') {
     const metadata = sheet.getColumnCustomMetadata?.(column) || {}
     const measurementFormat = measurementNumberFormat(metadata.kargoKey, type)
     if (measurementFormat) range.setNumberFormat(measurementFormat)
-    else if (type === 'decimal') range.setNumberFormat('#,##0.##')
+    else if (type === 'decimal') range.setNumberFormat('General')
     else if (type === 'integer') range.setNumberFormat('#,##0')
   }
 }
@@ -1020,7 +1036,15 @@ function registerEvents() {
       // Warna tab juga kosmetik pengorganisasian workbook; sheet BATAL
       // diberi warna abu-abu otomatis lewat perintah ini.
       const isTabColor = id === 'sheet.command.set-tab-color'
-      if (isSheetCommand && !isSheetActivation && !isInsertSheet && !isSheetReorder && !isTabColor) event.cancel = true
+      // Format angka/style diterapkan programmatic saat restore/sinkron
+      // (mis. format koli/berat/kubik tanpa koma menggantung). Restore
+      // berjalan asinkron dan bisa tiba sesudah mode Lihat aktif, jadi
+      // perintah kosmetik ini tidak boleh ikut terblokir; snapshot tetap
+      // terblokir sehingga perubahan format manual tidak tersimpan.
+      const isCosmeticFormat = id.includes('numfmt') || id.includes('set-style')
+        || id.includes('set-border') || id.includes('alignment')
+        || id.includes('set-font') || id.includes('set-background')
+      if (isSheetCommand && !isSheetActivation && !isInsertSheet && !isSheetReorder && !isTabColor && !isCosmeticFormat) event.cancel = true
     }))
   }
 }
@@ -1394,32 +1418,19 @@ function applyInvoiceTableBorders(sheet, columns, dataRowCount = 0, force = fals
     }
     const address = `A1:${columnName(columns.length - 1)}${lastRow}`
     sheet.getRange(address).setBorder(borderType, borderStyle, '#000000')
-    // Resi multi-baris: border hanya di luar grup, garis dalam antarbaris
-    // dan antarkolom di dalam grup dihapus.
+    // Resi multi-baris: garis horizontal dalam grup dihapus agar blok
+    // terbaca satu kesatuan, tetapi border pembatas kolom (vertikal)
+    // tetap dipertahankan.
     for (const group of groups) {
       const groupAddress = `A${group.start}:${columnName(columns.length - 1)}${group.end}`
-      if (borderTypes.INSIDE !== undefined) {
-        sheet.getRange(groupAddress).setBorder(borderTypes.INSIDE, noBorderStyle)
-      } else {
-        for (let row = group.start; row < group.end; row += 1) {
-          if (borderTypes.BOTTOM !== undefined) {
-            sheet.getRange(`A${row}:${columnName(columns.length - 1)}${row}`)
-              .setBorder(borderTypes.BOTTOM, noBorderStyle)
-          }
-          if (borderTypes.TOP !== undefined) {
-            sheet.getRange(`A${row + 1}:${columnName(columns.length - 1)}${row + 1}`)
-              .setBorder(borderTypes.TOP, noBorderStyle)
-          }
+      for (let row = group.start; row < group.end; row += 1) {
+        if (borderTypes.BOTTOM !== undefined) {
+          sheet.getRange(`A${row}:${columnName(columns.length - 1)}${row}`)
+            .setBorder(borderTypes.BOTTOM, noBorderStyle)
         }
-        for (let column = 1; column < columns.length; column += 1) {
-          if (borderTypes.LEFT !== undefined) {
-            sheet.getRange(`${columnName(column)}${group.start}:${columnName(column)}${group.end}`)
-              .setBorder(borderTypes.LEFT, noBorderStyle)
-          }
-          if (borderTypes.RIGHT !== undefined) {
-            sheet.getRange(`${columnName(column - 1)}${group.start}:${columnName(column - 1)}${group.end}`)
-              .setBorder(borderTypes.RIGHT, noBorderStyle)
-          }
+        if (borderTypes.TOP !== undefined) {
+          sheet.getRange(`A${row + 1}:${columnName(columns.length - 1)}${row + 1}`)
+            .setBorder(borderTypes.TOP, noBorderStyle)
         }
       }
       if (borderTypes.OUTSIDE !== undefined) {
@@ -1533,11 +1544,12 @@ function populateWorksheetFromModel(targetSheet, payload) {
         const format = getInvoiceCurrencyFormat(column)
         targetSheet.getRange(`${columnName(index)}2:${columnName(index)}${rowCount}`).setNumberFormat(format)
       } else if (column.type === 'decimal') {
-        targetSheet.getRange(`${columnName(index)}2:${columnName(index)}${rowCount}`).setNumberFormat('#,##0.##')
+        targetSheet.getRange(`${columnName(index)}2:${columnName(index)}${rowCount}`).setNumberFormat('General')
       } else if (column.type === 'integer') {
         targetSheet.getRange(`${columnName(index)}2:${columnName(index)}${rowCount}`).setNumberFormat('#,##0')
       }
     })
+    applyNoColumnAlignment(targetSheet)
     const header = targetSheet.getRange(`A1:${columnName(columnCount - 1)}1`)
     header.setFontWeight('bold')
     header.setHorizontalAlignment('center')
@@ -1854,6 +1866,7 @@ function restoreWorkbook(snapshot, sheetsMetadata = []) {
     for (const restoredSheet of restoredSheets) {
       applyAccountingFormatToSheet(restoredSheet)
       applyMeasurementNumberFormatsToSheet(restoredSheet)
+      applyNoColumnAlignment(restoredSheet)
       applyInvoiceTableBordersFromSheet(restoredSheet, true)
     }
     const requestedActiveId = String(snapshotCustom.kargoActiveSheetId || '')

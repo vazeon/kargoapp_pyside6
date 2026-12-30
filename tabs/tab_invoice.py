@@ -461,7 +461,6 @@ class InvoiceSheetModel(QTableWidget):
         return bool(self.row_template_values(row).get("__no_manual__"))
 
     def renumber_rows(self):
-        """Jaga nomor urut visual dan kolom NO setelah perubahan struktur tabel."""
         no_column = next(
             (
                 index for index, column in enumerate(self.invoice_columns)
@@ -470,11 +469,6 @@ class InvoiceSheetModel(QTableWidget):
             -1,
         )
         with blokir_signal_sementara(self):
-            # Resi multi-baris dihitung satu nomor: nomor hanya di baris
-            # rincian pertama, baris lanjutan kosong dan tidak diisi ulang
-            # saat dihapus, nomor berikutnya jatuh ke Resi sesudahnya.
-            nomor = 0
-            source_sebelumnya = None
             for row in range(self.rowCount()):
                 header_item = self.verticalHeaderItem(row)
                 if header_item is None:
@@ -482,38 +476,11 @@ class InvoiceSheetModel(QTableWidget):
                     self.setVerticalHeaderItem(row, header_item)
                 header_item.setText(str(row + 1))
                 header_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-
-                metadata = self.row_source_metadata(row) or {}
-                kunci_source = (
-                    str(metadata.get("no_resi") or "").strip().upper(),
-                    str(metadata.get("kode_cabang") or "").strip().upper(),
-                )
-                baris_lanjutan = bool(
-                    kunci_source[0]
-                    and kunci_source == source_sebelumnya
-                    and metadata.get("detail_urutan") is not None
-                )
-                source_sebelumnya = kunci_source if kunci_source[0] else None
-                if baris_lanjutan:
-                    teks_nomor = ""
-                else:
-                    nomor += 1
-                    teks_nomor = str(nomor)
-
                 if no_column >= 0:
                     item = self.item(row, no_column)
                     if item is None:
-                        item = buat_tabel_item(teks_nomor)
+                        item = buat_tabel_item("")
                         self.setItem(row, no_column, item)
-                    elif self.row_no_manual(row):
-                        # Nomor hasil edit/hapus manual user dipertahankan.
-                        # Baris ini tetap mengonsumsi satu slot urutan; bila
-                        # isinya angka, urutan berikutnya melanjutkannya.
-                        teks_manual = item.text().strip()
-                        if teks_manual.isdigit():
-                            nomor = int(teks_manual)
-                    elif item.text() != teks_nomor:
-                        item.setText(teks_nomor)
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
         parent = self.parent()
@@ -2981,6 +2948,8 @@ class TabInvoice(QWidget):
             )
             sheet_name = str(active_meta.get("sheet_name") or "").strip()
             if self._workbook_mode_active and sheet_name:
+                # EDIT INVOICE hanya untuk sheet invoice yang sudah pernah
+                # disimpan; sheet baru/draft selalu DRAFT INVOICE.
                 title = f"DRAFT INVOICE: {sheet_name}"
             else:
                 title = "DRAFT INVOICE BARU"
@@ -3941,7 +3910,7 @@ class TabInvoice(QWidget):
         for index, detail in enumerate(rincian):
             if not isinstance(detail, dict):
                 continue
-            row = TabInvoice._row_invoice_dari_resi(nomor_awal + index, data)
+            row = TabInvoice._row_invoice_dari_resi(nomor_awal, data)
             koli = _format_nilai_desimal_invoice(detail.get("koli"))
             row["description"] = str(
                 detail.get("nama_barang") or ""
@@ -3951,6 +3920,7 @@ class TabInvoice(QWidget):
             row["weight"] = _format_nilai_desimal_invoice(detail.get("berat"))
             row["volume"] = _format_nilai_desimal_invoice(detail.get("cbm"))
             if index > 0:
+                row["no"] = ""
                 row["resi"] = ""
                 row["destination"] = ""
                 row["amount"] = ""
@@ -4106,7 +4076,15 @@ class TabInvoice(QWidget):
         rows_baru = []
         nomor_duplikat = []
         seen_new = set()
-        first_row_number = tabel.rowCount() + 1
+        no_column = self._column_index_by_key("no")
+        nomor_terbesar = 0
+        if no_column >= 0:
+            for row in range(tabel.rowCount()):
+                item = tabel.item(row, no_column)
+                teks = item.text().strip() if item is not None else ""
+                if teks.isdigit():
+                    nomor_terbesar = max(nomor_terbesar, int(teks))
+        first_row_number = nomor_terbesar + 1
         for data in data_resi:
             nomor = str(data.get("no_resi") or "").strip().upper()
             key = self._kunci_resi_invoice(nomor)
@@ -4172,7 +4150,7 @@ class TabInvoice(QWidget):
                 rows_payload.append(
                     self._sesuaikan_row_resi_untuk_template_aktif(row_data)
                 )
-                nomor_baris += 1
+            nomor_baris += 1
         rows_backup = self._capture_rows_by_key()
         self._sedang_memuat_item = True
         updates_sebelumnya = tabel.updatesEnabled()
@@ -4579,7 +4557,7 @@ class TabInvoice(QWidget):
                 for data in data_resi:
                     for row_data in self._rows_invoice_dari_resi(nomor, data):
                         self._tambahkan_row_invoice(row_data)
-                        nomor += 1
+                    nomor += 1
                 self._pastikan_baris_invoice()
         finally:
             self.tabel_item_invoice.setUpdatesEnabled(updates_sebelumnya)
@@ -7048,6 +7026,7 @@ class TabInvoice(QWidget):
     def _set_invoice_lunas_locked(self, locked, dibatalkan=False):
         self._invoice_lunas_locked = bool(locked)
         self._invoice_dibatalkan = bool(dibatalkan)
+        locked = bool(locked)
         fields = (
             self.txt_client,
             self.txt_ship_to,
@@ -7063,7 +7042,7 @@ class TabInvoice(QWidget):
         for widget in edit_buttons:
             widget.setEnabled(not locked)
 
-        self.tabel_item_invoice.set_mutation_locked(locked)
+        self.tabel_item_invoice.set_mutation_locked(self._invoice_lunas_locked)
         if bool(getattr(self, "_workbook_mode_active", False)):
             self.btn_simpan_db.setEnabled(
                 not self._sedang_menyimpan_invoice
@@ -7071,7 +7050,7 @@ class TabInvoice(QWidget):
                 and bool(self._dirty or self._workbook_dirty)
             )
         else:
-            self.btn_simpan_db.setEnabled((not locked) and self._dirty)
+            self.btn_simpan_db.setEnabled((not self._invoice_lunas_locked) and self._dirty)
         self._update_print_menu_state()
 
     def _terapkan_invoice_loaded(self, no_invoice, header, details):

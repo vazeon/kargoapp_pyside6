@@ -169,6 +169,7 @@ class TabSettingSistem(QWidget):
             "Rekening Bank",
             "Manajemen User",
             "Tampilan & Font",
+            "Backup & Restore",
         ]
         self.sidebar_list.addItems(menus)
         self.sidebar_list.setCurrentRow(0)
@@ -229,12 +230,14 @@ class TabSettingSistem(QWidget):
         self.page_bank = QWidget()
         self.page_user_access = QWidget()
         self.page_font = QWidget()
+        self.page_backup = QWidget()
 
         self._build_page_general()
         self._build_page_document()
         self._build_page_bank()
         self._build_page_user_access()
         self._build_page_font()
+        self._build_page_backup()
 
         atur_tinggi_input((
             self.txt_nama_perusahaan,
@@ -258,6 +261,7 @@ class TabSettingSistem(QWidget):
         self.stacked_widget.addWidget(self.page_bank)
         self.stacked_widget.addWidget(self.page_user_access)
         self.stacked_widget.addWidget(self.page_font)
+        self.stacked_widget.addWidget(self.page_backup)
 
         self.sidebar_list.currentRowChanged.connect(self.stacked_widget.setCurrentIndex)
 
@@ -1443,6 +1447,114 @@ class TabSettingSistem(QWidget):
             )
             return
         main_window.logout_session()
+
+    def _build_page_backup(self):
+        layout = QVBoxLayout(self.page_backup)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        lbl_title = QLabel("Backup & Restore")
+        lbl_title.setProperty("is_page_title", True)
+        layout.addWidget(lbl_title)
+
+        self.group_backup = QGroupBox("Backup Harian Database Lokal")
+        group_layout = QVBoxLayout(self.group_backup)
+
+        lbl_info = QLabel(
+            "Aplikasi otomatis membuat snapshot database lokal sekali "
+            "sehari di folder backup_harian (disimpan 14 hari). Restore "
+            "hanya untuk database lokal yang rusak atau hilang. Database "
+            "aktif saat ini akan disimpan dulu sebagai cadangan "
+            "sebelum_restore, dan aplikasi wajib di-restart sesudah restore."
+        )
+        lbl_info.setWordWrap(True)
+        group_layout.addWidget(lbl_info)
+
+        self.list_backup = QListWidget()
+        self.list_backup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        group_layout.addWidget(self.list_backup, 1)
+
+        tombol_layout = QHBoxLayout()
+        self.btn_refresh_backup = QPushButton("Muat Ulang Daftar")
+        self.btn_refresh_backup.setAutoDefault(False)
+        self.btn_refresh_backup.clicked.connect(self._muat_daftar_backup)
+        self.btn_restore_backup = QPushButton("Restore dari Backup Terpilih")
+        self.btn_restore_backup.setAutoDefault(False)
+        self.btn_restore_backup.clicked.connect(self._restore_backup_terpilih)
+        tombol_layout.addWidget(self.btn_refresh_backup)
+        tombol_layout.addStretch(1)
+        tombol_layout.addWidget(self.btn_restore_backup)
+        group_layout.addLayout(tombol_layout)
+
+        layout.addWidget(self.group_backup, 1)
+        self._muat_daftar_backup()
+
+    def _muat_daftar_backup(self):
+        self.list_backup.clear()
+        try:
+            daftar = db_service.daftar_backup_harian()
+        except Exception:
+            daftar = []
+        for item in daftar:
+            tanggal = datetime.fromtimestamp(item["mtime"]).strftime(
+                "%d-%m-%Y %H:%M"
+            )
+            ukuran_mb = item["ukuran"] / (1024 * 1024)
+            teks = f"{item['nama']}  ·  {tanggal}  ·  {ukuran_mb:.1f} MB"
+            self.list_backup.addItem(teks)
+            self.list_backup.item(self.list_backup.count() - 1).setData(
+                Qt.ItemDataRole.UserRole, item["path"]
+            )
+        if daftar:
+            self.list_backup.setCurrentRow(0)
+        self.btn_restore_backup.setEnabled(bool(daftar))
+
+    def _restore_backup_terpilih(self):
+        item = self.list_backup.currentItem()
+        if item is None:
+            QMessageBox.information(
+                self, "Backup & Restore", "Pilih file backup terlebih dahulu."
+            )
+            return
+        backup_path = item.data(Qt.ItemDataRole.UserRole)
+        nama_file = item.text().split("  ·  ")[0]
+
+        konfirmasi = QMessageBox(self)
+        konfirmasi.setIcon(QMessageBox.Icon.Warning)
+        konfirmasi.setWindowTitle("Restore Database?")
+        konfirmasi.setText(
+            f"Database lokal akan dipulihkan dari:\n{nama_file}\n\n"
+            "Database aktif saat ini disimpan dulu sebagai cadangan "
+            "sebelum_restore. Sesudah restore, aplikasi wajib di-restart. "
+            "Data yang lebih baru di server akan ditarik lagi saat "
+            "sinkronisasi berikutnya."
+        )
+        btn_tidak = konfirmasi.addButton(
+            "Tidak, kembali", QMessageBox.ButtonRole.RejectRole
+        )
+        btn_ya = konfirmasi.addButton(
+            "Ya, restore sekarang", QMessageBox.ButtonRole.AcceptRole
+        )
+        konfirmasi.setDefaultButton(btn_tidak)
+        konfirmasi.exec()
+        if konfirmasi.clickedButton() is not btn_ya:
+            return
+
+        try:
+            cadangan_path = db_service.restore_backup_harian(backup_path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Restore Gagal", f"Restore tidak dilakukan.\n\n{exc}"
+            )
+            return
+
+        QMessageBox.information(
+            self,
+            "Restore Berhasil",
+            "Database lokal sudah dipulihkan.\n"
+            f"Cadangan sebelum restore:\n{cadangan_path}\n\n"
+            "Tutup dan buka kembali aplikasi sekarang.",
+        )
+        self._muat_daftar_backup()
 
     def validasi_hak_akses_setting(self):
         role = str(CURRENT_SESSION.get("role", "ADMIN")).strip().upper()

@@ -1,6 +1,7 @@
 # tabs/tab_buku_gudang.py
 from collections import OrderedDict
 from enum import Enum
+import json
 from datetime import datetime
 import logging
 from time import perf_counter
@@ -84,6 +85,7 @@ from utils.table_helper import (
     terapkan_tema_tabel,
 )
 from utils.validators import UppercaseValidator
+from themes.components.table import TABLE_ITEM_PAD_H, TABLE_ITEM_PAD_TOP
 from themes.modules.buku_gudang import (
     get_buku_gudang_tabbar_styles,
     get_buku_gudang_menu_style,
@@ -426,9 +428,9 @@ class BukuGudangTableView(FrozenTableView):
 class BukuGudangFastPaintDelegate(QStyledItemDelegate):
     """Delegate paint ringan dengan cache metadata per baris/kolom."""
 
-    PADDING_LEFT = 6
-    PADDING_TOP = 4
-    PADDING_RIGHT = 6
+    PADDING_LEFT = TABLE_ITEM_PAD_H
+    PADDING_TOP = TABLE_ITEM_PAD_TOP
+    PADDING_RIGHT = TABLE_ITEM_PAD_H
     BASE_MINIMUM_LINE_GAP = 3
 
     def __init__(
@@ -1183,6 +1185,22 @@ class TabBukuGudang(QWidget):
 
     @staticmethod
     def _normalisasi_daftar_lebar(value, jumlah_kolom):
+        if isinstance(value, str):
+            # Format simpan sekarang JSON; list QSettings tidak selalu
+            # kembali sebagai list di semua platform/versi Qt.
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                return None
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) == 1
+            and isinstance(value[0], str)
+        ):
+            try:
+                value = json.loads(value[0])
+            except (TypeError, ValueError):
+                return None
         if not isinstance(value, (list, tuple)):
             return None
         if len(value) != jumlah_kolom:
@@ -1586,6 +1604,7 @@ class TabBukuGudang(QWidget):
         active_widget = self.tabs_wilayah.currentWidget()
         tabel = getattr(active_widget, "tabel", None)
         if tabel is not None:
+            self.load_lebar_kolom(tabel)
             is_dark = self._tema_gelap_aktif()
             if getattr(tabel, "_buku_gudang_theme_dark", None) != bool(is_dark):
                 styles_statis = self._buat_style_buku_gudang(is_dark)
@@ -2562,6 +2581,10 @@ class TabBukuGudang(QWidget):
                 target.setUpdatesEnabled(False)
             tabel.setSortingEnabled(False)
             tabel.setRowCount(len(groups))
+            # setRowCount me-reset model dan header kembali ke lebar
+            # default; tanpa ini lebar tersimpan baru tampil setelah
+            # user pindah-pindah tab wilayah.
+            self.load_lebar_kolom(tabel)
             tab_widget._render_timer.start(0)
         except Exception as error:
             self._gagal_render(error, tab_widget)
@@ -2754,6 +2777,7 @@ class TabBukuGudang(QWidget):
         tabel = tab_widget.tabel
         tabel._render_state = None
         tabel.setRowCount(0)
+        self.load_lebar_kolom(tabel)
         self._pulihkan_tabel_setelah_loading(tabel)
         tab_widget._loading = False
         tab_widget._buku_gudang_loaded_signature = None
@@ -2765,6 +2789,7 @@ class TabBukuGudang(QWidget):
 
     def _tampilkan_error_db(self, error_msg, tab_widget):
         tab_widget.tabel.setRowCount(0)
+        self.load_lebar_kolom(tab_widget.tabel)
         tab_widget._loading = False
         tab_widget._buku_gudang_loaded_signature = None
         tab_widget._buku_gudang_loading_signature = None
@@ -2912,7 +2937,12 @@ class TabBukuGudang(QWidget):
             self.load_data(active_tab)
 
     def jadwalkan_simpan_lebar_kolom(self, tabel):
-        if tabel is None:
+        if tabel is None or getattr(self, "_memuat_lebar_kolom", False):
+            return
+        tabs_wilayah = getattr(self, "tabs_wilayah", None)
+        active_widget = tabs_wilayah.currentWidget() if tabs_wilayah is not None else None
+        tabel_aktif = getattr(active_widget, "tabel", None)
+        if tabel_aktif is not None and tabel is not tabel_aktif:
             return
 
         self._tabel_lebar_pending = tabel
@@ -2941,10 +2971,10 @@ class TabBukuGudang(QWidget):
                 tabel._zoom_base_column_widths[index] = lebar_asli
 
         settings = self._settings_kolom()
-        settings.setValue(self.SETTINGS_KEY_LEBAR, lebar_dasar)
+        settings.setValue(self.SETTINGS_KEY_LEBAR, json.dumps(lebar_dasar))
         settings.sync()
 
-        self._cache_lebar_kolom_dasar = None
+        self._cache_lebar_kolom_dasar = (len(lebar_dasar), list(lebar_dasar))
 
     def _dapatkan_lebar_kolom_dasar(self, jumlah_kolom):
         cache = self._cache_lebar_kolom_dasar
@@ -2966,7 +2996,7 @@ class TabBukuGudang(QWidget):
             )
             if legacy_widths is not None:
                 saved_widths = legacy_widths[:4] + legacy_widths[5:]
-                settings.setValue(self.SETTINGS_KEY_LEBAR, saved_widths)
+                settings.setValue(self.SETTINGS_KEY_LEBAR, json.dumps(saved_widths))
                 settings.sync()
 
         widths = saved_widths or list(self.DEFAULT_LEBAR_KOLOM[:jumlah_kolom])
@@ -2980,19 +3010,23 @@ class TabBukuGudang(QWidget):
     def load_lebar_kolom(self, tabel):
         widths = self._dapatkan_lebar_kolom_dasar(tabel.columnCount())
 
-        header = tabel.horizontalHeader()
-        status_signal_sebelumnya = header.blockSignals(True)
+        self._memuat_lebar_kolom = True
         try:
-            for index, width in enumerate(widths):
-                if index < tabel.columnCount():
-                    tabel.setColumnWidth(index, int(width))
-        finally:
-            header.blockSignals(status_signal_sebelumnya)
+            header = tabel.horizontalHeader()
+            status_signal_sebelumnya = header.blockSignals(True)
+            try:
+                for index, width in enumerate(widths):
+                    if index < tabel.columnCount():
+                        tabel.setColumnWidth(index, int(width))
+            finally:
+                header.blockSignals(status_signal_sebelumnya)
 
-        tabel._zoom_base_column_widths = {
-            index: int(widths[index])
-            for index in range(tabel.columnCount())
-        }
+            tabel._zoom_base_column_widths = {
+                index: int(widths[index])
+                for index in range(tabel.columnCount())
+            }
+        finally:
+            self._memuat_lebar_kolom = False
 
 
 class NamaBarangKapitalDelegate(QStyledItemDelegate):
